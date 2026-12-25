@@ -14,6 +14,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -271,7 +272,7 @@ def _run_icacls(args: list[str]) -> bool:
     icacls_exe = _windows_system_exe("icacls.exe")
     if icacls_exe is None:
         return False
-    kw: dict[str, Any] = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace", "timeout": 10.0}
+    kw: dict[str, Any] = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace", "timeout": 30.0}
     if sys.platform == "win32":
         kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
@@ -379,9 +380,9 @@ def _ensure_verified_admin_programdata_root() -> Path | None:
     for child in children:
         if _is_link_or_reparse(child):
             return None
-        if not _run_icacls([str(child), "/setowner", "*S-1-5-32-544", "/T", "/C"]):
+        if not _run_icacls([str(child), "/setowner", "*S-1-5-32-544", "/T", "/C", "/L"]):
             return None
-        if not _run_icacls([str(child), "/reset", "/T", "/C"]):
+        if not _run_icacls([str(child), "/reset", "/T", "/C", "/L"]):
             return None
     if _has_reparse_in_subtree(root):
         return None
@@ -412,7 +413,12 @@ def _resolve_kit_store_dir(bundled_root: Path) -> tuple[Path | None, str | None]
         except Exception:
             is_admin = False
         if is_admin:
-            verified_root = _ensure_verified_admin_programdata_root()
+            for attempt in range(3):
+                if attempt:  # files come and go: the session record of a window that is closing, a virus scanner
+                    time.sleep(1)
+                verified_root = _ensure_verified_admin_programdata_root()
+                if verified_root is not None:
+                    break
             if verified_root is None:
                 # Fail closed: NEVER fall back to executable-relative patch store when elevated ACL hardening fails.
                 return None, "admin_programdata_hardening_failed"

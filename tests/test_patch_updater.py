@@ -5627,7 +5627,7 @@ def test_pass14_remediations(tmp_path: Path, capsys) -> None:
     orig_stage14b = tx14b["stage_id"]
 
     with patch.object(Path, "unlink", _block_bg_unlink14):
-        with pytest.raises(RuntimeError, match="检测到上次未完成的补丁激活事务日志"):
+        with pytest.raises(RuntimeError, match="上次安装补丁时中断了"):
             pm.install_signed_patch_archive(fp14_b2, kit_store_dir=store14b, min_tag="v1.1.0", pubkey_hex=pub_hex)
     assert json.loads((store14b / ".activation_tx.json").read_text(encoding="utf-8"))["stage_id"] == orig_stage14b
 

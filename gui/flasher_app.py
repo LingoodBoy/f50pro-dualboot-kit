@@ -106,6 +106,19 @@ def _verifier_upd():
     return sys.modules.get("_f50_shell_upd") or importlib.import_module("gui.github_updater")
 
 
+def _discard_interrupted_update(kit_store_dir: Path) -> None:
+    """Give up a patch installation that start-up could not finish or undo; the bundled version is used again."""
+    # Not in patch_manager: a hot patch runs with the installed program's older copy of that module.
+    active, journal = kit_store_dir / "active_patch.json", kit_store_dir / ".activation_tx.json"
+    with _verifier_upd()._cross_process_store_lock(kit_store_dir):
+        if not journal.exists():  # another window was installing, and has finished
+            return
+        for p in (active, journal):  # the journal last: while it exists, no patch is started
+            if _path_is_link_or_reparse(p):
+                raise OSError(f"Refusing symlink/reparse path: {p}")
+            p.unlink(missing_ok=True)
+
+
 _SAFE_ADMIN_SIDS = frozenset({"S-1-5-18", "S-1-5-32-544"})
 
 
@@ -676,10 +689,10 @@ def _harden_admin_dir_acl(path: Path) -> bool:
             if _path_is_link_or_reparse(child):
                 return False
             for cmd in (
-                [icacls_exe, str(child), "/setowner", "*S-1-5-32-544", "/T", "/C"],
-                [icacls_exe, str(child), "/reset", "/T", "/C"],
+                [icacls_exe, str(child), "/setowner", "*S-1-5-32-544", "/T", "/C", "/L"],
+                [icacls_exe, str(child), "/reset", "/T", "/C", "/L"],
             ):
-                r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10.0, **_no_window_kwargs())
+                r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30.0, **_no_window_kwargs())
                 if r.returncode != 0:
                     return False
         if _has_reparse_in_subtree(path):
@@ -704,9 +717,12 @@ def default_trusted_runtime_dir() -> Path:
     """Protected directory for elevated executable tools & verified updated kits (fail-closed ACL check on Windows)."""
     if getattr(sys, "frozen", False) and sys.platform == "win32" and is_windows_admin():
         root = _known_program_data_dir() / "F50Pro-Flasher"
-        if not _harden_admin_dir_acl(root):
-            raise RuntimeError(f"Failed hardening Administrator-only ACL on protected runtime directory: {root}")
-        return root
+        for attempt in range(3):
+            if attempt:  # files come and go: the session record of a window that is closing, a virus scanner
+                time.sleep(1)
+            if _harden_admin_dir_acl(root):
+                return root
+        raise RuntimeError(f"Failed hardening Administrator-only ACL on protected runtime directory: {root}")
     return default_workspace_dir()
 
 
@@ -1550,7 +1566,9 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     env_lex_cmp = os.path.normcase(str(env_lex))
                     if env_lex_cmp == b_lex_cmp:
                         pass
-                    elif rt_lex_cmp and env_lex_cmp == rt_lex_cmp and _is_allowed_worker_kit_root(env_lex):
+                    elif rt_lex_cmp and env_lex_cmp == rt_lex_cmp:
+                        # This window already runs the code the launcher verified. Reading the disk again here could
+                        # only split the window from its workers, and each worker checks the patch before it runs.
                         self.active_kit_root = env_lex
                         self.active_kit_version = (
                             (os.environ.get("F50PRO_ACTIVE_PATCH_TAG") or "").strip()
@@ -1639,7 +1657,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self._setup_styles()
             self._build_ui()
             if not self._trusted_runtime_available:
-                self.status_step_var.set("受限降级模式：受保护运行目录 ACL 校验未通过（仅支持内置只读诊断/导出）")
+                self.status_step_var.set("受限只读模式：不能刷机，处理办法见「④ 故障修复与急救中心」顶部的说明")
                 self.log_ui(
                     f"[WARN] ProgramData 安全运行目录 ACL 校验未通过（{self._trusted_runtime_error}），已以受限只读模式启动，禁止写入补丁缓存或从外部目录执行提权工具。",
                     "WARN",
@@ -2025,11 +2043,12 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 command=self._persist_gui_prefs,
             ).pack(side="left")
             is_patched_now = self.active_kit_root.resolve() != bundled_kit_root().resolve()
+            update_stuck = self.kit_store_dir is not None and (self.kit_store_dir / ".activation_tx.json").exists()
             self.btn_revert_patch = ttk.Button(
                 row1c,
                 text="回退内置基线",
                 command=self._action_revert_patch,
-                state="normal" if is_patched_now else "disabled",
+                state="normal" if is_patched_now or update_stuck else "disabled",
             )
             self.btn_revert_patch.pack(side="right")
             ttk.Button(
@@ -2279,7 +2298,11 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 warn.pack(fill="x", pady=(0, 10))
                 tk.Label(
                     warn,
-                    text="受限只读模式：受保护运行目录校验未通过，修复类按钮已禁用，仅保留「导出脱敏诊断报告」。",
+                    text=(
+                        "受限只读模式：程序的保护文件夹没有通过安全检查，刷机和修复按钮已停用，只能导出诊断报告。\n"
+                        "请这样处理：① 关闭其他刷机助手窗口；② 在杀毒软件里信任本程序和 C:\\ProgramData\\F50Pro-Flasher；"
+                        "③ 重启电脑，再打开本程序。"
+                    ),
                     bg=PALETTE["warn_bg"],
                     fg=PALETTE["warn_fg"],
                     font=("Microsoft YaHei UI", 9, "bold"),
@@ -3668,6 +3691,21 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 messagebox.showerror("受保护存储区不可用", f"安全存储区 ACL 校验未通过（{self._trusted_runtime_error}）。")
                 return
             pm = _verifier_pm()
+            if (self.kit_store_dir / ".activation_tx.json").exists():
+                if not messagebox.askyesno(
+                    "上次更新没有完成",
+                    f"上次安装补丁时中断了，留下的记录会挡住以后的更新。\n\n要清除它，并恢复使用软件内置版本 ({self.bundled_kit_version}) 吗？之后可以重新检查更新。",
+                ):
+                    return
+                try:
+                    _discard_interrupted_update(self.kit_store_dir)
+                except OSError as exc:
+                    messagebox.showerror("暂时清除不了", f"文件可能被杀毒软件占用，请稍后再试，或重启电脑后再试：\n{exc}")
+                    return
+                self.log_ui("[OK] 已清除中断的更新记录，重启软件后可以重新检查更新。", "OK")
+                if messagebox.askyesno("已清除", "是否立即重启软件？"):
+                    self._restart_self()
+                return
             active_now = pm.read_active_patch(self.kit_store_dir)
             if active_now is None:
                 messagebox.showinfo("未激活热补丁", f"当前未检测到激活的热补丁，客户端将继续使用内置基线版本 ({self.bundled_kit_version})。")

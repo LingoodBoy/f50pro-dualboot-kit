@@ -394,3 +394,53 @@ def test_a_window_that_fails_to_open_is_closed_and_says_why(monkeypatch: pytest.
     with pytest.raises(OSError):
         fa.launch_gui(smoke_test=True)
     assert boxes == ["不能在这里运行"] and destroyed == [True]
+
+
+def test_an_update_that_cannot_be_recovered_can_be_cleared(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """agy review 3 P2-2: a damaged journal blocked every later update, and no button touched it."""
+    store = tmp_path / "store"
+    store.mkdir()
+    for name in (".activation_tx.json", "active_patch.json", "version_floor.json"):
+        (store / name).write_text("{", encoding="utf-8")
+
+    def hook(app: Any) -> None:
+        restarted: list[bool] = []
+        app._restart_self = lambda: restarted.append(True)
+        assert app.btn_revert_patch.instate(["!disabled"])
+        app.btn_revert_patch.invoke()
+        assert restarted == [True]
+
+    assert _gui(monkeypatch, tmp_path, hook) == ["上次更新没有完成", "已清除"]
+    assert sorted(p.name for p in store.iterdir() if p.suffix == ".json") == ["version_floor.json"]
+
+
+def test_the_protected_folder_is_checked_again_before_giving_up(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """agy review 3 P1-2: the window that is closing removes its session record while the new one checks the folder."""
+    import types
+
+    import gui.flasher_app as fa
+    import gui_bootstrap
+
+    for failures, works in ((2, True), (3, False)):
+        for mod, check, good in (
+            (gui_bootstrap, "_ensure_verified_admin_programdata_root", tmp_path),
+            (fa, "_harden_admin_dir_acl", True),
+        ):
+            results = [None] * failures + [good]
+            monkeypatch.setattr(mod, check, lambda *_a, _r=results: _r.pop(0))
+            monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(gui_bootstrap, "_is_frozen_exec", lambda: True)
+        shell32 = types.SimpleNamespace(IsUserAnAdmin=lambda: 1)
+        monkeypatch.setattr(gui_bootstrap.ctypes, "windll", types.SimpleNamespace(shell32=shell32), raising=False)
+        store, err = gui_bootstrap._resolve_kit_store_dir(tmp_path)
+        assert (store == tmp_path / "trusted-kits", err is None) == (works, works)
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(fa, "is_windows_admin", lambda: True)
+        monkeypatch.setattr(fa, "_known_program_data_dir", lambda: tmp_path)
+        if works:
+            assert fa.default_trusted_runtime_dir() == tmp_path / "F50Pro-Flasher"
+        else:
+            with pytest.raises(RuntimeError):
+                fa.default_trusted_runtime_dir()
+        monkeypatch.setattr(sys, "frozen", False, raising=False)

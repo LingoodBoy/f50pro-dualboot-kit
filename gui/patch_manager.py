@@ -1288,7 +1288,7 @@ def install_signed_patch_archive(
             _recover_interrupted_activation(kit_store_dir, pubkey_hex=pubkey_hex)
             tx_rem = kit_store_dir / ".activation_tx.json"
             if tx_rem.exists() or _is_link_or_reparse(tx_rem):
-                raise RuntimeError("检测到上次未完成的补丁激活事务日志 (.activation_tx.json) 仍未恢复，请先解除文件占用后重试。")
+                raise RuntimeError("上次安装补丁时中断了，留下的记录还没恢复。请重启本程序后重试；仍不行就点「回退内置基线」清除它。")
             floor_tag = effective_min_tag(kit_store_dir, min_tag)
             if floor_tag and parse_semver(floor_tag) is not None:
                 cur_sv = parse_semver(tag)
