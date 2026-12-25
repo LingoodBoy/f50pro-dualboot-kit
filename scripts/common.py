@@ -930,6 +930,22 @@ def _kept_unfinished_partitions(run_dir: Path) -> set[str]:
         return {"fulldumpdb", "android"}  # damaged: either slot may be the one
 
 
+def _only_a_lock_is_left(run_dir: Path) -> bool:
+    """v1.4.0 recorded nothing before it wrote: when the power went, the lock of its window was all that remained.
+
+    Newer versions put ``write_recorded_first`` in the lock. With them, no record means that nothing was written.
+    """
+    try:
+        lock = read_json(run_dir / "active_write_intent.json")
+        if lock.get("state") != "in_progress" or lock.get("write_recorded_first") is True:
+            return False
+        started = float(lock.get("started_epoch") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    records = [p for p in (run_dir / "flash_state.json", run_dir / "flash_result.json") if p.exists()]
+    return all(p.stat().st_mtime < started - 2.0 for p in records)
+
+
 def unfinished_partitions(run_dir: Path) -> set[str]:
     """Partitions that a cut-off write may have left half done and that nothing has finished since.
 
@@ -938,12 +954,8 @@ def unfinished_partitions(run_dir: Path) -> set[str]:
     """
     names = _kept_unfinished_partitions(run_dir)
     earlier = unresolved_write(run_dir / "flash_state.json")
-    if earlier is None and not any((run_dir / n).exists() for n in ("flash_state.json", "flash_result.json")):
-        # v1.4.0 left nothing but the lock of the GUI behind when the power went in the middle of a write.
-        try:
-            earlier = {} if read_json(run_dir / "active_write_intent.json").get("state") == "in_progress" else None
-        except (OSError, ValueError, AttributeError):
-            pass
+    if earlier is None and _only_a_lock_is_left(run_dir):
+        earlier = {}
     if earlier is not None:
         pending = earlier.get("pending_operations", earlier.get("pending_partitions"))
         if pending is None:

@@ -341,7 +341,8 @@ class _WriteLock:
         records = (self.state_path, run_dir / "android_stage_state.json", run_dir / "openwrt_boot_flag_state.json")
         self._before = {p: _file_version(p) for p in records}
         attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
-        self._record = {"attempt_id": attempt_id, **details, "started_epoch": time.time()}
+        # write_recorded_first: see settle_failure. The locks of v1.4.0 could not promise that.
+        self._record = {"attempt_id": attempt_id, **details, "started_epoch": time.time(), "write_recorded_first": True}
         self._write("in_progress")
 
     def _write(self, state: str, **details: Any) -> None:

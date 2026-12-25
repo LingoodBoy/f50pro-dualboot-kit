@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -25,6 +27,7 @@ from common import (
     OPENWRT_BOOT_FLAG_STATE,
     build_trial_bcab,
     parse_boot_control,
+    refuse_unfinished_slot,
     settle_unfinished_partitions,
     sha256_bytes,
     sha256_file,
@@ -101,7 +104,7 @@ def test_a_write_cut_off_at_the_boot_flag_blocks_nothing(tmp_path: Path) -> None
     assert not (build / "flash-run" / "unfinished_partitions.json").exists()
 
 
-@pytest.mark.parametrize("record", ["damaged", "lock_of_v140"])
+@pytest.mark.parametrize("record", ["damaged", "lock_of_v140", "lock_of_v140_flashing_again"])
 def test_without_a_readable_record_the_plan_says_what_was_being_written(tmp_path: Path, record: str) -> None:
     build, dev = tmp_path / "build", _dual_boot_device()
     run = build / "flash-run"
@@ -110,6 +113,12 @@ def test_without_a_readable_record_the_plan_says_what_was_being_written(tmp_path
         (run / "flash_state.json").write_text('{"status": "FLASH_WR', encoding="utf-8")
     else:
         write_json(run / "active_write_intent.json", {"state": "in_progress", "started_epoch": time.time() - 60})
+        if record != "lock_of_v140":  # the records of the flash before that one
+            for name in ("flash_state.json", "flash_result.json"):
+                write_json(run / name, {"status": "FLASH_AND_READBACK_VERIFIED", "device_mutated": True})
+            assert unfinished_partitions(run) == set(), "written after the lock: this attempt was finished"
+            for name in ("flash_state.json", "flash_result.json"):
+                os.utime(run / name, (time.time() - 3600,) * 2)
     assert unfinished_partitions(run) == {"fulldumpdb", "android"}
     assert _preview(dev, build)[0]["targets"] == []
     write_json(build / "flash_plan.json", {"operations": [{"partition": "uboot_b"}, {"partition": "misc", "offset": 2048}]})
@@ -221,6 +230,36 @@ def test_a_refused_retry_does_not_start_a_half_written_system(
         _run_flash(plan_path, sess)
     assert sess.closed_reboot is rebooted and dev.writes == []
     assert ("没有让设备重启" in capsys.readouterr().err) is not rebooted
+
+
+def test_the_lock_of_the_running_attempt_is_not_an_earlier_write(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """The window puts its lock on disk before the worker starts; on a first flash there is no other record next to it."""
+    from gui.flasher_app import _WriteLock
+
+    out = tmp_path / "s" / "build"
+    plan_path, _done = _flash(synthetic_env, out, PROFILE_1)
+    run = out / "flash-run"
+    lock = _WriteLock(run, state="flash_state.json", report="flash_failure_report.json", operation="auto_flash")
+    assert unfinished_partitions(run) == set()
+
+    class Refuses(FlashSession):
+        def read_part(self, part: str, size: int, name: str) -> bytes:
+            if part.startswith("vendor_boot"):
+                raise RuntimeError("short read")
+            return super().read_part(part, size, name)
+
+    dev = Device(synthetic_env["backup_dir"])
+    sess = Refuses(dev, out)
+    with pytest.raises(RuntimeError, match="short read"):
+        _run_flash(plan_path, sess)
+    assert sess.closed_reboot is True and dev.writes == [], "the untouched device goes back to Android"
+    assert lock.settle_failure() and unfinished_partitions(run) == set()
+
+    # Closed while it was still waiting for the device: the Android slot is as it was.
+    shutil.rmtree(run)
+    _WriteLock(run, state="flash_state.json", report="flash_failure_report.json", operation="auto_flash")
+    assert _unlock(tmp_path / "s")["unfinished_partitions"] == []
+    refuse_unfinished_slot(out, "a", "android")  # does not raise
 
 
 def test_an_openwrt_without_boot_tries_left_is_armed_again(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
@@ -355,8 +394,6 @@ def _resumed(session: Path) -> Path:
     run = session / "build" / "flash-run"
     write_json(run / "flash_state.json", {"status": "FLASH_AND_READBACK_VERIFIED", "device_mutated": True})
     past = time.time() - 3600
-    import os
-
     os.utime(run / "flash_state.json", (past, past))
     write_json(run / "active_write_intent.json", {"state": "failed_reconcile_required", "started_epoch": time.time() - 60})
     return run
