@@ -160,7 +160,7 @@ def test_a_retry_keeps_the_wifi_password_of_the_interrupted_run(tmp_path: Path) 
         )
     assert any("wireless.$WIFI_SEC.key='pending-wifi-pw'" in c for c in cmds)
     kept = json.loads(creds.read_text(encoding="utf-8"))
-    assert (kept["password"], kept["wifi_ssid"], kept["wifi_password"]) == ("pending-root-pw", "Mine", "pending-wifi-pw")
+    assert (kept["password"], kept["wifi_ssid"], kept["wifi_password"]) == ("pending-root-pw", "F50Pro-OpenWrt", "pending-wifi-pw")
 
 
 def test_the_overlay_counts_as_the_release_that_carries_it() -> None:

@@ -1,18 +1,24 @@
 """Regression tests for the second audit after v1.4.1: a half-written slot stays blocked until it is really finished."""
 from __future__ import annotations
 
+import contextlib
 import io
+import ipaddress
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import time
+import types
+import urllib.error
 import zipfile
 import zlib
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -20,9 +26,12 @@ import brom_backup as bb
 import build_images as bi
 import fetch_assets as fa
 import flash_images as fi
+import host_network as hn
 import kit
 import provision_android as pa
+import provision_openwrt as po
 import rescue_tools as rt
+import verify_e2e as ve
 from brom_backup import refuse_unsupported_model_before_spd_dump as real_guard  # bound before conftest stubs it
 from common import (
     ANDROID_STAGE_STATE,
@@ -31,6 +40,7 @@ from common import (
     REPO_ROOT,
     build_android_trial_bcab_with_openwrt_fallback,
     build_slot_bcab_block,
+    build_trial_bcab,
     decompress_lz4_legacy,
     derive_expected_rollback_bcab,
     dhtb_data_size,
@@ -1352,6 +1362,600 @@ def test_the_web_terminal_gets_an_ordinary_shell() -> None:
     assert "trap - INT TSTP" in before and "umask 022" in before
 
 
+# ---------------------------------------------------------------- review 12: OpenWrt, the PC's network and the final check
+
+
+def _fake_time(monkeypatch: pytest.MonkeyPatch, module: Any) -> dict[str, float]:
+    now = {"t": 0.0}
+    monkeypatch.setattr(module.time, "monotonic", lambda: now["t"])
+    monkeypatch.setattr(module.time, "sleep", lambda s: now.__setitem__("t", now["t"] + s))
+    return now
+
+
+class _LoginConsole:
+    """The serial console of an OpenWrt that asks for a password, like BusyBox login: a wrong one costs three seconds,
+    and what is typed before the next prompt is thrown away."""
+
+    def __init__(self, now: dict[str, float], password: str) -> None:
+        self.now, self.password = now, password
+        self.typed: list[str] = []
+        self.state = "idle"
+        self.rx = b""
+        self.prompt_at: float | None = None
+
+    @property
+    def in_waiting(self) -> int:
+        if self.prompt_at is not None and self.now["t"] >= self.prompt_at:
+            self.rx += b"\r\nLogin incorrect\r\nF50Pro login: "
+            self.prompt_at, self.state = None, "login"
+        return len(self.rx)
+
+    def read(self, n: int = 1) -> bytes:
+        got, self.rx = self.rx[:n], self.rx[n:]
+        if not got:
+            self.now["t"] += 0.4
+        return got
+
+    def write(self, data: bytes) -> int:
+        line = data.decode().rstrip("\r\n")
+        self.typed.append(line)
+        if self.prompt_at is not None:
+            return len(data)
+        if self.state == "idle":
+            self.rx, self.state = b"\r\nF50Pro login: ", "login"
+        elif self.state == "login" and line:
+            self.rx, self.state = data + b"Password: ", "password"
+        elif self.state == "password":
+            if line == self.password:
+                self.rx, self.state = b"\r\nroot@F50Pro:~# ", "shell"
+            else:
+                self.prompt_at = self.now["t"] + 3
+        elif self.state == "shell" and "_B;" in line:
+            tag = line.split("echo ")[1].split("_B;")[0]
+            self.rx = f"{tag}_B\r\nanother-model\r\n{tag}_E:0\r\n".encode()
+        return len(data)
+
+    def reset_input_buffer(self) -> None:
+        self.rx = b""
+
+    def flush(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
+def _serial_console(monkeypatch: pytest.MonkeyPatch, password: str) -> _LoginConsole:
+    console = _LoginConsole(_fake_time(monkeypatch, po), password)
+    monkeypatch.setitem(sys.modules, "serial", types.SimpleNamespace(Serial=lambda *_a, **_k: console))
+    return console
+
+
+def test_a_password_of_the_user_never_goes_to_an_unknown_serial_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """agy review 12 P0-1: the port is only known to be the F50 Pro after the login."""
+    console = _serial_console(monkeypatch, "My-Own-Password")
+    with pytest.raises(RuntimeError, match="Wi-Fi"):
+        po._recover_broken_ncm_via_serial("COM7", passwords=("My-Own-Password", "", "root"), expected_plan={})
+    assert not any("My-Own-Password" in line for line in console.typed)
+
+
+def test_the_second_default_password_is_typed_when_the_console_listens_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    console = _serial_console(monkeypatch, "root")
+    with pytest.raises(RuntimeError, match="did not identify as f50pro"):  # logged in, and the console is that of another model
+        po._recover_broken_ncm_via_serial("COM7", passwords=("", "root"), expected_plan={})
+    assert console.state == "shell"
+
+
+def test_of_two_serial_ports_none_is_guessed() -> None:
+    def dev(unit: str, part: str, status: str, cls: str, name: str) -> dict[str, str]:
+        return {"InstanceId": rf"USB\VID_1D6B&PID_0104&MI_{part}\{unit}", "Status": status, "Class": cls, "FriendlyName": name}
+
+    one = [dev("7&1", "00", "Error", "Net", "CDC NCM"), dev("7&1", "02", "OK", "Ports", "USB (COM7)")]
+    two = [dev("7&2", "00", "Error", "Net", "CDC NCM"), dev("7&2", "02", "OK", "Ports", "USB (COM8)")]
+    assert po._extract_win_broken_ncm_com_port(one) == "COM7"
+    assert po._extract_win_broken_ncm_com_port(one + two) is None
+
+
+def _windows_with_a_broken_ncm(monkeypatch: pytest.MonkeyPatch, recover: Any) -> dict[str, float]:
+    now = _fake_time(monkeypatch, po)
+    monkeypatch.setattr(po, "detect_host_platform", lambda: "win64")
+    monkeypatch.setattr(po, "_find_win_broken_ncm_serial_port", lambda **_k: "COM7")
+    monkeypatch.setattr(po, "_recover_broken_ncm_via_serial", recover)
+    return now
+
+
+def test_the_serial_console_may_come_up_later_than_its_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """agy review 12 P2-6: one attempt that came too early ended the recovery for good."""
+    tries: list[float] = []
+
+    def recover(*_a: Any, **_k: Any) -> dict[str, Any]:
+        tries.append(now["t"])
+        if len(tries) < 3:
+            raise RuntimeError("Serial port COM7 did not identify as f50pro")
+        return {"recovered": True}
+
+    now = _windows_with_a_broken_ncm(monkeypatch, recover)
+    ssh = object()
+
+    def connect(*_a: Any, **_k: Any) -> Any:
+        if len(tries) < 3:
+            raise OSError("unreachable")
+        return ssh
+
+    monkeypatch.setattr(po, "connect_ssh", connect)
+    monkeypatch.setattr(po, "ssh_run", lambda *_a, **_k: (0, "f50pro\n", ""))
+    assert po.wait_for_openwrt_ssh(isolate_host=False, expected_plan={}) is ssh
+    assert len(tries) == 3 and all(b - a >= 8 for a, b in zip(tries, tries[1:]))
+
+
+def test_the_wait_ends_with_what_the_serial_port_said(monkeypatch: pytest.MonkeyPatch) -> None:
+    tries: list[int] = []
+
+    def recover(*_a: Any, **_k: Any) -> Any:
+        tries.append(1)
+        raise RuntimeError("COM7 is used by another program")
+
+    _windows_with_a_broken_ncm(monkeypatch, recover)
+    monkeypatch.setattr(po, "connect_ssh", lambda *_a, **_k: (_ for _ in ()).throw(OSError("unreachable")))
+    with pytest.raises(TimeoutError, match="COM7 is used by another program"):
+        po.wait_for_openwrt_ssh(isolate_host=False, expected_plan={})
+    assert 2 <= len(tries) <= 4
+
+
+SERIAL = "F50SN0123456789"
+LEAKY_AUDIT = {
+    "usb_default_route_leak": True,
+    "leaks": [{"ifIndex": 9, "InterfaceAlias": "Ethernet 6"}],
+    "rndis_adapters": [{"ifIndex": 9, "Name": "Ethernet 6", "PnpDeviceID": rf"USB\VID_1D6B&PID_0104\{SERIAL}"}],
+    "usb_adapters": [{"name": "usb0", "serial": SERIAL, "pnp_id": SERIAL}],
+    "target_pnp_id_not_found": rf"USB\VID_1D6B&PID_0104\{SERIAL}",
+}
+
+
+def test_reports_and_errors_do_not_carry_the_serial_number(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """agy review 12 P0-2: a USB instance ID ends with the serial number of the device."""
+    monkeypatch.setattr(ve, "audit_default_routes", lambda **_k: LEAKY_AUDIT)
+    monkeypatch.setattr(ve, "_probe_openwrt", lambda *_a, **_k: {"reachable": False})
+    monkeypatch.setattr(ve, "_probe_android", lambda *_a, **_k: {"reachable": False})
+    ve.verify_environment(profile_id="2-dual-stock-openwrt", expected_active_os="openwrt", out_path=tmp_path / "e2e.json")
+    report = (tmp_path / "e2e.json").read_text(encoding="utf-8")
+    assert SERIAL not in report and "Ethernet 6" in report
+
+    monkeypatch.setattr(kit, "audit_default_routes", lambda **_k: LEAKY_AUDIT)
+    preflight = json.dumps(kit.run_preflight(tools_dir=tmp_path, operation="provision-openwrt"))
+    assert SERIAL not in preflight and "usb_default_route_leak" in preflight
+
+    _fake_time(monkeypatch, po)
+    monkeypatch.setattr(po, "_prepare_host_rndis", lambda **_k: {"network_isolation": {"audit": LEAKY_AUDIT}})
+    with pytest.raises(TimeoutError) as err:
+        po.wait_for_openwrt_ssh(timeout=10)
+    assert SERIAL not in str(err.value) and "Ethernet 6" in str(err.value)
+
+
+def test_a_slot_that_is_unclear_is_reported_without_the_kernel_command_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Console:
+        rx = b""
+        in_waiting = property(lambda self: len(self.rx))
+
+        def write(self, data: bytes) -> int:
+            text = data.decode()
+            if "_B;" in text:
+                tag = text.split("echo ")[1].split("_B;")[0]
+                said = "f50pro" if "/etc/mu300/model" in text else (
+                    f"linux_slot=a\r\nandroid_slot=a\r\ncmdline=androidboot.serialno={SERIAL}\r\nbootargs=" if "linux_slot=" in text else ""
+                )
+                self.rx = f"{tag}_B\r\n{said}\r\n{tag}_E:0\r\n".encode()
+            else:
+                self.rx = b"\r\nroot@F50Pro:~# "
+            return len(data)
+
+        def read(self, n: int = 1) -> bytes:
+            got, self.rx = self.rx[:n], self.rx[n:]
+            now["t"] += 0 if got else 0.4
+            return got
+
+        def reset_input_buffer(self) -> None: ...
+
+        flush = close = reset_input_buffer
+
+    now = _fake_time(monkeypatch, po)
+    monkeypatch.setitem(sys.modules, "serial", types.SimpleNamespace(Serial=lambda *_a, **_k: Console()))
+    monkeypatch.setattr(po, "verify_target_identity_with_runner", lambda *_a, **_k: {})
+    with pytest.raises(RuntimeError, match="Contradictory OpenWrt A/B slot evidence over serial") as err:
+        po._recover_broken_ncm_via_serial("COM7", expected_plan={"openwrt_slot": "b"})
+    assert SERIAL not in str(err.value) and "linux_slot" in str(err.value)
+
+
+class _Router:
+    """OpenWrt behind ssh_run, for whole runs of provision_openwrt."""
+
+    BOOTS = ("11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222")
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, out: Path, *, password: str = "", usb: str = "ncm") -> None:
+        self.out, self.usb = out, usb
+        self.password = password
+        self.log: list[str] = []
+        self.fail: dict[str, BaseException] = {}
+        self.boot = 0
+        self.still_going_down = 0
+        self.waits: list[dict[str, Any]] = []
+        self.before: Any = lambda _cmd: None
+        bcab = build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=6).hex()
+        self.misc = (
+            "MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\n"
+            f"MISC_HEAD={'0' * 64}\nMISC_BCAB={bcab}\nMISC_TAIL={'f' * 64}\n"
+        )
+        monkeypatch.setenv("F50PRO_PATCH_PUBKEY_HEX", "11" * 32)
+        self.time = _fake_time(monkeypatch, po)
+        done = {"status": "ok"}
+        for name, value in {
+            "detect_host_platform": lambda: "linux-x64",
+            "wait_for_openwrt_ssh": self._wait,
+            "_probe_remote_identity_and_usb_mode": lambda *_a, **_k: {
+                "board_id": "6", "usb_mode": self.usb, "host_hash": "abc", "linux_slot": "b",
+            },
+            "open_remote_fs": lambda *_a, **_k: MagicMock(),
+            "_ensure_rootfs_grown": lambda *_a, **_k: done,
+            "_ensure_board6_card_patch": lambda *_a, **_k: "sha",
+            "_ensure_capacity_ui": lambda *_a, **_k: done,
+            "_ensure_5s_buttons": lambda *_a, **_k: done,
+            "_ensure_openwrt_updater": lambda *_a, **_k: {"installed": True},
+            "_verify_remote_openwrt_updater_ubus": lambda *_a, **_k: None,
+            "_set_root_password_ssh": lambda _ssh, pw: setattr(self, "password", pw),
+            "ssh_run": self._run,
+        }.items():
+            monkeypatch.setattr(po, name, value)
+
+    def _wait(self, *_a: Any, **kw: Any) -> Any:
+        self.waits.append(kw)
+        if self.password not in kw["passwords"]:
+            raise po.SSHHostKeyError("wrong password")
+        return types.SimpleNamespace(_f50pro_auth_password=self.password, close=lambda: None, get_transport=lambda: None)
+
+    def _run(self, _ssh: Any, cmd: str, *, check: bool = True, timeout: float = 60.0) -> tuple[int, str, str]:
+        self.log.append(cmd)
+        self.before(cmd)
+        if re.search(r"\breboot\b", cmd):
+            self.boot = 1
+            self.still_going_down = 2
+        for part, exc in list(self.fail.items()):
+            if part == cmd or len(part) > 4 and part in cmd:
+                raise self.fail.pop(part)
+        if "/proc/sys/kernel/random/boot_id" in cmd:
+            if self.boot and self.still_going_down:
+                self.still_going_down -= 1
+                return 0, self.BOOTS[0] + "\n", ""
+            return 0, self.BOOTS[self.boot] + "\n", ""
+        return 0, self.misc if "MISC_BCAB=" in cmd else "", ""
+
+    def provision(self, **kw: Any) -> dict[str, Any]:
+        kw = {"out_dir": self.out, "reboot_after": False, **kw}
+        return po.provision_openwrt(profile_id="2-dual-stock-openwrt", isolate_host=False, allow_planless_dev=True, **kw)
+
+    def saved(self, name: str = "openwrt-credentials.json") -> dict[str, Any]:
+        path = self.out / name
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def test_the_wifi_password_is_saved_before_the_device_uses_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """agy review 12 P1-1: a run that stopped later had set a random Wi-Fi password that was written down nowhere."""
+    router = _Router(monkeypatch, tmp_path)
+    seen: list[dict[str, Any]] = []
+    router.before = lambda cmd: seen.append(router.saved("openwrt-credentials.pending.json")) if ".key=" in cmd else None
+    monkeypatch.setattr(po, "_install_openclash_offline", MagicMock(side_effect=RuntimeError("apk add failed")))
+    with pytest.raises(RuntimeError, match="apk add failed"):
+        router.provision(include_openclash=True, wifi_ssid="Mine")
+    key = seen[0]["wifi_password"]
+    assert any(f".key='{key}'" in cmd for cmd in router.log)
+    assert (router.saved()["wifi_ssid"], router.saved()["wifi_password"]) == ("Mine", key)
+    assert not (tmp_path / "openwrt-credentials.pending.json").exists()
+
+
+def test_a_cut_while_the_wifi_is_being_set_leaves_a_record(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    write_json(tmp_path / "openwrt-credentials.json", {"password": "", "wifi_ssid": "Old", "wifi_password": "old-wifi-pw"})
+    router = _Router(monkeypatch, tmp_path)
+    router.fail[".key="] = OSError("link lost")
+    with pytest.raises(RuntimeError, match="link lost"):
+        router.provision(wifi_ssid="New", wifi_password="new-wifi-pw")
+    assert router.saved()["wifi_password"] == "old-wifi-pw"
+    pending = router.saved("openwrt-credentials.pending.json")
+    assert (pending["wifi_ssid"], pending["wifi_password"]) == ("New", "new-wifi-pw") and "password" not in pending
+    router.provision(wifi_ssid="New")
+    assert router.saved()["wifi_password"] == "new-wifi-pw"
+
+
+def test_the_password_of_an_interrupted_run_is_kept_when_it_works(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """agy review 12 P1-4: without a new password in the second run, the next commands did not find the one in use."""
+    pending = tmp_path / "openwrt-credentials.pending.json"
+    write_json(pending, {"password": "pending-pw", "wifi_ssid": "Mine", "wifi_password": "pending-wifi"})
+    router = _Router(monkeypatch, tmp_path, password="pending-pw")
+    res = router.provision()
+    assert router.saved()["password"] == "pending-pw" and router.saved()["wifi_password"] == "pending-wifi"
+    assert not pending.exists() and res["credentials_file"] == str(tmp_path / "openwrt-credentials.json")
+
+
+@pytest.mark.parametrize("lost", ["", "sync", "reboot"])
+def test_a_restart_that_cuts_its_own_answer_off_is_no_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lost: str) -> None:
+    """agy review 12 P1-2: ssh_run raises for a lost answer whatever `check` says, and five seconds are short for a sync."""
+    router = _Router(monkeypatch, tmp_path)
+    if lost:
+        router.fail[lost] = OSError("SSH command ended without remote exit status (rc=-1)")
+    assert router.provision(reboot_after=True)["status"] == "OPENWRT_PROVISIONED"
+    restart = [cmd for cmd in router.log if "reboot" in cmd]
+    assert len(restart) == 1 and restart[0].startswith("setsid ") and "sync" in router.log
+
+
+def test_the_system_that_is_going_down_is_not_taken_for_the_new_one(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    router = _Router(monkeypatch, tmp_path)
+    router.provision(reboot_after=True)
+    assert router.still_going_down == 0 and len(router.waits) == 4  # before, twice the old system, the new one
+
+
+def test_a_once_only_usb_mode_survives_the_last_restart(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """agy review 12 P3-1: the firmware ends a once-only mode with the next restart, and that was the kit's own."""
+    router = _Router(monkeypatch, tmp_path)
+
+    def switch(ssh: Any, **_k: Any) -> Any:
+        router.usb = "rndis"
+        return ssh, {"reconnected": True}
+
+    monkeypatch.setattr(po, "_apply_usb_net_mode_transition", switch)
+    router.provision(reboot_after=True, usb_net_mode="rndis")
+    again = next(i for i, cmd in enumerate(router.log) if "device-usb set-net 'rndis' once 1" in cmd)
+    assert again < next(i for i, cmd in enumerate(router.log) if "reboot" in cmd)
+
+
+def test_the_network_settings_are_saved_without_an_output_folder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """agy review 12 P3-4."""
+    router = _Router(monkeypatch, tmp_path)
+    router.provision(out_dir=None, credentials_file=tmp_path / "creds.json")
+    assert router.waits[0]["snapshot_path"] == tmp_path / "host_network_snapshot.json"
+
+
+def test_a_failed_clean_up_does_not_hide_what_went_wrong(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """agy review 12 P3-5."""
+    router = _Router(monkeypatch, tmp_path)
+
+    def install(*_a: Any, _rollback_ctx: dict[str, str], **_k: Any) -> dict[str, Any]:
+        _rollback_ctx.update(stage_q="'/tmp/stage'", stage_remote="/tmp/stage", restore_cmd="restore-it")
+        return {"installed": True}
+
+    monkeypatch.setattr(po, "_ensure_openwrt_updater", install)
+    monkeypatch.setattr(po, "_verify_remote_openwrt_updater_ubus", MagicMock(side_effect=RuntimeError("rpcd is down")))
+    router.fail["rm -rf '/tmp/stage'"] = OSError("socket closed")
+    with pytest.raises(RuntimeError, match="rpcd is down"):
+        router.provision()
+
+
+@_NEEDS_SH
+@pytest.mark.parametrize("retry", [False, True])
+def test_dns_and_dhcp_come_back_when_openclash_cannot_be_installed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, retry: bool) -> None:
+    """agy review 12 P1-3: the start link and the other files of the package were not put back, and a retry did not try."""
+    root = tmp_path / "router"
+    files = {
+        "etc/apk/world": "dnsmasq", "lib/apk/db": "installed", "usr/sbin/dnsmasq": "program", "etc/init.d/dnsmasq": "service",
+        "etc/config/dhcp": "leases", "usr/share/dnsmasq/rfc6761.conf": "names", "usr/lib/dnsmasq/dhcp-script.sh": "script",
+        "etc/rc.d/S19dnsmasq": "start link",
+    }
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")
+    (root / "tmp").mkdir()
+    shell = root / "tools.sh"
+    listed = "\\n".join(n for n in files if n.startswith(("usr/", "etc/init.d", "etc/config")))
+    shell.write_text(
+        'apk() {\n  case " $* " in\n'
+        f'    *" -L dnsmasq "*) printf "dnsmasq-2.90-r4 contains:\\n{listed}\\n" ;;\n'
+        '    *" --simulate "*|*"tmp/oc-sim "*) return 0 ;;\n'
+        '    *" del "*) rm -f running usr/sbin/dnsmasq etc/init.d/dnsmasq etc/rc.d/S19dnsmasq usr/share/dnsmasq/* usr/lib/dnsmasq/* ;;\n'
+        '    *" add "*) [ -z "$CUT" ] || : > dead; return 1 ;;\n'
+        '    *" info "*) [ ! -f usr/sbin/dnsmasq ] || echo dnsmasq ;;\n  esac\n}\n'
+        'service() { [ -f dead ] || [ "$1" != start ] || [ ! -f usr/sbin/dnsmasq ] || : > running; }\n'
+        'tar() { [ -f dead ] || command tar "$@"; }\nrm() { [ -f dead ] || command rm "$@"; }\n'
+        "pidof() { [ -f running ]; }\npgrep() { [ -f running ]; }\nsleep() { :; }\n",
+        encoding="utf-8", newline="\n",
+    )
+    (root / "running").touch()
+    oc = tmp_path / "tools" / "openclash-offline"
+    oc.mkdir(parents=True)
+    for name in ("dnsmasq-full-2.93.apk", "luci-app-openclash-0.48.apk", "mihomo-linux-arm64.gz", "GeoSite.dat", "Country.mmdb"):
+        (oc / name).write_bytes(b"x")
+    cut = {"now": retry}  # the first attempt ends right after the old package was removed: nothing later has an effect
+
+    def run(_ssh: Any, cmd: str, *, check: bool = True, timeout: float = 60.0) -> tuple[int, str, str]:
+        if "has_apk=" in cmd:
+            has = int((root / "usr/sbin/dnsmasq").is_file())
+            return 0, f"has_apk=1\nkver=6.12.94\nhas_dnsmasq={has}\nhas_dnsmasq_full=0\nhas_kmod_tun=1\nhas_kmod_ct=1\n", ""
+        if "apk" not in cmd:
+            return 0, "", ""
+        script = cmd.replace("/etc/init.d/dnsmasq ", "service ")
+        for old, new in ((" -C / ", " -C . "), ("/$_p", "./$_p"), ("cd / ", "cd . "), ("/tmp/", "tmp/"), ("/etc/apk", "etc/apk"), ("/lib/apk", "lib/apk")):
+            script = script.replace(old, new)
+        if cut["now"] and "apk add" in script:
+            cut["now"] = False
+            _REAL_RUN(["sh", "-c", "CUT=1; . ./tools.sh; " + script], cwd=root, capture_output=True, timeout=60)
+            (root / "dead").unlink()
+            raise OSError("link lost")
+        res = _REAL_RUN(["sh", "-c", ". ./tools.sh; " + script], cwd=root, capture_output=True, text=True, timeout=60)
+        if check and res.returncode:
+            raise RuntimeError(f"rc={res.returncode} {res.stderr}")
+        return res.returncode, res.stdout, res.stderr
+
+    monkeypatch.setattr(po, "ssh_run", run)
+    monkeypatch.setattr(po, "sftp_put_bytes", lambda *_a, **_k: None)
+    if retry:
+        with pytest.raises(OSError, match="link lost"):
+            po._install_openclash_offline(None, None, tools_dir=tmp_path / "tools")
+        assert not (root / "usr/sbin/dnsmasq").exists()
+    with pytest.raises(RuntimeError, match="rc=1"):
+        po._install_openclash_offline(None, None, tools_dir=tmp_path / "tools")
+    assert {n: (root / n).read_text(encoding="utf-8") for n in files if (root / n).is_file()} == files
+    assert (root / "running").exists() and not (root / "tmp/oc-dnsmasq-bak.tar").exists()
+
+
+def _openwrt_answers(monkeypatch: pytest.MonkeyPatch, *, uptime: int, up_at: float, oc_at: float = 0) -> dict[str, float]:
+    now = _fake_time(monkeypatch, ve)
+    ports = "p9090=tcp 0 0 :::9090\np7874=\ndns_srv=\ncfg=\n"
+    monkeypatch.setattr(ve, "connect_ssh", lambda *_a, **_k: MagicMock())
+    monkeypatch.setattr(
+        ve, "ssh_run",
+        lambda _s, cmd, **_k: (0, (ports if now["t"] >= oc_at else ports.replace("tcp 0 0 :::9090", "")) if "p9090=" in cmd
+                               else f"model=f50pro\nopenwrt_id=OpenWrt\nlinux_slot=b\nuptime={uptime}\n", ""),
+    )
+
+    def urlopen(_url: str, timeout: float = 5) -> Any:
+        if now["t"] < up_at:
+            raise urllib.error.URLError("connection refused")
+        return contextlib.nullcontext(types.SimpleNamespace(status=200))
+
+    monkeypatch.setattr(ve.urllib.request, "urlopen", urlopen)
+    return now
+
+
+def test_the_check_gives_a_fresh_start_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """agy review 12 P2-1: SSH answers before the web page and OpenClash do."""
+    _openwrt_answers(monkeypatch, uptime=30, up_at=60, oc_at=40)
+    rep = ve._probe_openwrt("192.168.77.1", resolve_auth_context(), True)
+    assert rep["luci_http_status"] == 200 and rep["openclash_9090_listening"] and "luci_http_error" not in rep
+    now = _openwrt_answers(monkeypatch, uptime=4000, up_at=60)
+    rep = ve._probe_openwrt("192.168.77.1", resolve_auth_context(), False)
+    assert "connection refused" in rep["luci_http_error"] and now["t"] == 0, "a system that has been up for long is not waited for"
+
+
+def test_a_link_that_breaks_during_the_check_is_a_result(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """agy review 12 P3-3: the check ended with a traceback instead of a report."""
+    monkeypatch.setattr(ve, "audit_default_routes", lambda **_k: {"usb_default_route_leak": False})
+    monkeypatch.setattr(ve, "connect_ssh", lambda *_a, **_k: MagicMock())
+    monkeypatch.setattr(ve, "ssh_run", MagicMock(side_effect=EOFError("closed")))
+    rep = ve.verify_environment(profile_id="2-dual-stock-openwrt", out_path=tmp_path / "e2e.json")
+    assert rep["overall_status"] == "FAIL" and rep["checks"]["openwrt_ssh"]["status"] == "FAIL"
+    assert (tmp_path / "e2e.json").is_file()
+
+    def adb(cmd: list[str], **_k: Any) -> Any:
+        said = {"get-state": "device", "ro.boot.slot_suffix": "_a"}.get(cmd[-1], "0" if "id -u" in cmd[-1] else ":2333 :1146")
+        return subprocess.CompletedProcess(cmd, 0, said, "")
+
+    monkeypatch.setattr(ve.subprocess, "run", adb)
+    monkeypatch.setattr(ve, "resolve_android_su_bin", MagicMock(side_effect=subprocess.TimeoutExpired("adb", 10)))
+    assert ve._probe_android(Path("adb"))["slot_suffix"] == "_a"
+
+
+OPENWRT_UP = {"reachable": True, "model": "f50pro", "active_os": "openwrt", "slot_suffix": "_b", "luci_http_status": 200}
+ANDROID_UP = {"reachable": True, "slot_suffix": "_a", "su_id": "0", "ports": ":2333 :1146"}
+
+
+@pytest.mark.parametrize(
+    ("openwrt", "android", "verdict"),
+    [(OPENWRT_UP, {}, "PASS"), ({}, ANDROID_UP, "PASS"), ({}, {}, "FAIL")],
+)
+def test_without_a_profile_one_running_system_is_enough(openwrt: dict[str, Any], android: dict[str, Any], verdict: str) -> None:
+    """agy review 12 P2-2: both systems had to answer at once, which no device can do."""
+    rep = ve.evaluate_e2e_checks(profile_id=None, host_routes={}, openwrt=openwrt, android=android)
+    assert rep["overall_status"] == verdict
+
+
+def test_routes_that_could_not_be_checked_are_not_called_clean() -> None:
+    """agy review 12 P2-3."""
+    rep = ve.evaluate_e2e_checks(
+        profile_id="1-android-ufi", host_routes={"audit_incomplete": True, "warning": "no ip command"}, openwrt={}, android=ANDROID_UP
+    )
+    check = rep["checks"]["host_route_isolation"]
+    assert check["status"] == "NOT_TESTED" and "no ip command" in check["detail"] and rep["overall_status"] == "PASS"
+
+
+class _LinuxPc:
+    """A Linux PC with one F50 Pro interface: `ip` and `nmcli` work on `self.addrs`."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, addrs: list[tuple[str, int, bool]], *, nmcli: bool) -> None:
+        self.addrs, self.nmcli = addrs, nmcli
+        self.ran: list[str] = []
+        self.refuse: set[str] = set()
+        nic = {"name": "usb0", "device": "usb0", "vid": "1d6b", "pid": "0104"}
+        for name, value in {
+            "detect_host_platform": lambda: "linux-x64",
+            "_detect_linux_net_candidates": lambda: [nic],
+            "audit_default_routes": lambda **_k: {"usb_default_route_leak": False},
+            "_run_cmd": self._read,
+            "_run_priv_posix": self._write,
+        }.items():
+            monkeypatch.setattr(hn, name, value)
+        monkeypatch.setattr(hn.shutil, "which", lambda tool: f"/usr/bin/{tool}" if nmcli or tool != "nmcli" else None)
+
+    def _read(self, cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
+        said = "Wired" if "GENERAL.CONNECTION" in cmd else ""
+        if cmd[0] == "ip":
+            infos = [{"family": "inet", "local": a, "prefixlen": n, **({"dynamic": True} if dyn else {})} for a, n, dyn in self.addrs]
+            said = json.dumps([{"ifname": "usb0", "addr_info": infos}])
+        return subprocess.CompletedProcess(cmd, 0, said, "")
+
+    def _write(self, cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+        line = " ".join(cmd)
+        self.ran.append(line)
+        if any(part in line for part in self.refuse):
+            return subprocess.CompletedProcess(cmd, 1, "", "not possible now")
+        found = re.search(r"addr (replace|del|flush|add) (?:dev usb0|([\d.]+)/(\d+))", line)
+        if found and found[1] == "flush":
+            self.addrs = []
+        elif found and found[1] == "del":
+            gone = next((x for x in self.addrs if x[0] == found[2]), None)
+            net = ipaddress.ip_network(f"{found[2]}/{found[3]}", strict=False)
+            if gone is not None and next(x for x in self.addrs if ipaddress.ip_address(x[0]) in net) == gone:
+                self.addrs = [x for x in self.addrs if ipaddress.ip_address(x[0]) not in net]  # Linux drops the secondary ones too
+            else:
+                self.addrs = [x for x in self.addrs if x != gone]
+        elif found:
+            self.addrs = [x for x in self.addrs if x[0] != found[2]] + [(found[2], int(found[3]), False)]
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+
+@pytest.mark.parametrize("mode", ["management", "internet-exit"])
+def test_settings_networkmanager_will_not_reapply_are_activated(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """agy review 12 P2-4: the refusal was ignored, so the PC could still get its default route from the device."""
+    pc = _LinuxPc(monkeypatch, [("192.168.77.12", 24, False)], nmcli=True)
+    pc.refuse = {"dev reapply"}
+    hn.isolate_usb_rndis_adapter(mode=mode)
+    assert any("con up Wired" in line for line in pc.ran)
+    pc.refuse = {"dev reapply", "con up"}
+    with pytest.raises(RuntimeError, match="not possible now"):
+        hn.isolate_usb_rndis_adapter(mode=mode)
+
+
+def test_without_networkmanager_the_old_address_goes_and_comes_back(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """agy review 12 P2-4: the leased address stayed next to the new one, and undoing it was always refused."""
+    pc = _LinuxPc(monkeypatch, [("192.168.77.150", 24, True), ("10.9.8.7", 16, False)], nmcli=False)
+    snap = tmp_path / "snap.json"
+    hn.isolate_usb_rndis_adapter(snapshot_path=snap)
+    assert [a for a, _n, _d in pc.addrs] == ["192.168.77.12"]
+    assert hn.restore_network_snapshot(snap)["all_restored"] is True
+    assert [(a, n) for a, n, _d in pc.addrs] == [("10.9.8.7", 16)], "a leased address comes from DHCP again"
+    monkeypatch.setattr(hn, "_snapshot_linux_iface", lambda name: {"platform": "linux", "iface": name, "ip_addr_json": []})
+    assert hn.restore_network_snapshot(snap)["all_restored"] is True, "unplugged: nothing is left to undo"
+
+
+def test_a_mac_without_a_router_gets_its_settings_back(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """agy review 12 P2-5: the word on the next line was taken for the router."""
+    ran: list[list[str]] = []
+    info = "Manual Configuration\nIP address: 10.0.0.5\nSubnet mask: 255.255.0.0\nRouter:\nClient ID:\nIPv6: Automatic"
+    write_json(tmp_path / "s.json", {
+        "applied_static_ip": "192.168.77.12",
+        "entries": [{"platform": "macos", "network_service": "F50", "device": "en9", "getinfo": info, "getdnsservers": ""}],
+    })
+    monkeypatch.setattr(hn, "_snapshot_macos_service", lambda *_a: {"getinfo": "IP address: 192.168.77.12"})
+    monkeypatch.setattr(hn, "_run_priv_posix", lambda cmd, **_k: ran.append(cmd))
+    hn.restore_network_snapshot(tmp_path / "s.json")
+    assert ["networksetup", "-setmanual", "F50", "10.0.0.5", "255.255.0.0", ""] in ran
+
+
+def test_internet_exit_does_not_claim_what_it_did_not_do(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """agy review 12 P3-2: every error was swallowed, and the command always ended with 0."""
+    pc = _LinuxPc(monkeypatch, [("192.168.77.12", 24, False)], nmcli=True)
+    monkeypatch.setattr(sys, "argv", ["host_network.py", "isolate", "--mode", "internet-exit"])
+    assert hn.main() == 0 and any("ipv4.method auto" in line for line in pc.ran)
+    monkeypatch.setattr(hn, "_detect_linux_net_candidates", lambda: [])
+    assert hn.main() == 1
+    monkeypatch.setattr(hn, "_detect_linux_net_candidates", MagicMock(side_effect=OSError("no /sys")))
+    with pytest.raises(OSError, match="no /sys"):
+        hn.main()
+
+
 # ---------------------------------------------------------------- the window
 
 
@@ -1377,3 +1981,39 @@ def test_the_window_says_that_a_system_is_still_incomplete() -> None:
     assert "状态干净" not in _format_reconcile_summary(rep) and "状态干净" in _format_reconcile_summary({**rep, "unfinished_partitions": []})
     slots = {"a": {"detected_role": "empty_or_unbootable"}, "b": {"detected_role": "openwrt_write_unfinished"}}
     assert "重新刷一次" in _format_rescue_slot_status({"slots": slots, "targets": []})
+
+
+def test_planless_android_checks_the_android_usb_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ve, "resolve_tool", lambda *_: None)
+    monkeypatch.setattr(ve, "_probe_android", lambda *_a, **_k: ANDROID_UP)
+    monkeypatch.setattr(ve, "_probe_openwrt", lambda *_a, **_k: {})
+    monkeypatch.setattr(ve, "audit_default_routes", lambda include_zte_android: {"usb_default_route_leak": include_zte_android})
+    assert ve.verify_environment(expected_android_slot="a")["checks"]["host_route_isolation"]["status"] == "FAIL"
+
+
+def test_iproute2_needs_a_snapshot_before_removing_static_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
+    pc = _LinuxPc(monkeypatch, [("10.9.8.7", 16, False)], nmcli=False)
+    with pytest.raises(RuntimeError, match="snapshot"):
+        hn.isolate_usb_rndis_adapter()
+    assert not pc.ran
+    pc.addrs = [("192.168.77.12", 24, False)]
+    assert hn.isolate_usb_rndis_adapter(mode="internet-exit")["ok"] is False
+    assert not pc.ran
+
+
+@pytest.mark.parametrize("new_id", ["", "same"])
+def test_reboot_must_be_observed(monkeypatch: pytest.MonkeyPatch, new_id: str) -> None:
+    client = MagicMock()
+    monkeypatch.setattr(po, "wait_for_openwrt_ssh", lambda *_a, **_kw: client)
+    monkeypatch.setattr(po, "_boot_id", lambda _s: new_id)
+    monkeypatch.setattr(po.time, "sleep", lambda _s: None)
+    with pytest.raises(TimeoutError):
+        po._reconnect_after_reboot("router", "same")
+    assert client.close.called
+
+
+def test_reboot_rejected_by_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(po, "_boot_id", lambda _s: "old")
+    monkeypatch.setattr(po, "ssh_run", lambda _s, cmd, **_kw: (int(cmd == po.DETACHED_REBOOT_CMD), "", ""))
+    with pytest.raises(RuntimeError, match="reboot"):
+        po._save_and_reboot(None)

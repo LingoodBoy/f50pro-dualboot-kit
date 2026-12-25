@@ -6,11 +6,12 @@ import json
 import re
 import shlex
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 _ORIG_URLOPEN = urllib.request.urlopen
 
@@ -40,7 +41,7 @@ from common import (
     win_no_window_kwargs,
     write_json,
 )
-from host_network import audit_default_routes
+from host_network import audit_default_routes, public_route_audit
 from provision_android import _adb, _su, resolve_android_su_bin
 from provision_openwrt import connect_ssh, ssh_run, verify_openwrt_target_identity, verify_target_identity_with_runner
 
@@ -68,6 +69,7 @@ def _parse_openwrt_boot_evidence(out: str) -> dict[str, Any]:
             "button_long",
             "usb_get",
             "usb_mode",
+            "uptime",
         ):
             k, v = line.split("=", 1)
             fields[k] = v.strip()
@@ -138,6 +140,8 @@ def _parse_openwrt_boot_evidence(out: str) -> dict[str, Any]:
     }
     if usb_mode:
         out_info["usb_mode"] = usb_mode
+    if (fields.get("uptime") or "").isdigit():
+        out_info["uptime_s"] = int(fields["uptime"])
     return out_info
 
 
@@ -191,7 +195,7 @@ def _probe_openwrt(
                 return report
         _, out, _ = ssh_run(
             ssh,
-            "printf 'model=%s\\nboard_id=%s\\nwifi_device=%s\\nopenwrt_id=%s\\ncmdline=%s\\nbootargs=%s\\nlinux_slot=%s\\nandroid_slot=%s\\nbutton_long=%s\\nusb_get=%s\\nusb_mode=%s\\n' "
+            "printf 'model=%s\\nboard_id=%s\\nwifi_device=%s\\nopenwrt_id=%s\\ncmdline=%s\\nbootargs=%s\\nlinux_slot=%s\\nandroid_slot=%s\\nbutton_long=%s\\nusb_get=%s\\nusb_mode=%s\\nuptime=%s\\n' "
             "\"$(cat /etc/mu300/model 2>/dev/null)\" "
             "\"$(cat /proc/driver/board_id 2>/dev/null)\" "
             "\"$(uci -q get unisoc_modem.main.wifi_device 2>/dev/null)\" "
@@ -202,45 +206,70 @@ def _probe_openwrt(
             "\"$(cat /run/mu300/android-slot 2>/dev/null || true)\" "
             "\"$(uci -q get unisoc_modem.main.f50pro_button_long 2>/dev/null)\" "
             "\"$(/usr/libexec/unisoc-modem/device-usb get 2>/dev/null || true)\" "
-            "\"$(m=$(sed -n 's/^mode=//p' /etc/unisoc-modem/usb-boot.conf 2>/dev/null | head -n 1); [ -n \"$m\" ] && printf '%s' \"$m\" || uci -q get u30pro.usb.mode || true)\" && "
+            "\"$(m=$(sed -n 's/^mode=//p' /etc/unisoc-modem/usb-boot.conf 2>/dev/null | head -n 1); [ -n \"$m\" ] && printf '%s' \"$m\" || uci -q get u30pro.usb.mode || true)\" "
+            "\"$(cut -d. -f1 /proc/uptime 2>/dev/null)\" && "
             "(df -k / /mnt/mu300-disk 2>/dev/null || df /) | tail -n 1",
             check=False,
         )
         parsed = _parse_openwrt_boot_evidence(out)
         report["reachable"] = True
         report.update(parsed)
+        # After a start SSH answers before the web page and OpenClash do.
+        ready_by = time.monotonic() + max(0, _SERVICES_READY_S - parsed.get("uptime_s", _SERVICES_READY_S))
         if check_openclash:
-            oc_rc, oc_out, _ = ssh_run(
-                ssh,
-                "L_SOCK=\"$( (command -v ss >/dev/null 2>&1 && ss -tuln || netstat -lunt) 2>/dev/null || true )\"; "
-                "printf 'p9090=%s\\np7874=%s\\ndns_srv=%s\\ncfg=%s\\n' "
-                "\"$(printf '%s\\n' \"$L_SOCK\" | grep -E '(:|:::)9090([[:space:]]|$)' | head -n 1)\" "
-                "\"$(printf '%s\\n' \"$L_SOCK\" | grep -E '(:|:::)7874([[:space:]]|$)' | head -n 1)\" "
-                "\"$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null || true)\" "
-                "\"$(uci -q get openclash.config.config_path 2>/dev/null || true)\"",
-                check=False,
-            )
-            oc_fields: dict[str, str] = {}
-            for ln in oc_out.splitlines():
-                if "=" in ln:
-                    k, v = ln.split("=", 1)
-                    oc_fields[k.strip()] = v.strip()
-            has_structured = "p9090" in oc_fields or "dns_srv" in oc_fields
-            has_9090 = (":9090" in oc_fields.get("p9090", "")) or (":9090" in oc_out and not has_structured)
-            has_7874 = ":7874" in oc_fields.get("p7874", "")
-            dns_srv = oc_fields.get("dns_srv", "")
-            dns_points_7874 = "#7874" in dns_srv
-            report["openclash_9090_listening"] = has_9090
-            report["openclash_dns_7874_listening"] = has_7874
-            report["openclash_dnsmasq_servers"] = dns_srv
-            report["openclash_config_path"] = oc_fields.get("cfg", "")
-            if oc_rc != 0 or not oc_out.strip():
-                report["openclash_dns_ok"] = False
-            else:
-                report["openclash_dns_ok"] = (not dns_points_7874) or has_7874
+            _until(lambda: _probe_openclash(ssh, report), ready_by)
+    except Exception as exc:  # the link broke off, or the device restarted: that is a result too
+        first_line = (str(exc).splitlines() or [""])[0][:200]
+        report.update(reachable=False, error=_redact_secret(f"SSH broke off during the check: {type(exc).__name__}: {first_line}", auth_ctx.password))
+        return report
     finally:
         ssh.close()
 
+    _until(lambda: _probe_luci(host, report), ready_by)
+    return report
+
+
+_SERVICES_READY_S = 180
+
+
+def _until(ready: Callable[[], bool], deadline: float) -> None:
+    while not ready() and time.monotonic() < deadline:
+        time.sleep(3)
+
+
+def _probe_openclash(ssh, report: dict[str, Any]) -> bool:
+    oc_rc, oc_out, _ = ssh_run(
+        ssh,
+        "L_SOCK=\"$( (command -v ss >/dev/null 2>&1 && ss -tuln || netstat -lunt) 2>/dev/null || true )\"; "
+        "printf 'p9090=%s\\np7874=%s\\ndns_srv=%s\\n' "
+        "\"$(printf '%s\\n' \"$L_SOCK\" | grep -E '(:|:::)9090([[:space:]]|$)' | head -n 1)\" "
+        "\"$(printf '%s\\n' \"$L_SOCK\" | grep -E '(:|:::)7874([[:space:]]|$)' | head -n 1)\" "
+        "\"$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null || true)\"",
+        check=False,
+    )
+    oc_fields: dict[str, str] = {}
+    for ln in oc_out.splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            oc_fields[k.strip()] = v.strip()
+    has_structured = "p9090" in oc_fields or "dns_srv" in oc_fields
+    has_9090 = (":9090" in oc_fields.get("p9090", "")) or (":9090" in oc_out and not has_structured)
+    has_7874 = ":7874" in oc_fields.get("p7874", "")
+    dns_srv = oc_fields.get("dns_srv", "")
+    dns_points_7874 = "#7874" in dns_srv
+    report["openclash_9090_listening"] = has_9090
+    report["openclash_dns_7874_listening"] = has_7874
+    report["openclash_dnsmasq_servers"] = dns_srv
+    if oc_rc != 0 or not oc_out.strip():
+        report["openclash_dns_ok"] = False
+    else:
+        report["openclash_dns_ok"] = (not dns_points_7874) or has_7874
+    return has_9090 and report["openclash_dns_ok"]
+
+
+def _probe_luci(host: str, report: dict[str, Any]) -> bool:
+    for key in ("luci_http_status", "luci_login_detected", "luci_http_error"):
+        report.pop(key, None)
     try:
         url = f"http://{host}/"
         if urllib.request.urlopen is _ORIG_URLOPEN:
@@ -263,7 +292,12 @@ def _probe_openwrt(
             report["luci_login_detected"] = any(tok in body for tok in ("luci", "sysauth", "openwrt"))
     except Exception as exc:
         report["luci_http_error"] = str(exc)
-    return report
+    return _luci_answers(report)
+
+
+def _luci_answers(openwrt: dict[str, Any]) -> bool:
+    status = openwrt.get("luci_http_status")
+    return status in (200, 302) or (status == 403 and openwrt.get("luci_login_detected") is True)
 
 
 def _probe_android(
@@ -302,7 +336,10 @@ def _probe_android(
         except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
             info["plan_identity_verified"] = False
             return info
-    su_bin = resolve_android_su_bin(adb_exe, serial=serial)
+    try:
+        su_bin = resolve_android_su_bin(adb_exe, serial=serial)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        su_bin = "su"
     q_id = shlex.quote("id -u")
     q_ports = shlex.quote("ss -tln | grep -E ':(2333|1146) ' || true")
     for key, args in (
@@ -353,6 +390,11 @@ def evaluate_e2e_checks(
 
     if host_routes.get("usb_default_route_leak"):
         checks["host_route_isolation"] = _rec("FAIL", "USB default gateway leak detected")
+    elif prof and not need_ow and host_routes.get("audit_incomplete"):
+        checks["host_route_isolation"] = _rec(
+            "NOT_TESTED",
+            f"Host routes could not be checked: {host_routes.get('warning') or 'missing route inspection tool'}",
+        )
     elif prof and not need_ow:
         checks["host_route_isolation"] = _rec(
             "NOT_APPLICABLE",
@@ -377,8 +419,8 @@ def evaluate_e2e_checks(
         test_ow, test_an = True, False
     elif expected_active_os == "android":
         test_ow, test_an = False, True
-    elif prof and prof["openwrt"] and prof["android_root"]:
-        # Profile 3 (3-dual-full): whichever slot is currently booted is actively required; the other cannot respond simultaneously.
+    elif need_ow and need_and:
+        # Profile 3 (3-dual-full), or no profile given: whichever slot is currently booted is actively required; the other cannot respond simultaneously.
         if ow_reachable and not an_reachable:
             test_ow, test_an = True, False
         elif an_reachable and not ow_reachable:
@@ -420,7 +462,7 @@ def evaluate_e2e_checks(
             )
             luci_status = openwrt.get("luci_http_status")
             luci_login = openwrt.get("luci_login_detected")
-            luci_ok = luci_status in (200, 302) or (luci_status == 403 and luci_login is True)
+            luci_ok = _luci_answers(openwrt)
             luci_detail = f"http_status={luci_status or openwrt.get('luci_http_error')}"
             if luci_status == 403:
                 luci_detail += " (luci_login_detected=true)" if luci_login is True else " (403 without LuCI login page)"
@@ -562,7 +604,7 @@ def verify_environment(
     need_an = (profile is None or profile["android_root"]) and expected_active_os != "openwrt"
     if not (need_ow or need_an):
         raise ValueError("Expected active OS is outside the selected profile")
-    include_android_usb = bool(profile and profile["android_root"])
+    include_android_usb = need_an or bool(profile and profile["android_root"])
     host_routes = audit_default_routes(include_zte_android=include_android_usb)
     ow = _probe_openwrt(openwrt_host, ctx, check_openclash, plan=plan_obj) if need_ow else {}
     if exp_ow is None or exp_and is None:
@@ -622,7 +664,7 @@ def verify_environment(
         "profile": profile_id,
         "auth_context": ctx.to_public_metadata(),
         "checks": verdict["checks"],
-        "host_routes": host_routes,
+        "host_routes": public_route_audit(host_routes),
         "openwrt": ow,
         "android": an,
     }

@@ -1209,7 +1209,7 @@ def _try_openwrt_ssh_reboot_once(
         return None
 
     try:
-        from provision_openwrt import connect_ssh, ssh_run
+        from provision_openwrt import DETACHED_REBOOT_CMD, connect_ssh, ssh_run
 
         ctx = auth_context or resolve_auth_context(host=openwrt_host)
         ssh_kw: dict[str, Any] = {"passwords": ctx.candidate_passwords(), "timeout": 2.5}
@@ -1220,7 +1220,7 @@ def _try_openwrt_ssh_reboot_once(
             rc, model_out, _ = ssh_run(ssh, "cat /etc/mu300/model 2>/dev/null", check=False, timeout=3.0)
             if rc != 0 or model_out.strip() != "f50pro":
                 return None
-            ssh_run(ssh, "sync && reboot", check=False, timeout=3.0)
+            ssh_run(ssh, DETACHED_REBOOT_CMD, check=False, timeout=3.0)
             return {"method": "openwrt_ssh_reboot", "host": openwrt_host}
         finally:
             ssh.close()

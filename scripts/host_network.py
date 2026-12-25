@@ -694,6 +694,10 @@ def restore_network_snapshot(
             nm = entry.get("nm_state", {})
             # Unplugged: no interface is left, but NetworkManager keeps the isolated profile for the next plug-in.
             unplugged = bool(not cur.get("ip_addr_json") and nmcli and conn and nm)
+            if not cur.get("ip_addr_json") and not unplugged:
+                # Addresses set with `ip` went away together with the interface.
+                results.append({"iface": ifname, "status": "already_absent_unplugged"})
+                continue
             if unplugged:
                 cur_ips = [a.split("/", 1)[0].strip() for a in _linux_nm_state(nmcli, conn)["ipv4.addresses"].split(",") if a.strip()]
             if not force and cur_ips != [applied_ip]:
@@ -729,12 +733,7 @@ def restore_network_snapshot(
                 if unplugged:
                     rb = {"nm_state": _linux_nm_state(nmcli, conn)}
                 else:
-                    r_reapply = _run_priv_posix([nmcli, "dev", "reapply", ifname], check=False)
-                    if r_reapply.returncode != 0:
-                        r_up = _run_priv_posix([nmcli, "con", "up", conn], check=False)
-                        if r_up.returncode != 0:
-                            err_msg = (r_up.stderr or r_up.stdout or r_reapply.stderr or r_reapply.stdout).strip()
-                            raise RuntimeError(f"Failed applying restored NetworkManager settings on {ifname}: {err_msg}")
+                    _apply_nm_profile(nmcli, conn, ifname, "restored")
                     rb = _snapshot_linux_iface(ifname)
                 rb_nm = rb.get("nm_state") if isinstance(rb, dict) else None
                 if not isinstance(rb_nm, dict):
@@ -792,8 +791,11 @@ def restore_network_snapshot(
                     )
                 results.append({"iface": ifname, "status": "restored_nmcli"})
             else:
-                _run_priv_posix(["ip", "addr", "flush", "dev", ifname], check=False)
-                results.append({"iface": ifname, "status": "flushed_ip"})
+                _run_priv_posix(["ip", "-4", "addr", "flush", "dev", ifname], check=False)
+                static = [ai for ai in _live_ipv4(entry.get("ip_addr_json")) if not ai.get("dynamic")]  # the others come from DHCP
+                for ai in static:
+                    _run_priv_posix(["ip", "addr", "replace", f"{ai['local']}/{ai.get('prefixlen') or 24}", "dev", ifname])
+                results.append({"iface": ifname, "status": "restored_static" if static else "flushed_ip"})
         elif plat == "macos":
             svc = entry["network_service"]
             cur = _snapshot_macos_service(svc, entry["device"])
@@ -802,9 +804,9 @@ def restore_network_snapshot(
                 continue
             orig_info = entry.get("getinfo", "")
             if "Manual Configuration" in orig_info:
-                m_ip = re.search(r"^IP address:\s*(\S+)", orig_info, re.M)
-                m_mask = re.search(r"^Subnet mask:\s*(\S+)", orig_info, re.M)
-                m_gw = re.search(r"^Router:\s*(\S+)", orig_info, re.M)
+                m_ip = re.search(r"^IP address:[ \t]*(\S+)", orig_info, re.M)
+                m_mask = re.search(r"^Subnet mask:[ \t]*(\S+)", orig_info, re.M)
+                m_gw = re.search(r"^Router:[ \t]*(\S+)", orig_info, re.M)
                 if m_ip and m_mask:
                     gw = m_gw.group(1) if m_gw and m_gw.group(1) != "(null)" else ""
                     _run_priv_posix(["networksetup", "-setmanual", svc, m_ip.group(1), m_mask.group(1), gw])
@@ -1031,6 +1033,109 @@ def restore_network_snapshot(
     }
 
 
+_NOTHING_LEFT_TO_UNDO = ("flushed_ip", "already_absent_unplugged", "not_isolated")
+_PRIVATE_NIC_KEYS = frozenset({"serial", "serial_num", "pnp_id", "pnpdeviceid", "instanceid"})
+
+
+def public_route_audit(info: Any) -> Any:
+    """The same data for reports and error texts: a USB instance ID ends with the serial number of the device."""
+    if isinstance(info, dict):
+        return {k: public_route_audit(v) for k, v in info.items() if str(k).lower() not in _PRIVATE_NIC_KEYS}
+    if isinstance(info, (list, tuple)):
+        return [public_route_audit(v) for v in info]
+    if isinstance(info, str):
+        return re.sub(r"(?i)(VID_[0-9A-F]{4}&PID_[0-9A-F]{4}[^\\/\s'\"]*)\\+[^\\\s'\"]+", r"\1\\***", info)
+    return info
+
+
+def _detect_windows_net_candidates() -> list[dict[str, Any]]:
+    cand_raw = _ps(
+        "$ads = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } "
+        "| ForEach-Object { @{ name = $_.Name; ifIndex = $_.ifIndex; desc = $_.InterfaceDescription; pnp_id = $_.PnpDeviceID; "
+        "vid = if ($_.PnpDeviceID -match 'VID_([0-9A-Fa-f]{4})') { $Matches[1].ToLower() } else { '' }; "
+        "pid = if ($_.PnpDeviceID -match 'PID_([0-9A-Fa-f]{4})') { $Matches[1].ToLower() } else { '' }; "
+        "serial = if ($_.PnpDeviceID -match '\\\\([^\\\\]+)$') { $Matches[1] } else { '' } } }); "
+        "$ads | ConvertTo-Json -Depth 4 -Compress"
+    )
+    cands = json.loads(cand_raw) if cand_raw else []
+    return [cands] if isinstance(cands, dict) else cands
+
+
+def _apply_nm_profile(nmcli: str, conn: str, ifname: str, what: str) -> None:
+    """`dev reapply` refuses some changes, such as IPv6 on or off; activating the profile again applies all of them."""
+    res = _run_priv_posix([nmcli, "dev", "reapply", ifname], check=False)
+    if res.returncode == 0:
+        return
+    up = _run_priv_posix([nmcli, "con", "up", conn, "ifname", ifname], check=False)
+    if up.returncode != 0:
+        msg = (up.stderr or up.stdout or res.stderr or res.stdout).strip()
+        raise RuntimeError(f"Failed applying {what} NetworkManager settings on {ifname}: {msg}")
+
+
+def _live_ipv4(ip_addr_json: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    return [
+        ai
+        for blk in ip_addr_json or []
+        for ai in blk.get("addr_info") or []
+        if ai.get("local") and ai.get("family") in (None, "inet")
+    ]
+
+
+def _windows_isolation_off(target: dict[str, Any], static_ip: str) -> dict[str, Any]:
+    name = target["name"]
+    if static_ip not in [x.get("IPAddress") for x in _snapshot_windows_adapter(name).get("ips", [])]:
+        return {"iface": name, "status": "not_isolated"}
+    dhcp = _ps(
+        f"$ad = Get-NetAdapter -Name {_ps_quote(name)} -ErrorAction SilentlyContinue; "
+        "if ($ad) { "
+        "$reg = \"HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\$($ad.InterfaceGuid)\"; "
+        "if (Test-Path $reg) { Set-ItemProperty -Path $reg -Name EnableDHCP -Value 1 -Type DWord -ErrorAction SilentlyContinue; "
+        "Remove-ItemProperty -Path $reg -Name IPAddress,SubnetMask,DefaultGateway,NameServer -ErrorAction SilentlyContinue }; "
+        "Get-NetIPAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.PrefixOrigin -eq 'Manual' } | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue; "
+        "Set-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -Dhcp Enabled -AutomaticMetric Enabled -ErrorAction SilentlyContinue; "
+        "Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ResetServerAddresses -ErrorAction SilentlyContinue; "
+        "Set-DnsClient -InterfaceIndex $ad.ifIndex -RegisterThisConnectionsAddress $true -ErrorAction SilentlyContinue; "
+        "Enable-NetAdapterBinding -Name $ad.Name -ComponentID ms_tcpip6 -Confirm:$false -ErrorAction SilentlyContinue; "
+        "[string](Get-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).Dhcp }"
+    )
+    if "Enabled" not in str(dhcp):
+        raise RuntimeError(f"Windows did not switch {name!r} back to DHCP (administrator rights are required)")
+    return {"iface": name, "status": "restored_dhcp_internet_exit"}
+
+
+def _linux_isolation_off(target: dict[str, Any], static_ip: str) -> dict[str, Any]:
+    name = target["name"]
+    snap = _snapshot_linux_iface(name)
+    if static_ip not in [ai["local"] for ai in _live_ipv4(snap.get("ip_addr_json"))]:
+        return {"iface": name, "status": "not_isolated"}
+    nmcli = shutil.which("nmcli")
+    conn = snap.get("nm_connection", "")
+    if not nmcli or not conn or conn == "--":
+        # iproute2 cannot start DHCP. Keep the management address until the user can restore the snapshot.
+        return {"iface": name, "status": "needs_snapshot_or_dhcp_client"}
+    settings = {
+        "ipv4.method": "auto",
+        "ipv4.addresses": "",
+        "ipv4.gateway": "",
+        "ipv4.never-default": "no",
+        "ipv4.ignore-auto-dns": "no",
+        "ipv6.method": "auto",
+    }
+    _run_priv_posix([nmcli, "con", "mod", conn, *(x for kv in settings.items() for x in kv)])
+    _apply_nm_profile(nmcli, conn, name, "automatic")
+    return {"iface": name, "status": "restored_dhcp_internet_exit"}
+
+
+def _macos_isolation_off(target: dict[str, Any], static_ip: str) -> dict[str, Any]:
+    svc = target["network_service"]
+    if f"IP address: {static_ip}" not in _snapshot_macos_service(svc, target["device"]).get("getinfo", ""):
+        return {"network_service": svc, "status": "not_isolated"}
+    _run_priv_posix(["networksetup", "-setdhcp", svc])
+    _run_priv_posix(["networksetup", "-setdnsservers", svc, "Empty"], check=False)
+    _run_priv_posix(["networksetup", "-setv6automatic", svc], check=False)
+    return {"network_service": svc, "status": "restored_dhcp_internet_exit"}
+
+
 def isolate_usb_rndis_adapter(
     static_ip: str = "192.168.77.12",
     *,
@@ -1063,132 +1168,48 @@ def isolate_usb_rndis_adapter(
                 allow_connected=allow_host_route_hijack,
             )
             restored = rest.get("results", [])
-        elif plat == "win64":
-            try:
-                cand_raw = _ps(
-                    "$ads = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } "
-                    "| ForEach-Object { @{ name = $_.Name; ifIndex = $_.ifIndex; desc = $_.InterfaceDescription; pnp_id = $_.PnpDeviceID; "
-                    "vid = if ($_.PnpDeviceID -match 'VID_([0-9A-Fa-f]{4})') { $Matches[1].ToLower() } else { '' }; "
-                    "pid = if ($_.PnpDeviceID -match 'PID_([0-9A-Fa-f]{4})') { $Matches[1].ToLower() } else { '' }; "
-                    "serial = if ($_.PnpDeviceID -match '\\\\([^\\\\]+)$') { $Matches[1] } else { '' } } }); "
-                    "$ads | ConvertTo-Json -Depth 4 -Compress"
+        elif plat in ("win64", "linux-x64", "linux-arm64", "macos"):
+            cands = (
+                _detect_windows_net_candidates()
+                if plat == "win64"
+                else _detect_macos_candidates()
+                if plat == "macos"
+                else _detect_linux_net_candidates()
+            )
+            sel = select_target_usb_adapters(
+                cands,
+                target_iface=target_iface,
+                usb_topology=usb_topology,
+                include_zte_android=include_zte_android,
+                zte_android_only=zte_android_only,
+                target_pnp_id=target_pnp_id,
+            )
+            if sel["ambiguous"]:
+                raise RuntimeError(
+                    f"Multiple correlated F50 Pro network interfaces without disambiguation: {public_route_audit(sel['targets'])}"
                 )
-                cands = json.loads(cand_raw) if cand_raw else []
-                if isinstance(cands, dict):
-                    cands = [cands]
-                sel = select_target_usb_adapters(
-                    cands,
-                    target_iface=target_iface,
-                    usb_topology=usb_topology,
-                    include_zte_android=include_zte_android,
-                    zte_android_only=zte_android_only,
-                    target_pnp_id=target_pnp_id,
-                )
-                if not sel["ambiguous"]:
-                    for t in sel["targets"]:
-                        snap = _snapshot_windows_adapter(t["name"])
-                        live_ips = [x.get("IPAddress") for x in snap.get("ips", [])]
-                        if static_ip in live_ips:
-                            q_name = _ps_quote(t["name"])
-                            _ps(
-                                f"$ad = Get-NetAdapter -Name {q_name} -ErrorAction SilentlyContinue; "
-                                "if ($ad) { "
-                                "$reg = \"HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\$($ad.InterfaceGuid)\"; "
-                                "if (Test-Path $reg) { Set-ItemProperty -Path $reg -Name EnableDHCP -Value 1 -Type DWord -ErrorAction SilentlyContinue; "
-                                "Remove-ItemProperty -Path $reg -Name IPAddress,SubnetMask,DefaultGateway,NameServer -ErrorAction SilentlyContinue }; "
-                                "Get-NetIPAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.PrefixOrigin -eq 'Manual' } | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue; "
-                                "Set-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -Dhcp Enabled -AutomaticMetric Enabled -ErrorAction SilentlyContinue; "
-                                "Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ResetServerAddresses -ErrorAction SilentlyContinue; "
-                                "Set-DnsClient -InterfaceIndex $ad.ifIndex -RegisterThisConnectionsAddress $true -ErrorAction SilentlyContinue; "
-                                "Enable-NetAdapterBinding -Name $ad.Name -ComponentID ms_tcpip6 -Confirm:$false -ErrorAction SilentlyContinue }"
-                            )
-                            restored.append({"iface": t["name"], "status": "restored_dhcp_internet_exit"})
-            except Exception:
-                pass
-        elif plat in ("linux-x64", "linux-arm64"):
-            try:
-                cands = _detect_linux_net_candidates()
-                sel = select_target_usb_adapters(
-                    cands,
-                    target_iface=target_iface,
-                    usb_topology=usb_topology,
-                    include_zte_android=include_zte_android,
-                    zte_android_only=zte_android_only,
-                    target_pnp_id=target_pnp_id,
-                )
-                nmcli = shutil.which("nmcli")
-                if not sel["ambiguous"] and nmcli:
-                    for t in sel["targets"]:
-                        snap = _snapshot_linux_iface(t["name"])
-                        cur_ips = [ai.get("local") for blk in snap.get("ip_addr_json", []) for ai in blk.get("addr_info", [])]
-                        conn = snap.get("nm_connection", "")
-                        if static_ip in cur_ips and conn and conn != "--":
-                            _run_priv_posix(
-                                [
-                                    nmcli,
-                                    "con",
-                                    "mod",
-                                    conn,
-                                    "ipv4.method",
-                                    "auto",
-                                    "ipv4.addresses",
-                                    "",
-                                    "ipv4.gateway",
-                                    "",
-                                    "ipv4.never-default",
-                                    "no",
-                                    "ipv4.ignore-auto-dns",
-                                    "no",
-                                    "ipv6.method",
-                                    "auto",
-                                ]
-                            )
-                            _run_priv_posix([nmcli, "dev", "reapply", t["name"]], check=False)
-                            restored.append({"iface": t["name"], "status": "restored_dhcp_internet_exit"})
-            except Exception:
-                pass
-        elif plat == "macos":
-            try:
-                cands = _detect_macos_candidates()
-                sel = select_target_usb_adapters(
-                    cands,
-                    target_iface=target_iface,
-                    usb_topology=usb_topology,
-                    include_zte_android=include_zte_android,
-                    zte_android_only=zte_android_only,
-                    target_pnp_id=target_pnp_id,
-                )
-                if not sel["ambiguous"]:
-                    for t in sel["targets"]:
-                        svc = t["network_service"]
-                        snap = _snapshot_macos_service(svc, t["device"])
-                        if f"IP address: {static_ip}" in snap.get("getinfo", ""):
-                            _run_priv_posix(["networksetup", "-setdhcp", svc])
-                            _run_priv_posix(["networksetup", "-setdnsservers", svc, "Empty"], check=False)
-                            _run_priv_posix(["networksetup", "-setv6automatic", svc], check=False)
-                            restored.append({"network_service": svc, "status": "restored_dhcp_internet_exit"})
-            except Exception:
-                pass
+            undo = {"win64": _windows_isolation_off, "macos": _macos_isolation_off}.get(plat, _linux_isolation_off)
+            restored = [undo(t, static_ip) for t in sel["targets"]]
+        ok = plat not in ("win64", "linux-x64", "linux-arm64", "macos") or (
+            bool(restored)
+            and all(str(r["status"]).startswith("restored_") or r["status"] in _NOTHING_LEFT_TO_UNDO for r in restored)
+        )
         return {
             "host_platform": plat,
             "mode": "internet-exit",
             "isolated": [],
             "restored": restored,
-            "note": "Internet-exit mode active; target F50 Pro DHCP/default gateway enabled.",
+            "ok": ok,
+            "note": (
+                "网卡隔离已撤销或无需撤销，请检查 DHCP 和默认路由。 / Check DHCP and the default route before using internet exit."
+                if ok
+                else "没有完成切换，请检查 F50 Pro 网卡、原始快照和 DHCP 客户端 / "
+                "No F50 Pro network interface was switched (none found, or its settings were changed by someone else)."
+            ),
         }
 
     if plat == "win64":
-        cand_raw = _ps(
-            "$ads = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } "
-            "| ForEach-Object { @{ name = $_.Name; ifIndex = $_.ifIndex; desc = $_.InterfaceDescription; pnp_id = $_.PnpDeviceID; "
-            "vid = if ($_.PnpDeviceID -match 'VID_([0-9A-Fa-f]{4})') { $Matches[1].ToLower() } else { '' }; "
-            "pid = if ($_.PnpDeviceID -match 'PID_([0-9A-Fa-f]{4})') { $Matches[1].ToLower() } else { '' }; "
-            "serial = if ($_.PnpDeviceID -match '\\\\([^\\\\]+)$') { $Matches[1] } else { '' } } }); "
-            "$ads | ConvertTo-Json -Depth 4 -Compress"
-        )
-        cands = json.loads(cand_raw) if cand_raw else []
-        if isinstance(cands, dict):
-            cands = [cands]
+        cands = _detect_windows_net_candidates()
         sel = select_target_usb_adapters(
             cands,
             target_iface=target_iface,
@@ -1198,7 +1219,7 @@ def isolate_usb_rndis_adapter(
             target_pnp_id=target_pnp_id,
         )
         if sel["ambiguous"]:
-            raise RuntimeError(f"Multiple correlated F50 Pro adapters found on Windows without disambiguation: {sel['targets']}")
+            raise RuntimeError(f"Multiple correlated F50 Pro adapters found on Windows without disambiguation: {public_route_audit(sel['targets'])}")
         targets = sel["targets"]
         if not targets:
             return {"host_platform": "win64", "mode": mode, "isolated": [], "ignored": sel["ignored"], "status": "no_target_matched"}
@@ -1285,7 +1306,7 @@ $routes = @($allRoutes | Where-Object {{ ($_.DestinationPrefix -eq '0.0.0.0/0' -
             target_pnp_id=target_pnp_id,
         )
         if audit.get("usb_default_route_leak") or audit.get("audit_incomplete"):
-            raise RuntimeError(f"Windows default gateway leak or incomplete route audit after isolation: {audit}")
+            raise RuntimeError(f"Windows default gateway leak or incomplete route audit after isolation: {public_route_audit(audit)}")
         data["audit"] = audit
         data["ignored"] = sel["ignored"]
         return data
@@ -1301,7 +1322,7 @@ $routes = @($allRoutes | Where-Object {{ ($_.DestinationPrefix -eq '0.0.0.0/0' -
             target_pnp_id=target_pnp_id,
         )
         if sel["ambiguous"]:
-            raise RuntimeError(f"Multiple correlated F50 Pro USB interfaces on Linux without disambiguation: {sel['targets']}")
+            raise RuntimeError(f"Multiple correlated F50 Pro USB interfaces on Linux without disambiguation: {public_route_audit(sel['targets'])}")
         targets = sel["targets"]
         if not targets:
             return {"host_platform": plat, "mode": mode, "isolated": [], "ignored": sel["ignored"], "status": "no_target_matched"}
@@ -1337,9 +1358,18 @@ $routes = @($allRoutes | Where-Object {{ ($_.DestinationPrefix -eq '0.0.0.0/0' -
                             "disabled",
                         ]
                     )
-                    _run_priv_posix([nmcli, "dev", "reapply", ifname], check=False)
+                    _apply_nm_profile(nmcli, conn, ifname, "isolated")
                     updated.append({"name": ifname, "method": "nmcli", "connection": conn, "ip": static_ip})
                     continue
+            # First the others: removing the first address of a network also removes the later ones in it.
+            addresses = _live_ipv4(next(s for s in snapshots if s["iface"] == ifname).get("ip_addr_json"))
+            if snapshot_path is None and any(
+                not ai.get("dynamic") and (ai["local"] != static_ip or ai.get("prefixlen") != 24) for ai in addresses
+            ):
+                raise RuntimeError("请用 --snapshot 指定快照文件，保存网卡原有的静态地址后再隔离。")
+            for ai in addresses:
+                if ai["local"] != static_ip:
+                    _run_priv_posix(["ip", "addr", "del", f"{ai['local']}/{ai.get('prefixlen') or 24}", "dev", ifname], check=False)
             _run_priv_posix(["ip", "addr", "replace", f"{static_ip}/24", "dev", ifname])
             _run_priv_posix(["ip", "route", "del", "default", "dev", ifname], check=False)
             _run_priv_posix(["ip", "-6", "route", "del", "default", "dev", ifname], check=False)
@@ -1353,7 +1383,7 @@ $routes = @($allRoutes | Where-Object {{ ($_.DestinationPrefix -eq '0.0.0.0/0' -
             target_pnp_id=target_pnp_id,
         )
         if audit.get("usb_default_route_leak") or audit.get("audit_incomplete"):
-            raise RuntimeError(f"Linux default gateway leak or incomplete route audit after isolation: {audit}")
+            raise RuntimeError(f"Linux default gateway leak or incomplete route audit after isolation: {public_route_audit(audit)}")
         return {"host_platform": plat, "mode": mode, "isolated": updated, "ignored": sel["ignored"], "audit": audit}
 
     if plat == "macos":
@@ -1367,7 +1397,7 @@ $routes = @($allRoutes | Where-Object {{ ($_.DestinationPrefix -eq '0.0.0.0/0' -
             target_pnp_id=target_pnp_id,
         )
         if sel["ambiguous"]:
-            raise RuntimeError(f"Multiple correlated F50 Pro USB services on macOS without disambiguation: {sel['targets']}")
+            raise RuntimeError(f"Multiple correlated F50 Pro USB services on macOS without disambiguation: {public_route_audit(sel['targets'])}")
         targets = sel["targets"]
         if not targets:
             return {"host_platform": "macos", "mode": mode, "isolated": [], "ignored": sel["ignored"], "status": "no_target_matched"}
@@ -1392,7 +1422,7 @@ $routes = @($allRoutes | Where-Object {{ ($_.DestinationPrefix -eq '0.0.0.0/0' -
             target_pnp_id=target_pnp_id,
         )
         if audit.get("usb_default_route_leak") or audit.get("audit_incomplete"):
-            raise RuntimeError(f"macOS default gateway leak or incomplete route audit after isolation: {audit}")
+            raise RuntimeError(f"macOS default gateway leak or incomplete route audit after isolation: {public_route_audit(audit)}")
         return {"host_platform": "macos", "mode": mode, "isolated": updated, "ignored": sel["ignored"], "audit": audit}
 
     return {
@@ -1623,7 +1653,7 @@ def main() -> int:
         allow_host_route_hijack=bool(args.allow_host_route_hijack),
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0
+    return 0 if res.get("ok", True) else 1
 
 
 if __name__ == "__main__":

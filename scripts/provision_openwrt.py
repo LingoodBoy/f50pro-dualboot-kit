@@ -57,6 +57,7 @@ from host_network import (
     bind_inbox_rndis_driver,
     clear_negative_usbflags_rndis,
     isolate_usb_rndis_adapter,
+    public_route_audit,
 )
 
 BOARD6_BEFORE_SHA256 = "f012519ac05c10e1f5ccdaa3dddb86eafe78c2ae11fc0ddb37a9eb8ae79c5b47"
@@ -496,6 +497,7 @@ def _extract_win_broken_ncm_com_port(
     if not has_broken_ncm:
         return None
 
+    ports: set[str] = set()
     for d in target_devs:
         inst = str(d.get("InstanceId", "")).upper()
         cls = str(d.get("Class", "")).lower()
@@ -504,8 +506,8 @@ def _extract_win_broken_ncm_com_port(
         if status == "ok" and (cls == "ports" or "COM" in name.upper()) and "MI_02" in inst:
             m = re.search(r"\((COM\d+)\)", name, re.IGNORECASE)
             if m:
-                return m.group(1).upper()
-    return None
+                ports.add(m.group(1).upper())
+    return ports.pop() if len(ports) == 1 else None  # two devices: never guess which one is meant
 
 
 def _find_win_broken_ncm_serial_port(*, usb_topology: dict[str, Any] | None = None) -> str | None:
@@ -560,6 +562,18 @@ def _recover_broken_ncm_via_serial(
                     time.sleep(0.05)
             return "".join(chunks)
 
+        def _read_until(dur: float, *marks: str) -> str:
+            end = time.monotonic() + dur
+            buf = ""
+            while time.monotonic() < end and not any(mark in buf.lower() for mark in marks):
+                n = ser.in_waiting
+                data = ser.read(n if n > 0 else 1)
+                if data:
+                    buf += data.decode("utf-8", "replace")
+                else:
+                    time.sleep(0.05)
+            return buf
+
         ser.reset_input_buffer()
         ser.write(b"\r\n")
         ser.flush()
@@ -569,16 +583,27 @@ def _recover_broken_ncm_via_serial(
             ser.flush()
             banner += _read_for(0.8)
         if "login:" in banner.lower():
-            for pw in passwords:
+            # Nothing has shown yet that this port is the F50 Pro, so it only ever gets to see the default passwords.
+            for pw in (p for p in passwords if p in ("", "root")):
                 ser.write(b"root\r\n")
                 ser.flush()
-                resp = _read_for(0.8)
-                if "password:" in resp.lower():
-                    ser.write((pw + "\r\n").encode("utf-8"))
-                    ser.flush()
-                    resp += _read_for(0.8)
-                if "#" in resp or "root@" in resp:
+                prompt = _read_until(3.0, "password:", "#").lower()
+                if "#" in prompt:
                     break
+                if "password:" not in prompt:
+                    continue
+                ser.write((pw + "\r\n").encode("utf-8"))
+                ser.flush()
+                # A wrong password costs three seconds, and what is typed before the next prompt is thrown away.
+                if "#" in _read_until(8.0, "#", "login:"):
+                    break
+            else:
+                raise RuntimeError(
+                    f"{com_port} 需要登录，而 OpenWrt 已设置过密码；为安全起见不会通过串口发送自定义密码，"
+                    "请让电脑连上 F50 Pro 的 Wi-Fi 后重试 / "
+                    f"The console on {com_port} asks for a password that is not a default one, and a custom password is never sent "
+                    "over a serial port; connect this computer to the F50 Pro Wi-Fi and try again"
+                )
 
         def _exec(cmd: str, wait_sec: float = 3.0) -> tuple[int | None, str]:
             tag = f"__F50SER_{secrets.token_hex(4)}__"
@@ -644,15 +669,17 @@ def _recover_broken_ncm_via_serial(
         ser_sources.extend(s.lower() for s in m_ser_slots)
         if cand_and_slot in ("a", "b"):
             ser_sources.append(opposite_slot(cand_and_slot))
+        # The kernel command line itself contains the serial number.
+        slot_evidence = f"linux_slot={cand_ser_slot!r} android_slot={cand_and_slot!r} kernel={m_ser_slots!r}"
         if len(set(ser_sources)) > 1:
             raise RuntimeError(
-                f"Contradictory OpenWrt A/B slot evidence over serial ({ser_kv!r}); refusing mu300-next-boot write."
+                f"Contradictory OpenWrt A/B slot evidence over serial ({slot_evidence}); refusing mu300-next-boot write."
             )
         if ser_sources:
             runtime_slot = ser_sources[0]
         if runtime_slot not in ("a", "b"):
             raise RuntimeError(
-                f"Cannot verify live OpenWrt A/B runtime slot over serial ({slot_probe_out!r}); refusing mu300-next-boot write."
+                f"Cannot verify live OpenWrt A/B runtime slot over serial ({slot_evidence}); refusing mu300-next-boot write."
             )
         exp_ow = str(expected_plan.get("openwrt_slot") or "").strip().lower()
         if exp_ow not in ("a", "b") or runtime_slot != exp_ow:
@@ -682,7 +709,7 @@ def _recover_broken_ncm_via_serial(
         # Never invoke `u30pro-usb stop` while /dev/ttyGS0 is actively held open by askfirst/this serial shell;
         # doing so deadlocks in kernel gserial_free_port. Persist RNDIS and trigger a clean reboot instead.
         try:
-            ser.write(b"setsid sh -c 'sleep 1; sync; reboot' </dev/null >/dev/null 2>&1 &\r\n")
+            ser.write(DETACHED_REBOOT_CMD.encode("ascii") + b"\r\n")
             ser.flush()
         except OSError:
             # Composite USB/ttyGS0 may already be re-enumerating after device-usb set-net.
@@ -713,10 +740,11 @@ def wait_for_openwrt_ssh(
 ):
     """Poll until target F50 Pro USB interface is isolated and OpenWrt SSH responds cleanly."""
     deadline = time.monotonic() + timeout
-    first_poll_at = time.monotonic()
+    serial_next_at = time.monotonic() + 5.0
+    serial_tries_left = 4
+    serial_note = ""
     iso_done = False
     route_audit_ok = not isolate_host
-    ncm_serial_attempted = False
     last_err: Exception | None = None
     while time.monotonic() < deadline:
         if isolate_host and not iso_done:
@@ -739,14 +767,14 @@ def wait_for_openwrt_ssh(
                     no_match_audit = audit_default_routes(target_iface=target_iface, usb_topology=usb_topology)
                     if no_match_audit.get("usb_default_route_leak") or no_match_audit.get("audit_incomplete"):
                         raise RuntimeError(
-                            f"Host route isolation incomplete or leaking (no_target_matched): {no_match_audit}"
+                            f"Host route isolation incomplete or leaking (no_target_matched): {public_route_audit(no_match_audit)}"
                         )
                     route_audit_ok = True
                 else:
                     if not isinstance(net_audit, dict):
                         net_audit = audit_default_routes(target_iface=target_iface, usb_topology=usb_topology)
                     if net_audit.get("usb_default_route_leak") or net_audit.get("audit_incomplete"):
-                        raise RuntimeError(f"Host route isolation incomplete or leaking: {net_audit}")
+                        raise RuntimeError(f"Host route isolation incomplete or leaking: {public_route_audit(net_audit)}")
                     iso_done = True
                     route_audit_ok = True
             except Exception as exc_iso:
@@ -790,7 +818,7 @@ def wait_for_openwrt_ssh(
                                 route_audit_ok = False
                                 ssh.close()
                                 raise RuntimeError(
-                                    f"Refusing un-isolated OpenWrt SSH session (leak or incomplete route audit): {audit_res}"
+                                    f"Refusing un-isolated OpenWrt SSH session (leak or incomplete route audit): {public_route_audit(audit_res)}"
                                 )
                         else:
                             if not isinstance(net_audit2, dict):
@@ -799,7 +827,7 @@ def wait_for_openwrt_ssh(
                                 route_audit_ok = False
                                 ssh.close()
                                 raise RuntimeError(
-                                    f"Refusing OpenWrt SSH session with incomplete or leaking host route audit: {net_audit2}"
+                                    f"Refusing OpenWrt SSH session with incomplete or leaking host route audit: {public_route_audit(net_audit2)}"
                                 )
                             iso_done = True
                     return ssh
@@ -832,13 +860,12 @@ def wait_for_openwrt_ssh(
             auto_recover_broken_ncm_serial
             and expected_plan is not None
             and (not isolate_host or route_audit_ok)
-            and not ncm_serial_attempted
+            and serial_tries_left > 0
             and detect_host_platform() == "win64"
-            and (time.monotonic() - first_poll_at) >= 5.0
+            and time.monotonic() >= serial_next_at
         ):
             com_port = _find_win_broken_ncm_serial_port(usb_topology=usb_topology)
             if com_port:
-                ncm_serial_attempted = True
                 try:
                     _recover_broken_ncm_via_serial(
                         com_port,
@@ -846,13 +873,18 @@ def wait_for_openwrt_ssh(
                         expected_plan=expected_plan,
                         confirm_weak_identity=confirm_weak_identity,
                     )
+                    serial_tries_left = 0
+                    serial_note = ""
                     iso_done = False
                     time.sleep(6.0)
                     continue
                 except Exception as exc_ser:
-                    last_err = exc_ser
+                    # The port is there before its shell is, so a first attempt may simply come too early.
+                    serial_tries_left -= 1
+                    serial_next_at = time.monotonic() + 8.0
+                    serial_note = f"; serial recovery: {exc_ser}"
         time.sleep(2.5)
-    raise TimeoutError(f"Timed out waiting for OpenWrt SSH at {host}: {last_err}")
+    raise TimeoutError(f"Timed out waiting for OpenWrt SSH at {host}: {last_err}{serial_note}")
 
 
 def _ensure_rootfs_grown(ssh, sftp) -> dict[str, Any]:
@@ -1233,7 +1265,7 @@ def _ensure_modular_store_pubkey(
         }
     finally:
         if not preserve_stage:
-            ssh_run(ssh, f"rm -rf {stage_q}", check=False, timeout=10)
+            _remove_remote_stage(ssh, stage_q)
 
 
 def _verify_remote_openwrt_updater_ubus(ssh) -> None:
@@ -1502,7 +1534,7 @@ def _ensure_openwrt_updater(
         }
     finally:
         if not preserve_stage:
-            ssh_run(ssh, f"rm -rf {stage_q}", check=False, timeout=10)
+            _remove_remote_stage(ssh, stage_q)
 
 
 def _build_builtin_kmods_apk_v2(kver: str, provides: list[str]) -> bytes:
@@ -1548,6 +1580,15 @@ def _build_builtin_kmods_apk_v2(kver: str, provides: list[str]) -> bytes:
             ti.mtime = 0
             tf.addfile(ti, io.BytesIO(pkginfo_bytes))
     return ctrl_buf.getvalue() + data_gz
+
+
+# Puts the packaged dnsmasq back, with its start link; the archive stays until the service really runs.
+_DNSMASQ_RESTORE_SH = (
+    "if tar -xf /tmp/oc-dnsmasq-bak.tar -C / && /etc/init.d/dnsmasq start && { "
+    "_n=0; while [ $_n -lt 10 ] && ! pidof dnsmasq >/dev/null 2>&1; do sleep 1; _n=$((_n + 1)); done; "
+    "pidof dnsmasq >/dev/null 2>&1; }; then rm -f /tmp/oc-dnsmasq-bak.tar; "
+    "else echo 'ERROR: dnsmasq rollback failed; archive preserved at /tmp/oc-dnsmasq-bak.tar' >&2; fi"
+)
 
 
 def _install_openclash_offline(
@@ -1652,7 +1693,8 @@ def _install_openclash_offline(
                     timeout=120,
                 )
                 dnsmasq_bak_paths = (
-                    "BAK_PATHS=''; for _p in etc/apk lib/apk usr/sbin/dnsmasq etc/init.d/dnsmasq etc/dnsmasq.conf etc/config/dhcp; do "
+                    "BAK_PATHS=''; for _p in etc/apk lib/apk usr/sbin/dnsmasq etc/init.d/dnsmasq etc/dnsmasq.conf etc/config/dhcp "
+                    "$(cd / && ls -d etc/rc.d/*dnsmasq 2>/dev/null) $(apk info -L dnsmasq 2>/dev/null | grep /); do "
                     "[ -e \"/$_p\" ] && BAK_PATHS=\"$BAK_PATHS $_p\"; done; "
                     "[ -n \"$BAK_PATHS\" ] && tar -cf /tmp/oc-dnsmasq-bak.tar.tmp -C / $BAK_PATHS"
                 )
@@ -1664,17 +1706,18 @@ def _install_openclash_offline(
                     "mv -f /tmp/oc-dnsmasq-bak.tar.tmp /tmp/oc-dnsmasq-bak.tar) ) && "
                     f"( (apk del --no-network --repositories-file /dev/null dnsmasq && apk add {apk_offline_flags} {joined_pkgs} && "
                     "apk info -e luci-app-openclash dnsmasq-full >/dev/null && rm -f /tmp/oc-dnsmasq-bak.tar) || "
-                    "{ if tar -xf /tmp/oc-dnsmasq-bak.tar -C / && /etc/init.d/dnsmasq start; then "
-                    "rm -f /tmp/oc-dnsmasq-bak.tar; "
-                    "else echo 'ERROR: dnsmasq rollback failed; archive preserved at /tmp/oc-dnsmasq-bak.tar' >&2; fi; exit 1; } )",
+                    f"{{ {_DNSMASQ_RESTORE_SH}; exit 1; }} )",
                     timeout=180,
                 )
             else:
                 exp_pkgs = "luci-app-openclash dnsmasq-full" if any("dnsmasq-full" in p.name for p in ipks) else "luci-app-openclash"
                 ssh_run(
                     ssh,
-                    f"apk add {apk_offline_flags} {joined_pkgs} && "
-                    f"apk info -e {exp_pkgs} >/dev/null && rm -f /tmp/oc-dnsmasq-bak.tar",
+                    f"(apk add {apk_offline_flags} {joined_pkgs} && "
+                    f"apk info -e {exp_pkgs} >/dev/null && rm -f /tmp/oc-dnsmasq-bak.tar) || "
+                    # An attempt that broke off may have removed dnsmasq already.
+                    "{ if [ -s /tmp/oc-dnsmasq-bak.tar ] && ! apk info 2>/dev/null | grep -Eqx 'dnsmasq(-full)?'; then "
+                    f"{_DNSMASQ_RESTORE_SH}; fi; exit 1; }}",
                     timeout=180,
                 )
         else:
@@ -1828,6 +1871,86 @@ def _is_ssh_transport_drop(exc: BaseException) -> bool:
     return "SSHException" in cls_names
 
 
+DETACHED_REBOOT_CMD = "setsid sh -c 'sleep 1; sync; reboot' </dev/null >/dev/null 2>&1 &"
+_BOOT_ID_CMD = "cat /proc/sys/kernel/random/boot_id 2>/dev/null"
+
+
+def _boot_id(ssh) -> str:
+    _, out, _ = ssh_run(ssh, _BOOT_ID_CMD, check=False, timeout=10)
+    m = re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(out).strip())
+    return m.group(0) if m else ""
+
+
+def _save_and_reboot(ssh, *, before: tuple[str, ...] = ()) -> str:
+    """Restart OpenWrt from a process of its own, so that the answer still arrives; if it does not, that is no failure.
+
+    Returns the boot ID of the system that is going down.
+    """
+    boot_id = _boot_id(ssh)
+    if not boot_id:
+        raise RuntimeError("无法取得重启前的 boot_id，不能确认重启结果。")
+    for cmd in (*before, "sync", DETACHED_REBOOT_CMD):
+        try:
+            rc, _, _ = ssh_run(ssh, cmd, check=False, timeout=60 if cmd == "sync" else 25)
+        except Exception as exc:
+            if not _is_ssh_transport_drop(exc):
+                raise
+            continue  # A dropped reply must be checked against the new boot ID.
+        if rc:
+            raise RuntimeError(f"OpenWrt 重启步骤失败 / reboot step failed (rc={rc})")
+    return boot_id
+
+
+def _reconnect_after_reboot(host: str, old_boot_id: str, **wait_kw: Any):
+    """The system that is going down answers for a few more seconds: wait for the one that started after it."""
+    tries = 20
+    while True:
+        ssh = wait_for_openwrt_ssh(host, **wait_kw)
+        try:
+            # A live USB mode change need not reboot. A requested restart needs two distinct valid IDs.
+            if not old_boot_id or ((current := _boot_id(ssh)) and current != old_boot_id):
+                return ssh
+        except Exception as exc:
+            if not _is_ssh_transport_drop(exc):
+                ssh.close()
+                raise
+        tries -= 1
+        ssh.close()
+        if tries <= 0:
+            raise TimeoutError("无法确认 OpenWrt 已重启，请检查设备状态。 / OpenWrt reboot not confirmed.")
+        time.sleep(3)
+
+
+def _remove_remote_stage(ssh, stage_q: str) -> None:
+    """Best effort: a temporary directory that stays behind must not hide the error that came first."""
+    try:
+        ssh_run(ssh, f"rm -rf {stage_q}", check=False, timeout=10)
+    except Exception:
+        pass
+
+
+def _credential_targets(credentials_file: Path | None, out_dir: Path | None) -> list[Path]:
+    targets = [credentials_file] if credentials_file is not None else []
+    if out_dir is not None:
+        default_cfile = out_dir / "openwrt-credentials.json"
+        if all(t.resolve() != default_cfile.resolve() for t in targets):
+            targets.append(default_cfile)
+    return targets
+
+
+def _read_credentials(path: Path) -> dict[str, Any]:
+    try:
+        rec = read_json(path) if path.is_file() else {}
+    except (OSError, ValueError):
+        rec = {}
+    return dict(rec) if isinstance(rec, dict) else {}
+
+
+def _merge_credentials(path: Path, changes: dict[str, Any], *, host: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(path, {"host": host, "username": "root", **_read_credentials(path), **changes})
+
+
 def _extract_ssh_host_key(ssh) -> str | None:
     hk = getattr(ssh, "_f50pro_host_key", None)
     if isinstance(hk, str) and re.fullmatch(r"[0-9a-f]{64}", hk.strip().lower()):
@@ -1923,6 +2046,7 @@ def _apply_usb_net_mode_transition(
     # Step 2: If transport stayed open for a permanent change, trigger a clean detached reboot
     # instead of calling `u30pro-usb stop` (which deadlocks in kernel gserial_free_port while ttyGS0 is open).
     # For `scope == "once"`, NEVER reboot (that would revert the once-only mode).
+    old_boot_id = ""
     if not intent["expected_disconnect_observed"]:
         if not plan["permanent"]:
             # `device-usb set-net` only saves the policy: initramfs applies the mode at the next boot and consumes a
@@ -1952,12 +2076,8 @@ def _apply_usb_net_mode_transition(
                     raise
         if not intent["expected_disconnect_observed"]:
             try:
-                ssh_run(
-                    ssh,
-                    "setsid sh -c 'sleep 1; sync; reboot' </dev/null >/dev/null 2>&1 &",
-                    check=False,
-                    timeout=15,
-                )
+                old_boot_id = _boot_id(ssh)
+                ssh_run(ssh, DETACHED_REBOOT_CMD, check=False, timeout=15)
             except Exception as exc:
                 if _is_ssh_transport_drop(exc) or isinstance(exc, RuntimeError):
                     intent["expected_disconnect_observed"] = True
@@ -1983,7 +2103,7 @@ def _apply_usb_net_mode_transition(
         }
         if pinned_host_key is not None:
             re_kw["pinned_host_key"] = pinned_host_key
-        ssh2 = wait_for_openwrt_ssh(openwrt_host, **re_kw)
+        ssh2 = _reconnect_after_reboot(openwrt_host, old_boot_id, **re_kw)
     except TimeoutError as exc:
         if out_dir is not None:
             intent["timeout_error"] = str(exc)
@@ -2632,7 +2752,13 @@ def provision_openwrt(
         if sha256_file(bdir / "SHA256SUMS.txt") != exp_sums:
             raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
 
-    snap_path = (out_dir / "host_network_snapshot.json") if out_dir is not None else None
+    host_key_dir = (
+        out_dir
+        or (cred_file.parent if cred_file is not None else None)
+        or (Path(str(plan_obj["out_dir"])) if isinstance(plan_obj, dict) and plan_obj.get("out_dir") else None)
+        or (plan_path.parent if plan_path is not None else None)
+    )
+    snap_path = (host_key_dir / "host_network_snapshot.json") if host_key_dir is not None else None
     wait_kw: dict[str, Any] = {
         "passwords": pw_candidates,
         "isolate_host": isolate_host,
@@ -2672,12 +2798,6 @@ def provision_openwrt(
     transition_meta: dict[str, Any] | None = None
     device_identity_verified: dict[str, Any] | None = None
     session_host_key: str | None = saved_host_key
-    host_key_dir = (
-        out_dir
-        or (cred_file.parent if cred_file is not None else None)
-        or (Path(str(plan_obj["out_dir"])) if isinstance(plan_obj, dict) and plan_obj.get("out_dir") else None)
-        or (plan_path.parent if plan_path is not None else None)
-    )
     try:
         remote_pre = _probe_remote_identity_and_usb_mode(ssh)
         if plan_obj is not None:
@@ -2706,6 +2826,18 @@ def provision_openwrt(
         if session_host_key is not None and host_key_dir is not None:
             host_key_dir.mkdir(parents=True, exist_ok=True)
             write_json(host_key_dir / "openwrt-host-key.json", {"host": openwrt_host, "ssh_host_key_sha256": session_host_key})
+        cred_targets = _credential_targets(credentials_file, out_dir)
+        host_key_rec = {"ssh_host_key_sha256": session_host_key} if session_host_key is not None else {}
+        if pending_pw and getattr(ssh, "_f50pro_auth_password", None) == pending_pw:
+            # The run that broke off did change the password: from now on this is the one on record.
+            for ct in cred_targets:
+                _merge_credentials(ct, {"password": pending_pw, **pending_wifi, **host_key_rec}, host=openwrt_host)
+                ct.with_suffix(".pending.json").unlink(missing_ok=True)
+        wifi_rec = {"wifi_ssid": wifi_ssid, "wifi_password": effective_wifi_pw, **host_key_rec} if effective_wifi_pw else {}
+        if wifi_rec:
+            # Before the device gets it: if this run breaks off later, nobody would know the generated password.
+            for ct in cred_targets:
+                _merge_credentials(ct.with_suffix(".pending.json"), wifi_rec, host=openwrt_host)
         board_id = remote_pre["board_id"]
         usb_plan = resolve_host_usb_net_plan(
             host_platform=host_plat,
@@ -2812,6 +2944,11 @@ def provision_openwrt(
                     raise
             if wifi_err is not None:
                 raise RuntimeError(wifi_err)
+            if wifi_rec:
+                for ct in cred_targets:
+                    _merge_credentials(ct, wifi_rec, host=openwrt_host)
+                    if not _read_credentials(ct.with_suffix(".pending.json")).get("password"):
+                        ct.with_suffix(".pending.json").unlink(missing_ok=True)
             if not skip_openwrt_updater:
                 if modular_info["is_modular"]:
                     _verify_remote_modular_store_ubus(ssh)
@@ -2835,7 +2972,7 @@ def provision_openwrt(
             raise
         finally:
             if not rb_preserve and updater_rb_ctx.get("stage_q"):
-                ssh_run(ssh, f"rm -rf {updater_rb_ctx['stage_q']}", check=False, timeout=10)
+                _remove_remote_stage(ssh, updater_rb_ctx["stage_q"])
 
         if usb_plan["switch_required"]:
             trans_kw: dict[str, Any] = {
@@ -2872,24 +3009,7 @@ def provision_openwrt(
                 cred_payload["wifi_password"] = effective_wifi_pw
             if session_host_key is not None:
                 cred_payload["ssh_host_key_sha256"] = session_host_key
-            cred_targets: list[Path] = []
-            if credentials_file is not None:
-                cred_targets.append(credentials_file)
-            if out_dir is not None:
-                default_cfile = out_dir / "openwrt-credentials.json"
-                if all(t.resolve() != default_cfile.resolve() for t in cred_targets):
-                    cred_targets.append(default_cfile)
             pending_targets: list[Path] = []
-            # If this session authenticated using a leftover *.pending.json password from an interrupted prior rotation,
-            # promote that verified working password to the primary credentials file(s) BEFORE overwriting *.pending.json.
-            authed_pw = getattr(ssh, "_f50pro_auth_password", None)
-            if pending_pw and authed_pw == pending_pw:
-                promoted_payload = {"host": openwrt_host, "username": "root", "password": pending_pw, **pending_wifi}
-                if session_host_key is not None:
-                    promoted_payload["ssh_host_key_sha256"] = session_host_key
-                for ct in cred_targets:
-                    ct.parent.mkdir(parents=True, exist_ok=True)
-                    write_json(ct, promoted_payload)
             for ct in cred_targets:
                 ct.parent.mkdir(parents=True, exist_ok=True)
                 pt = ct.with_suffix(".pending.json")
@@ -2899,37 +3019,9 @@ def provision_openwrt(
             for ct, pt in zip(cred_targets, pending_targets):
                 write_json(ct, cred_payload)
                 pt.unlink(missing_ok=True)
-            if cred_targets:
-                cred_path = str(cred_targets[0])
             pw_candidates = (applied_pw,)
-        elif effective_wifi_pw and (credentials_file is not None or out_dir is not None):
-            # Persist unique Wi-Fi credentials even when root password rotation was not requested.
-            wifi_targets: list[Path] = []
-            if credentials_file is not None:
-                wifi_targets.append(credentials_file)
-            if out_dir is not None:
-                default_cfile = out_dir / "openwrt-credentials.json"
-                if all(t.resolve() != default_cfile.resolve() for t in wifi_targets):
-                    wifi_targets.append(default_cfile)
-            for ct in wifi_targets:
-                existing_rec: dict[str, Any] = {}
-                if ct.is_file():
-                    try:
-                        loaded = read_json(ct)
-                        if isinstance(loaded, dict):
-                            existing_rec = dict(loaded)
-                    except Exception:
-                        existing_rec = {}
-                existing_rec.setdefault("host", openwrt_host)
-                existing_rec.setdefault("username", "root")
-                existing_rec["wifi_ssid"] = wifi_ssid
-                existing_rec["wifi_password"] = effective_wifi_pw
-                if session_host_key is not None:
-                    existing_rec["ssh_host_key_sha256"] = session_host_key
-                ct.parent.mkdir(parents=True, exist_ok=True)
-                write_json(ct, existing_rec)
-            if wifi_targets:
-                cred_path = str(wifi_targets[0])
+        if cred_targets and (applied_pw or effective_wifi_pw):
+            cred_path = str(cred_targets[0])
 
         # Confirm permanent boot to OpenWrt (slot _b or _a) with full non-BCAB misc SHA-256 readback check
         bc_bytes = _commit_openwrt_next_boot_verified(
@@ -2947,7 +3039,10 @@ def provision_openwrt(
                 (out_dir / "known-good-openwrt-bcab.bin").write_bytes(bc_bytes)
 
         if reboot_after:
-            ssh_run(ssh, "sync && reboot", check=False, timeout=5)
+            # The firmware ends a once-only USB mode with the next restart, which is this one.
+            once = usb_plan["switch_required"] and not usb_plan["permanent"]
+            set_net = f"/usr/libexec/unisoc-modem/device-usb set-net {_shq(usb_plan['final_usb_net_mode'])} once 1 >/dev/null"
+            old_boot_id = _save_and_reboot(ssh, before=(set_net,) if once else ())
     finally:
         ssh.close()
 
@@ -2966,7 +3061,7 @@ def provision_openwrt(
         }
         if session_host_key is not None:
             wait_post_kw["pinned_host_key"] = session_host_key
-        ssh2 = wait_for_openwrt_ssh(openwrt_host, **wait_post_kw)
+        ssh2 = _reconnect_after_reboot(openwrt_host, old_boot_id, **wait_post_kw)
         try:
             if plan_obj is not None:
                 verify_openwrt_target_identity(ssh2, plan_obj, confirm_weak_identity=confirm_weak_identity)

@@ -57,7 +57,7 @@ from flash_images import (
     restore_flash_result,
     validate_plan_safety,
 )
-from host_network import audit_default_routes
+from host_network import audit_default_routes, public_route_audit
 from inspect_backup import inspect_backup_dir
 from provision_android import _detect_completed_slot_stage, provision_android
 from provision_openwrt import (
@@ -183,7 +183,7 @@ def run_preflight(
         "tools": tools,
         "adb_pubkey_present": key_path.is_file(),
         "adb_pubkey_path": str(key_path),
-        "host_routes": audit_default_routes(include_zte_android=True),
+        "host_routes": public_route_audit(audit_default_routes(include_zte_android=True)),
         "profiles": list(PROFILES.keys()),
     }
     if plat in ("linux-x64", "linux-arm64"):
