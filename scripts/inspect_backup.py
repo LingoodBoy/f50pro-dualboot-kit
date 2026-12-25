@@ -24,6 +24,7 @@ from common import (
     parse_dhtb_header,
     parse_newc_cpio,
     parse_simghdr,
+    preferred_slot,
     sha256_bytes,
     write_json,
 )
@@ -528,6 +529,14 @@ def inspect_backup_dir(
         android_slot = android_candidates[0]
     else:
         android_slot = "a" if raw_suffix == "_a" else "b"
+        chosen = preferred_slot(misc_info)
+        if len(android_candidates) == 2 and chosen not in (None, android_slot):
+            # After a system update that is not finished, or was given up. The other slot will be overwritten: do not guess.
+            raise ValueError(
+                f"两个槽里都有安卓，而启动标记自相矛盾：当前槽写的是 _{android_slot}，优先启动的却是 _{chosen}（多半是系统更新还没做完）。"
+                "无法确定哪个槽要留给安卓，已停止，没有写入设备。请让设备正常开机进入安卓，等更新做完，再用新的空目录重新备份 / "
+                f"Both slots hold Android and misc disagrees about the running one (suffix _{android_slot}, priority _{chosen})."
+            )
     openwrt_slot = opposite_slot(android_slot)
     opp_probe = slot_probes[openwrt_slot]
 

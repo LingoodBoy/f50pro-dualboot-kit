@@ -394,6 +394,7 @@ def _discover_zte_adapter_records_windows_ex(*, timeout_sec: float = 4.0) -> tup
     """Query ONLY live ZTE VID_19D2 network adapters on Windows, also returning whether enumeration was incomplete."""
     ps = (
         "$ErrorActionPreference='Stop'; "
+        "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }; "
         "$errCount = 0; "
         "$out = @(); "
         "$ads = @(); "
@@ -598,6 +599,8 @@ def _discover_zte_adapter_records_macos_ex(*, timeout_sec: float = 4.0) -> tuple
         if r_io.returncode != 0:
             return [], True
         plist_bytes = r_io.stdout or b""
+        if not plist_bytes.strip():
+            return [], False  # no USB device at all
         if _parse_macos_ioreg_vid19d2_bsd_names is _ORIG_PARSE_MACOS_IOREG:
             plistlib.loads(plist_bytes)
         bsd_devs = _parse_macos_ioreg_vid19d2_bsd_names(plist_bytes)
@@ -891,6 +894,8 @@ def discover_zte_webui_host(
             ),
         }
     if vid_incomplete:
+        # Not used as "the" device, but a refresh unit that answers at the factory address must still stop the run.
+        elsewhere, _ = _probe_group(fallback_recs)
         return {
             "found": False,
             "reason": "incomplete_ambiguity_scan",
@@ -901,7 +906,8 @@ def discover_zte_webui_host(
             "probe_info": None,
             "candidates_tried": tried,
             "usb_adapter_count": usb_adapter_count,
-            "matched_hosts": [],
+            "matched_hosts": [m["host"] for m in elsewhere],
+            "matched_models": _match_models(elsewhere),
             "detail": "Discovery deadline expired before probing all correlated VID_19D2 adapters.",
         }
 
@@ -1825,7 +1831,7 @@ def _verify_backup_dir_impl(
         if spl_path.is_file() and spl_path.stat().st_size > 0:
             with spl_path.open("rb") as spl_fh:
                 spl_signed = spl_fh.read(4) == b"DHTB"
-            if spl_signed and _signed_image_cut_short(spl_path):
+            if spl_path.stat().st_size < 4096 or (spl_signed and _signed_image_cut_short(spl_path)):
                 errors.append("splloader 没有读完整，请用一个新的空目录重新备份 / incomplete dump of splloader")
             spl_digest = sha256_file(spl_path)
             actual_sums["splloader"] = spl_digest
@@ -1891,7 +1897,11 @@ def _verify_backup_dir_impl(
     # Only generate SHA256SUMS.txt on first verification of a fresh backup; never overwrite existing manifest.
     if existing_sums is None and not errors and not require_existing_manifest:
         sums_tmp = sums_path.with_suffix(".tmp")  # half a manifest would reject a good backup for ever
-        sums_tmp.write_text("\n".join(fresh_sums_lines) + "\n", encoding="utf-8")
+        sums_tmp.unlink(missing_ok=True)
+        with sums_tmp.open("x", encoding="utf-8") as fh:
+            fh.write("\n".join(fresh_sums_lines) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         replace_retrying(sums_tmp, sums_path)
     report = {
         "checks_passed": not errors,
@@ -2002,7 +2012,8 @@ def build_spd_invocation(
     if mode == "su":
         spd = resolve_tool("spd_dump", tools_dir, platform_id="android-arm64", prefer_variant="su")
         inner = shlex.join([str(spd), *spd_args])
-        return ["su", "-c", inner], {"platform": plat, "mode": "su", "binary": str(spd)}
+        # What it reads belongs to root; this process runs as the Termux user and has to read it as well.
+        return ["su", "-c", f"umask 022; exec {inner}"], {"platform": plat, "mode": "su", "binary": str(spd)}
 
     if mode == "termux-usb":
         tusb = shutil.which("termux-usb")
@@ -2042,6 +2053,17 @@ def _spd_token(val: object) -> str:
     return f'"{s}"'
 
 
+def _stop_process(proc: Any, *, kill: bool = False) -> None:
+    """End spd_dump. Started through sudo or su it belongs to root: only the end of its input can stop it then."""
+    try:
+        (proc.kill if kill else proc.terminate)()
+    except PermissionError:
+        stdin = getattr(proc, "stdin", None)
+        if stdin is not None:
+            with contextlib.suppress(OSError, ValueError):
+                stdin.close()
+
+
 def _sanitize_operational_log_line(line: str) -> str:
     """Scrub USB serials, MACs, user profile paths, and labeled secrets before writing native tool logs to disk."""
     out = re.sub(
@@ -2051,6 +2073,7 @@ def _sanitize_operational_log_line(line: str) -> str:
         flags=re.I,
     )
     out = re.sub(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b", "<MAC_REDACTED>", out)
+    out = re.sub(r"([A-Za-z]:[/\\]+Users[/\\]+)[^/\\\"'<>:|?*\r\n]+(?=[/\\])", r"\1<USER>", out, flags=re.I)  # may hold spaces
     out = re.sub(r"([A-Za-z]:[/\\]+Users[/\\]+)[^/\\\s\"']+", r"\1<USER>", out, flags=re.I)
     out = re.sub(r"(/(?:Users|home)/)[^/\s\"']+", r"\1<USER>", out)
     out = re.sub(r"(--(?:webui-password|wifi-password|root-password)\s+)\S+", r"\1<REDACTED>", out)
@@ -2402,20 +2425,22 @@ class SpdSession:
         if not allow_bsp_tail:
             raise RuntimeError(f"spd_dump trimmed the {part} tail read at +{offset} to {trimmed} B (expected {size} B)")
         rel = bsp_tail_reread_offset(trimmed)
-        tail_fname = f".{fname}.tail"
+        tail_fname, joined = f".{fname}.tail", self.work_dir / f".{fname}.joined"
         try:
             tail_p = self._read_part_into(
                 part, offset + rel, size - rel, tail_fname, timeout=timeout, allow_bsp_tail=False
             )
-            overlap = trimmed - rel
-            with p.open("r+b") as head_fh, tail_p.open("rb") as tail_fh:
+            # Put together in a new file: with sudo or su the two parts belong to root and are read-only here.
+            with p.open("rb") as head_fh, tail_p.open("rb") as tail_fh, joined.open("wb") as whole:
+                shutil.copyfileobj(head_fh, whole, 1 << 20)
                 head_fh.seek(rel)
-                if head_fh.read(overlap) != tail_fh.read(overlap):
+                if head_fh.read() != tail_fh.read(trimmed - rel):
                     raise RuntimeError(f"BSP tail readback overlap mismatch on {part} at +0x{offset + rel:x}")
-                head_fh.seek(trimmed)
-                shutil.copyfileobj(tail_fh, head_fh, 1 << 20)
+                shutil.copyfileobj(tail_fh, whole, 1 << 20)
+            replace_retrying(joined, p)
         finally:
             self.safe_unlink(tail_fname)
+            self.safe_unlink(joined.name)
         self._wait_file_size(p, size, f"{part} (+{offset}, BSP tail restored)")
         return p
 
@@ -2468,6 +2493,8 @@ class SpdSession:
     def table(self, fname: str) -> list[tuple[str, int]]:
         p = self.work_dir / fname
         self.safe_unlink(fname)
+        if p.exists():
+            raise RuntimeError(f"Cannot remove the previous partition table {p}; its old content could pass for a new read")
         self.cmd(["partition_list", str(p)], "userdata", timeout=60)
         deadline = time.monotonic() + 5.0
         last_exc: Exception | None = None
@@ -2501,16 +2528,16 @@ class SpdSession:
                     try:
                         self.proc.wait(timeout=15)
                     except subprocess.TimeoutExpired:
-                        self.proc.terminate()
+                        _stop_process(self.proc)
                 else:
-                    self.proc.terminate()
+                    _stop_process(self.proc)
                 if self.proc.poll() is None:
                     try:
                         self.proc.wait(timeout=15)
                     except subprocess.TimeoutExpired:
                         kill_fn = getattr(self.proc, "kill", None)
                         if callable(kill_fn):
-                            kill_fn()
+                            _stop_process(self.proc, kill=True)
                             self.proc.wait(timeout=5)
                         else:
                             raise
@@ -2598,6 +2625,11 @@ def open_sprd4_session(
                 time.sleep(0.4)
                 continue
             raise
+        except BaseException:
+            # Ctrl+C. On Windows spd_dump has no console and does not notice: it would go on waiting for up to two
+            # minutes and kick whatever is plugged in next, without any check of the model.
+            cand.close(reboot=False)
+            raise
     raise RuntimeError(f"Failed to connect to F50 Pro SPRD4/BROM port: {last_exc}")
 
 
@@ -2677,6 +2709,9 @@ def run_brom_backup_session(
             sess.close(reboot=not transport_lost)
         except Exception:
             pass
+        raise
+    except BaseException:  # Ctrl+C in the middle of reading
+        sess.close(reboot=False)
         raise
 
 
@@ -2815,14 +2850,15 @@ def run_brom_backup(
             rc = proc.wait(timeout=30)
         finally:
             if proc.poll() is None:
-                proc.terminate()
+                _stop_process(proc)
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     kill_fn = getattr(proc, "kill", None)
                     if callable(kill_fn):
-                        kill_fn()
-                        proc.wait(timeout=5)
+                        _stop_process(proc, kill=True)
+                        with contextlib.suppress(subprocess.TimeoutExpired):  # the real error is on its way up
+                            proc.wait(timeout=5)
             reader_thread.join(timeout=2)
             log_fh.close()
         if rc == 0:

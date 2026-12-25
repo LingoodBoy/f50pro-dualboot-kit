@@ -779,7 +779,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                 allow_dirty_target=bool(getattr(args, "allow_dirty_target", False)),
                 expected_plan_sha256=plan_sha,
             )
-        except Exception:
+        except BaseException:  # Ctrl+C as well: do not leave the device in download mode
             if not entered_flash:
                 brom_sess.close(reboot=True)
             else:

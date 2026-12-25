@@ -1,6 +1,7 @@
 """Regression tests for the second audit after v1.4.1: a half-written slot stays blocked until it is really finished."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -25,9 +26,13 @@ from common import (
     ANDROID_STAGE_STATE,
     MISC_BC_OFFSET,
     OPENWRT_BOOT_FLAG_STATE,
-    build_trial_bcab,
+    build_slot_bcab_block,
+    derive_expected_rollback_bcab,
+    encode_newc_cpio,
     parse_boot_control,
+    parse_newc_cpio,
     refuse_unfinished_slot,
+    resolve_auth_context,
     settle_unfinished_partitions,
     sha256_bytes,
     sha256_file,
@@ -35,6 +40,7 @@ from common import (
     write_json,
 )
 from gui import issue_report as ir
+from inspect_backup import inspect_backup_dir
 from gui.diagnostics import diagnose_failure, sanitize_diagnostic_text
 from test_full_audit import _gui
 from test_full_audit_core import _no_device, flashed  # noqa: F401
@@ -503,6 +509,199 @@ def test_an_adb_timeout_does_not_name_the_device(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(RuntimeError, match=r"adb install x\.apk timed out after 120 s") as err:
         pa._adb(tmp_path / "adb", ["install", "x.apk"], serial="SER777", timeout=120.0)
     assert "SER777" not in str(err.value) and err.value.__cause__ is None
+
+
+# ---------------------------------------------------------------- backup, sessions and shared helpers (agy review 9)
+
+
+class _Proc:
+    """spd_dump waiting for a device. ``owner_is_root``: started through sudo or su, signals to it are refused."""
+
+    def __init__(self, *_a: Any, owner_is_root: bool = False, **_k: Any) -> None:
+        self.stdin, self.stdout, self.rc, self.root = io.StringIO(), iter(()), None, owner_is_root
+
+    def poll(self) -> int | None:
+        return 0 if self.root and self.stdin.closed else self.rc
+
+    def terminate(self) -> None:
+        if self.root:
+            raise PermissionError(1, "Operation not permitted")
+        self.rc = -15
+
+    kill = terminate
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.poll() is None:
+            raise subprocess.TimeoutExpired("spd_dump", timeout or 0)
+        return int(self.poll() or 0)
+
+
+def _session(work: Path, **proc: Any) -> bb.SpdSession:
+    return bb.SpdSession(work / "spd_dump", work, popen_factory=lambda *_a, **_k: _Proc(**proc))
+
+
+def test_cancelling_the_wait_ends_spd_dump(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """P0-1: it stayed behind without a window and would have kicked the next device, whatever model that is."""
+    made: list[bb.SpdSession] = []
+
+    def cancelled(_self: Any, **_k: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(bb.SpdSession, "wait_for_handshake", cancelled)
+    with pytest.raises(KeyboardInterrupt):
+        bb.open_sprd4_session(tmp_path / "x", tmp_path, session_cls=lambda *_a, **_k: made.append(_session(tmp_path)) or made[-1])
+    assert [s.proc.rc for s in made] == [-15]
+
+
+def test_a_spd_dump_that_belongs_to_root_ends_with_its_input(tmp_path: Path) -> None:
+    sess = _session(tmp_path, owner_is_root=True)
+    sess.close(reboot=False)
+    assert sess.proc.stdin.closed and sess.proc.poll() == 0
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_a_trimmed_read_owned_by_root_is_completed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, same: bool) -> None:
+    """P1-1: the first part was opened for writing, which only its owner may do."""
+    full = bytes(range(256)) * 64
+    trimmed = 9000
+
+    def read(self: Any, _part: str, offset: int, size: int, fname: str, **_k: Any) -> int | None:
+        data = full[offset : offset + size]
+        if offset == 0:
+            data = data[:trimmed]
+        elif not same:
+            data = b"?" + data[1:]
+        (self.work_dir / fname).write_bytes(data)
+        os.chmod(self.work_dir / fname, 0o444)
+        return trimmed if offset == 0 else None
+
+    real_unlink = bb.unlink_retrying
+
+    def unlink(path: Path, **k: Any) -> bool:
+        if path.exists():
+            os.chmod(path, 0o666)  # only Windows needs that: elsewhere the directory decides
+        return real_unlink(path, **k)
+
+    def replace(src: Path, dst: Path) -> None:
+        os.chmod(dst, 0o666)
+        os.replace(src, dst)
+
+    monkeypatch.setattr(bb.SpdSession, "_run_read_part_cmd", read)
+    monkeypatch.setattr(bb, "unlink_retrying", unlink)
+    monkeypatch.setattr(bb, "replace_retrying", replace)
+    sess = _session(tmp_path)
+    if same:
+        assert sess.read_part("trustos_b", len(full), "t.bin") == full
+    else:
+        with pytest.raises(RuntimeError, match="overlap mismatch"):
+            sess.read_part("trustos_b", len(full), "t.bin")
+    sess.close(reboot=False)
+    assert {p.name for p in tmp_path.glob("*t.bin*")} == {"t.bin"}
+
+
+def test_an_old_partition_table_never_passes_for_a_new_one(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    sess = _session(tmp_path)
+    (tmp_path / "after.xml").write_text("<old/>", encoding="utf-8")
+    monkeypatch.setattr(bb, "unlink_retrying", lambda _p, **_k: False)
+    with pytest.raises(RuntimeError, match="previous partition table"):
+        sess.table("after.xml")
+    sess.close(reboot=False)
+
+
+@pytest.mark.parametrize("answer, seen", [("MU3353", ("MU3353", False)), ("MU3356", ("", False)), (None, ("", False))])
+def test_a_refresh_unit_is_found_although_the_adapters_could_not_be_listed(
+    monkeypatch: pytest.MonkeyPatch, answer: str | None, seen: tuple[str, bool]
+) -> None:
+    """P1-2: PowerShell too slow, or an adapter without an address: 192.168.0.1 was not even asked."""
+    monkeypatch.setattr(bb, "_discover_zte_adapter_records_ex", lambda **_k: ([], True))
+    monkeypatch.setattr(
+        bb, "probe_zte_webui_host", lambda url, **_k: {"model_name": answer} if answer and "192.168.0.1:" in url else None
+    )
+    assert bb.probe_connected_zte_model("auto") == seen
+
+
+@pytest.mark.parametrize("content, ok", [(b"DHT", False), (b"\0" * 4095, False), (b"\0" * 4096, True)])
+def test_a_scrap_of_the_spl_is_not_a_backup(synthetic_env: dict[str, Path], tmp_path: Path, content: bytes, ok: bool) -> None:
+    """P1-3: a full disk left three bytes, and the backup was called complete."""
+    backup = tmp_path / "partitions"
+    shutil.copytree(synthetic_env["backup_dir"], backup)
+    (backup / "SHA256SUMS.txt").unlink()
+    (backup / "splloader").write_bytes(content)
+    if ok:
+        assert bb.verify_backup_dir(backup)["checks_passed"] and (backup / "SHA256SUMS.txt").stat().st_size > 100
+        assert not list(backup.glob("*.tmp"))
+    else:
+        with pytest.raises(ValueError, match="splloader"):
+            bb.verify_backup_dir(backup)
+        assert not (backup / "SHA256SUMS.txt").exists()
+
+
+def _boot_flag(suffix: str, a: tuple[int, int, int], b: tuple[int, int, int]) -> bytes:
+    blk = bytearray(build_slot_bcab_block(suffix))
+    for at, (priority, tries, successful) in ((12, a), (14, b)):
+        blk[at] = priority | (tries << 4) | (successful << 7)
+    struct.pack_into("<I", blk, 28, zlib.crc32(bytes(blk[:28])))
+    return bytes(blk)
+
+
+@pytest.mark.parametrize(
+    "a, b, slot",
+    [
+        ((14, 7, 1), (15, 7, 1), "b"),
+        ((15, 7, 1), (15, 7, 1), "b"),  # a tie: the slot that ran last
+        ((14, 7, 1), (15, 0, 0), None),  # given up after the update: _a runs again
+        ((15, 7, 1), (14, 7, 1), None),
+        ((0, 7, 1), (15, 0, 1), "b"),
+    ],
+)
+def test_two_android_slots_are_not_told_apart_by_guessing(
+    synthetic_env: dict[str, Path], tmp_path: Path, a: tuple[int, int, int], b: tuple[int, int, int], slot: str | None
+) -> None:
+    """P0-2: OpenWrt goes to "the other" slot. With a stale suffix that would be the only Android that still starts."""
+    backup = tmp_path / "partitions"
+    shutil.copytree(synthetic_env["backup_dir"], backup)
+    for base in ("boot", "vendor_boot", "init_boot", "trustos"):
+        shutil.copyfile(backup / f"{base}_a", backup / f"{base}_b")
+    misc = bytearray((backup / "misc").read_bytes())
+    misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = _boot_flag("b", a, b)
+    (backup / "misc").write_bytes(misc)
+    if slot:
+        assert inspect_backup_dir(backup)["android_slot"] == slot
+    else:
+        with pytest.raises(ValueError, match="两个槽里都有安卓"):
+            inspect_backup_dir(backup)
+
+
+def test_the_way_back_to_android_really_starts_android() -> None:
+    keep = _boot_flag("a", (15, 6, 1), (14, 7, 1))
+    assert derive_expected_rollback_bcab(keep, "a") == keep
+    for a, b in (((0, 6, 1), (0, 0, 0)), ((14, 6, 1), (15, 7, 1)), ((15, 0, 0), (14, 7, 1))):
+        assert derive_expected_rollback_bcab(_boot_flag("a", a, b), "a") == build_slot_bcab_block("a")
+
+
+def test_a_typed_address_wins_over_the_saved_one(tmp_path: Path) -> None:
+    saved = tmp_path / "openwrt-credentials.json"
+    write_json(saved, {"host": "192.168.80.1", "password": "x"})
+    assert resolve_auth_context(credentials_file=saved, host="192.168.88.1").host == "192.168.88.1"
+    assert resolve_auth_context(credentials_file=saved).host == "192.168.80.1"
+    write_json(saved, {"host": None, "password": "x"})
+    assert resolve_auth_context(credentials_file=saved).host == "192.168.77.1"
+
+
+def test_an_archive_that_ends_early_is_refused() -> None:
+    entry = {"name": "init", "mode": 0o100755, "uid": 0, "gid": 0, "nlink": 1, "mtime": 0, "data": b"x" * 100}
+    entry |= {"devmajor": 0, "devminor": 0, "rdevmajor": 0, "rdevminor": 0}
+    blob = encode_newc_cpio([entry])
+    assert [e["name"] for e in parse_newc_cpio(blob)] == ["init"]
+    for cut in (150, 224):
+        with pytest.raises(ValueError, match="Truncated CPIO"):
+            parse_newc_cpio(blob[:cut])
+
+
+@pytest.mark.parametrize("name", ["John Doe", "x", "张 三"])
+def test_the_tool_log_does_not_name_the_user(name: str) -> None:
+    line = f"save dir is C:\\Users\\{name}\\f50pro\\build"
+    assert bb._sanitize_operational_log_line(line) == "save dir is C:\\Users\\<USER>\\f50pro\\build"
 
 
 # ---------------------------------------------------------------- the window

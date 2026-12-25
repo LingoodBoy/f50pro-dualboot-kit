@@ -688,11 +688,14 @@ def _normalize_pin_sha256(val: object) -> str | None:
     return raw
 
 
+DEFAULT_OPENWRT_HOST = "192.168.77.1"
+
+
 def resolve_auth_context(
     *,
     explicit_password: str | None = None,
     credentials_file: Path | str | None = None,
-    host: str = "192.168.77.1",
+    host: str = DEFAULT_OPENWRT_HOST,
     username: str = "root",
     ssh_host_key_sha256: str | None = None,
 ) -> AuthContext:
@@ -731,7 +734,7 @@ def resolve_auth_context(
     pw = cred_data.get("password")
     if pw:
         return AuthContext(
-            host=cred_data.get("host", host),
+            host=host if host != DEFAULT_OPENWRT_HOST else (cred_data.get("host") or host),  # a typed address wins
             username=cred_data.get("username", username),
             password=pw,
             source="credentials_file",
@@ -1099,6 +1102,20 @@ def replace_retrying(src: Path, dst: Path, *, attempts: int = 60, delay: float =
             time.sleep(delay)
 
 
+def _persist_rename(path: Path) -> None:
+    """After a power cut the new record has to be there: a partition write starts as soon as this returns."""
+    with contextlib.suppress(OSError):
+        if _host_is_windows():
+            with path.open("r+b") as fh:  # NTFS writes out what it logged about the file, the rename included
+                os.fsync(fh.fileno())
+        else:
+            fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+
 def write_json(path: Path, obj: Any) -> None:
     """Atomically write UTF-8 JSON to disk via temp file + fsync + os.replace, refusing link/reparse targets."""
     if is_link_or_reparse(path) or is_link_or_reparse(path.parent):
@@ -1125,6 +1142,7 @@ def write_json(path: Path, obj: Any) -> None:
             raise ValueError(f"Refusing symlink/junction/reparse JSON target before replace: {path}")
         replace_retrying(tmp_path, path)
         tmp_path = None
+        _persist_rename(path)
     finally:
         if tmp_path is not None:
             try:
@@ -1209,6 +1227,17 @@ def parse_boot_control(misc_bytes: bytes) -> dict[str, Any]:
         "crc32": f"0x{crc_stored:08x}",
         "raw_hex": blk.hex(),
     }
+
+
+def _is_bootable(slot: dict[str, Any]) -> bool:
+    return bool(slot["priority"] and (slot["successful"] or slot["tries_remaining"]))
+
+
+def preferred_slot(misc_info: dict[str, Any]) -> str | None:
+    """The slot whose priority makes U-Boot start it next, None when neither can start. The suffix decides a tie."""
+    slots = misc_info["slots"]
+    last = str(misc_info.get("suffix") or "")[1:]
+    return max((s for s in slots if _is_bootable(slots[s])), key=lambda s: (slots[s]["priority"], s == last), default=None)
 
 
 def build_slot_bcab_block(target_slot: str, *, trial: bool = False, tries: int = 2) -> bytes:
@@ -1310,9 +1339,7 @@ def derive_expected_rollback_bcab(stock_bcab: bytes, android_slot: str) -> bytes
         info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + stock_bcab)
     except ValueError:
         return canonical
-    slot_meta = info["slots"][android_slot]
-    slot_bootable = bool(slot_meta["successful"] or slot_meta["tries_remaining"])
-    if info.get("suffix") == f"_{android_slot}" and slot_bootable:
+    if info.get("suffix") == f"_{android_slot}" and preferred_slot(info) == android_slot:
         return stock_bcab
     return canonical
 
@@ -1423,6 +1450,8 @@ def parse_newc_cpio(blob: bytes) -> list[dict[str, Any]]:
         data = blob[data_start : data_start + filesize]
         pos = align_up(data_start + filesize, 4)
         if name == "TRAILER!!!":
+            return entries
+        if data_start + filesize > len(blob):
             break
         entries.append(
             {
@@ -1440,7 +1469,7 @@ def parse_newc_cpio(blob: bytes) -> list[dict[str, Any]]:
                 "data": data,
             }
         )
-    return entries
+    raise ValueError("Truncated CPIO archive: it ends before TRAILER!!!")
 
 
 def encode_newc_cpio(entries: list[dict[str, Any]]) -> bytes:
