@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 from pathlib import Path
 from typing import Any, Callable
@@ -945,9 +946,10 @@ def unresolved_write(state_path: Path) -> dict[str, Any] | None:
         return None
     except (OSError, ValueError):
         return {"status": "UNREADABLE_RECORD"}  # a damaged record cannot prove that nothing was written
+    if not isinstance(state, dict):
+        return {"status": "UNREADABLE_RECORD"}
     if not (
-        isinstance(state, dict)
-        and state.get("device_mutated") is True
+        state.get("device_mutated") is True
         and str(state.get("status")).endswith(("_STARTED", "_WRITING", "_FAILED"))
     ):
         return None
@@ -1000,6 +1002,18 @@ def is_interrupted_write(live: bytes, target: bytes, before: bytes) -> bool:
     return True
 
 
+def replace_retrying(src: Path, dst: Path, *, attempts: int = 60, delay: float = 0.05) -> None:
+    """os.replace, waiting out a virus scanner or indexer that holds the old file for a moment on Windows."""
+    for left in range(attempts, 0, -1):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or left == 1:
+                raise
+            time.sleep(delay)
+
+
 def write_json(path: Path, obj: Any) -> None:
     """Atomically write UTF-8 JSON to disk via temp file + fsync + os.replace, refusing link/reparse targets."""
     if is_link_or_reparse(path) or is_link_or_reparse(path.parent):
@@ -1024,7 +1038,7 @@ def write_json(path: Path, obj: Any) -> None:
             os.fsync(fh.fileno())
         if is_link_or_reparse(path):
             raise ValueError(f"Refusing symlink/junction/reparse JSON target before replace: {path}")
-        os.replace(tmp_path, path)
+        replace_retrying(tmp_path, path)
         tmp_path = None
     finally:
         if tmp_path is not None:

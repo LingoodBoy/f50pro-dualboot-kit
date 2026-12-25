@@ -19,6 +19,7 @@ import secrets
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -38,6 +39,9 @@ from common import (
     detect_host_platform,
     is_link_or_reparse,
     parse_boot_control,
+    parse_dhtb_header,
+    parse_simghdr,
+    replace_retrying,
     resolve_auth_context,
     resolve_tool,
     scan_file_digest_and_zero,
@@ -74,6 +78,8 @@ FATAL_SPD_RE = re.compile(
     r"LIBUSB_ERROR_(?:PIPE|NO_DEVICE|IO|ACCESS)|find port failed|timeout reached|need provide --usb-fd|not a spd device",
     re.I,
 )
+# spd_dump.exe opens files by the system's ANSI code page (GBK on a Chinese Windows), also those named on its stdin.
+SPD_PIPE_ENCODING = "mbcs" if sys.platform == "win32" else "utf-8"
 SPD_ERR_MARKERS: tuple[str, ...] = ("BSL_REP_", "incompatible", "failed", "Failed", "part not exist", "File does not exist")
 _CHSIZE_BSP_RE = re.compile(r"chsize bsp image:\s*0x([0-9a-fA-F]+)")
 # Above this size a verification readback streams to disk instead of being buffered in Python RAM.
@@ -1582,6 +1588,23 @@ def _describe_reboot_attempt(reboot_info: dict[str, Any] | None, *, webui_host: 
     return f"no reboot command was sent: stock WebUI model_name={model or 'not detected'}"
 
 
+def _signed_image_cut_short(path: Path) -> bool:
+    """spd_dump trims a signed partition to the length in its header; a file that ends earlier was not read completely.
+
+    Copied to the other slot, such a uboot would leave a device that no longer starts.
+    """
+    data = path.read_bytes()
+    try:
+        trailer = parse_dhtb_header(data)["trailer_offset"]
+        parse_simghdr(data, trailer)
+    except ValueError:
+        return True
+    if trailer + 0x60 > len(data):
+        return True
+    cert_size, cert_offset = struct.unpack_from("<QQ", data, trailer + 0x20)
+    return cert_offset + cert_size > len(data)
+
+
 def parse_partition_xml(xml_path: Path) -> dict[str, int]:
     """Return ordered partition name -> byte capacity from spd_dump partition_list.xml.
 
@@ -1591,7 +1614,7 @@ def parse_partition_xml(xml_path: Path) -> dict[str, int]:
     out: dict[str, int] = {}
     for elem in root.iter("Partition"):
         name, raw = elem.attrib["id"], int(elem.attrib["size"], 0)
-        if name in out or not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or raw <= 0:
+        if name in out or name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or raw <= 0:
             raise ValueError(f"Invalid or duplicate entry in {xml_path.name}: {name!r} size={raw}")
         if raw == 0xFFFFFFFF:
             out[elem.attrib["id"]] = 0
@@ -1748,6 +1771,13 @@ def _verify_backup_dir_impl(
         if part in CHSIZE_OR_TRIM_PARTITIONS:
             if actual_sz == 0 or (expected_sz > 0 and actual_sz > expected_sz):
                 errors.append(f"{part} size {actual_sz} outside (0, {expected_sz}]")
+            elif actual_sz < expected_sz and (
+                expected_sz - actual_sz > 65536 if part.startswith("nr_") else _signed_image_cut_short(fpath)
+            ):
+                errors.append(
+                    f"{part} 没有读完整（只有 {actual_sz} B），请用一个新的空目录重新备份 / incomplete dump of {part}: "
+                    f"{actual_sz} B of {expected_sz} B"
+                )
             elif expected_sz > 0 and actual_sz < expected_sz:
                 warnings.append(f"{part} trimmed to signed/NV payload {actual_sz} B (< {expected_sz} B)")
         elif actual_sz != expected_sz and expected_sz > 0:
@@ -1764,6 +1794,10 @@ def _verify_backup_dir_impl(
     spl_path = backup_dir / "splloader"
     if "splloader" not in table:
         if spl_path.is_file() and spl_path.stat().st_size > 0:
+            with spl_path.open("rb") as spl_fh:
+                spl_signed = spl_fh.read(4) == b"DHTB"
+            if spl_signed and _signed_image_cut_short(spl_path):
+                errors.append("splloader 没有读完整，请用一个新的空目录重新备份 / incomplete dump of splloader")
             spl_digest = sha256_file(spl_path)
             actual_sums["splloader"] = spl_digest
             sums_lines.append(f"{spl_digest}  splloader")
@@ -1827,7 +1861,9 @@ def _verify_backup_dir_impl(
 
     # Only generate SHA256SUMS.txt on first verification of a fresh backup; never overwrite existing manifest.
     if existing_sums is None and not errors and not require_existing_manifest:
-        sums_path.write_text("\n".join(fresh_sums_lines) + "\n", encoding="utf-8")
+        sums_tmp = sums_path.with_suffix(".tmp")  # half a manifest would reject a good backup for ever
+        sums_tmp.write_text("\n".join(fresh_sums_lines) + "\n", encoding="utf-8")
+        replace_retrying(sums_tmp, sums_path)
     report = {
         "checks_passed": not errors,
         "backup_dir": str(backup_dir),
@@ -2062,6 +2098,13 @@ class SpdSession:
         else:
             refuse_unsupported_model_before_spd_dump(webui_host)
         self.work_dir = work_dir
+        try:
+            str(work_dir).encode(SPD_PIPE_ENCODING)
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                f"工作目录的名字里有当前系统不支持的字符，刷机工具打不开：{work_dir}。请换成纯英文的短路径，例如 D:\\F50Pro / "
+                "work directory name cannot be passed to spd_dump"
+            ) from exc
         self.work_dir.mkdir(parents=True, exist_ok=True)
         run_cwd = cwd or self.work_dir
         run_cwd.mkdir(parents=True, exist_ok=True)
@@ -2099,7 +2142,7 @@ class SpdSession:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                encoding="utf-8",
+                encoding=SPD_PIPE_ENCODING,
                 errors="replace",
                 bufsize=1,
                 **win_no_window_kwargs(),
@@ -2660,7 +2703,7 @@ def run_brom_backup(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                encoding="utf-8",
+                encoding=SPD_PIPE_ENCODING,
                 errors="replace",
                 bufsize=1,
                 **win_no_window_kwargs(),

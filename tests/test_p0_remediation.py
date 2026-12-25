@@ -120,12 +120,8 @@ def test_p0_1_flash_failure_never_reboots_or_switches_slot(
     sess3 = MagicMock()
     sess3.table.return_value = good_tbl
 
-    def _dev_a_then_zeros(part: str, sz: int, fname: str) -> bytes:
-        if "_id_probe" in fname:
-            return (synthetic_env["backup_dir"] / part).read_bytes()[:sz]
-        return b"\x00" * sz
-
-    sess3.read_part.side_effect = _dev_a_then_zeros
+    # Every partition still holds what the backup says: only the first write fails.
+    sess3.read_part.side_effect = lambda part, sz, _fname: (synthetic_env["backup_dir"] / part).read_bytes()[:sz]
     sess3.cmd.side_effect = RuntimeError("Fatal spd_dump output: LIBUSB_ERROR_NO_DEVICE")
     with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch(
         "flash_images._SpdSession", return_value=sess3
@@ -149,7 +145,7 @@ def test_p0_1_flash_failure_never_reboots_or_switches_slot(
     )
     sess4 = MagicMock()
     sess4.table.return_value = good_tbl
-    sess4.read_part.side_effect = _dev_a_then_zeros
+    sess4.read_part.side_effect = sess3.read_part.side_effect
     sess4.cmd.side_effect = TimeoutError("Timed out waiting for Write Part Done")
     with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch(
         "flash_images._SpdSession", return_value=sess4

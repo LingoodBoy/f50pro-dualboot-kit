@@ -52,6 +52,7 @@ from common import (
     parse_boot_control,
     refuse_interrupted_android_stage,
     resolve_tool,
+    settle_boot_flag_records,
     sha256_bytes,
     unresolved_write,
     write_json,
@@ -1170,6 +1171,7 @@ def _rescue_execute_phase(
             "reset_stage": "pending_reset",
         }
         write_json(run_dir / "rescue_state.json", summary)
+        settle_boot_flag_records(run_dir.with_name("flash-run"))
 
         def _persist_reset_sent() -> None:
             summary["reset_sent"] = True

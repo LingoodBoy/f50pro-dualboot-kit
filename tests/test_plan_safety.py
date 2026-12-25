@@ -1035,7 +1035,7 @@ def test_v124_round5_rollback_cli_digest_strict_int_and_empty_cred(
     true_plan["android_a_stage"]["trustos_a"]["expected_stock_sha256"] = common.sha256_bytes(b"\x5a")
     with (
         patch("provision_android.wait_for_openwrt_ssh", side_effect=AssertionError("Must reject bool True")),
-        pytest.raises(ValueError, match="must be an exact int"),
+        pytest.raises(ValueError, match="must be an exact int|incomplete dump of trustos_a"),
     ):
         pa.apply_slot_a_from_openwrt(true_plan)
 

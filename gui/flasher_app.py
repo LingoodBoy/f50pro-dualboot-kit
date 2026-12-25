@@ -385,6 +385,18 @@ class _WriteLock:
         return False
 
 
+def _partitions_already_written(session_dir: Path, plan_sha256: str) -> bool:
+    """This very plan was written and read back; what is left is the set-up over the network (and the Android slot)."""
+    try:
+        for name in ("flash_result.json", "flash_state.json"):
+            rec = json.loads((session_dir / "build" / "flash-run" / name).read_text(encoding="utf-8"))
+            if rec["status"] != "FLASH_AND_READBACK_VERIFIED" or rec["plan_sha256"] != plan_sha256:
+                return False
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return True
+
+
 def _saved_credentials(session_dir: Path) -> tuple[list[str], list[str]]:
     """Passwords and Wi-Fi names the kit generated or used for this device, so that no log or report shows them."""
     secrets: list[str] = []
@@ -4234,10 +4246,22 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 f"{a_stage_note}\n\n"
                 f"⚠️ 刷机期间窗口将自动锁定防止误关闭，绝对不要拔掉 USB 线或断电！\n确认正式执行吗？"
             )
-            if not messagebox.askyesno("正式刷机最终审批确认", confirm_msg, icon="warning"):
-                return
-
             approved_sha = str(ap["plan_sha256"])
+            resume = False
+            if _partitions_already_written(Path(cur_session), approved_sha):
+                rest = "OpenWrt 的设置和安卓部分" if cur_prof == "3-dual-full" else "OpenWrt 的设置"
+                choice = messagebox.askyesnocancel(
+                    "分区上次已经写好",
+                    f"上次已经按这份计划写完全部分区并核对通过，只差后面的步骤（{rest}）。\n\n"
+                    "选「是」：接着完成后面的步骤，不重写分区（推荐）。设备要先开机进入 OpenWrt。\n"
+                    "选「否」：重新写入全部分区。设备启动过 OpenWrt 后，通常要先用新的空目录重新备份才能重写。\n\n"
+                    "⚠️ 过程中不要拔掉 USB 线或断电。",
+                )
+                if choice is None:
+                    return
+                resume = bool(choice)
+            if not resume and not messagebox.askyesno("正式刷机最终审批确认", confirm_msg, icon="warning"):
+                return
 
             def task(cfg: dict[str, Any]) -> None:
                 prof = cfg["profile"]
@@ -4259,6 +4283,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     "--secrets-stdin",
                     "--execute",
                 ]
+                if resume:
+                    args.append("--resume")
                 if cfg["offline"]:
                     args.append("--offline-only")
                 secrets_payload: dict[str, str] = {}

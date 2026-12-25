@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from brom_backup import (
+    _IN_MEMORY_READBACK_MAX,
     FATAL_SPD_RE,
     SpdSession,
     _explain_libusb_error,
@@ -74,6 +75,7 @@ from common import (
     heartbeat_scope,
     pulse_heartbeat,
     session_heartbeat,
+    settle_boot_flag_records,
     sha256_file,
     write_json,
     unresolved_write,
@@ -297,8 +299,7 @@ def _open_exclusive_nofollow_wb(path: Path) -> int:
     return fd
 
 
-def _capture_exclusive_pre_overwrite_snapshot(run_dir: Path, part: str, full_live: bytes) -> dict[str, Any]:
-    """Persist an exclusive, fsynced, readback-verified pre-overwrite recovery snapshot without overwriting prior ones."""
+def _new_snapshot_file(run_dir: Path, part: str) -> Path:
     if _has_unsafe_link(run_dir):
         raise ValueError(f"Refusing symlink/reparse flash-run directory: {run_dir}")
     snap_dir = run_dir / "pre_overwrite_snapshots"
@@ -313,12 +314,29 @@ def _capture_exclusive_pre_overwrite_snapshot(run_dir: Path, part: str, full_liv
     if _has_unsafe_link(snap_dir):
         raise ValueError(f"Refusing symlink/reparse pre_overwrite_snapshots directory: {snap_dir}")
 
-    live_snap_sha = sha256_bytes(full_live)
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    stem = f"{part}.{ts}.{secrets.token_hex(6)}.pre_overwrite"
-    snap_file = snap_dir / f"{stem}.img"
-    sha_file = snap_dir / f"{stem}.sha256"
+    return snap_dir / f"{part}.{ts}.{secrets.token_hex(6)}.pre_overwrite.img"
 
+
+def _capture_large_snapshot(sess: Any, run_dir: Path, part: str, size: int) -> dict[str, Any]:
+    """The same for a partition of 2 GiB: straight to disk, with the FDL2 link kept alive while the copy is checked."""
+    if size <= _IN_MEMORY_READBACK_MAX or not hasattr(sess, "read_part_to_file"):
+        data = sess.read_part(part, size, f"{part}_pre_snapshot.bin")
+        sess.safe_unlink(f"{part}_pre_snapshot.bin")
+        return _capture_exclusive_pre_overwrite_snapshot(run_dir, part, data)
+    snap_file = _new_snapshot_file(run_dir, part)
+    sess.read_part_to_file(part, size, snap_file)
+    with heartbeat_scope(session_heartbeat(sess)):
+        digest, total, _ = scan_file_digest_and_zero(snap_file)
+    if is_link_or_reparse(snap_file) or total != size:
+        raise RuntimeError(f"Pre-overwrite {part} snapshot is incomplete: {total} B of {size} B")
+    return _seal_snapshot(snap_file, part, size, str(digest))
+
+
+def _capture_exclusive_pre_overwrite_snapshot(run_dir: Path, part: str, full_live: bytes) -> dict[str, Any]:
+    """Persist an exclusive, fsynced, readback-verified pre-overwrite recovery snapshot without overwriting prior ones."""
+    snap_file = _new_snapshot_file(run_dir, part)
+    live_snap_sha = sha256_bytes(full_live)
     fd_img = _open_exclusive_nofollow_wb(snap_file)
     with os.fdopen(fd_img, "wb") as sfh:
         sfh.write(full_live)
@@ -326,10 +344,14 @@ def _capture_exclusive_pre_overwrite_snapshot(run_dir: Path, part: str, full_liv
         os.fsync(sfh.fileno())
     if is_link_or_reparse(snap_file) or sha256_file(snap_file) != live_snap_sha:
         raise RuntimeError(f"Pre-overwrite {part} snapshot disk verification failed")
+    return _seal_snapshot(snap_file, part, len(full_live), live_snap_sha)
 
+
+def _seal_snapshot(snap_file: Path, part: str, size: int, digest: str) -> dict[str, Any]:
+    sha_file = snap_file.with_suffix(".sha256")
     fd_sha = _open_exclusive_nofollow_wb(sha_file)
     with os.fdopen(fd_sha, "wb") as xfh:
-        xfh.write(f"{live_snap_sha} *{snap_file.name}\n".encode("utf-8"))
+        xfh.write(f"{digest} *{snap_file.name}\n".encode("utf-8"))
         xfh.flush()
         os.fsync(xfh.fileno())
     if is_link_or_reparse(sha_file):
@@ -338,8 +360,8 @@ def _capture_exclusive_pre_overwrite_snapshot(run_dir: Path, part: str, full_liv
     return {
         "file": str(snap_file),
         "sha256_file": str(sha_file),
-        "size_bytes": len(full_live),
-        "sha256": live_snap_sha,
+        "size_bytes": size,
+        "sha256": digest,
     }
 
 
@@ -1282,13 +1304,7 @@ def execute_flash(
             raise ValueError(f"Refusing symlink/reparse flash-run directory: {run_dir}")
         run_dir.mkdir(parents=True, exist_ok=True)
         earlier = unresolved_write(run_dir / "flash_state.json")
-        if earlier and earlier.get("profile") == "1-android-ufi" and plan["profile"] != "1-android-ufi":
-            # Success here would replace that record, although this plan neither repairs nor checks the Android slot.
-            raise ValueError(
-                "拒绝开始：上次用方案 1 写安卓系统时中断了，安卓可能只写了一部分，而它是 OpenWrt 起不来时的退路。"
-                "请先用方案 1 重新刷完一次，再换别的方案 / Refusing: profile 1 was cut off while it wrote the Android slot; "
-                "finish profile 1 first."
-            )
+        _refuse_plan_that_hides_an_interrupted_write(plan, earlier)
         stage_dir = _make_private_stage_dir(run_dir, prefix=".stage-")
         fr_run_res = run_dir / "flash_result.json"
         if is_link_or_reparse(fr_run_res):
@@ -1319,7 +1335,7 @@ def execute_flash(
             if any(o.get("partition") == "fulldumpdb" for o in plan["operations"]) and (backup_dir / "fulldumpdb").is_file()
             else 0
         )
-        required_free = max_stage_bytes + snap_reserve + (16 << 20)
+        required_free = 2 * max_stage_bytes + snap_reserve + (32 << 20)  # the staged image and its readback
         avail_free = shutil.disk_usage(stage_dir).free
         if avail_free < required_free:
             raise RuntimeError(
@@ -1625,7 +1641,9 @@ def execute_flash(
                         f"(live={live_dsp_sha} != backup={exp_before}); take a fresh backup into a new directory and rebuild the plan."
                     )
 
-            # Write full partitions first (fulldumpdb before init_boot_<openwrt_slot>, which uses w_force + guard)
+            # Every partition is read, checked and, where needed, saved before the first write: a refusal then leaves
+            # the device as it was, not with half of the partitions replaced.
+            todo: list[tuple[dict[str, Any], str | None]] = []
             for op in w_ops:
                 part = op["partition"]
                 fpath = Path(op["file"])
@@ -1744,21 +1762,25 @@ def execute_flash(
                 if need_fulldump_snapshot:
                     failed_stage = "snapshot_pre_overwrite:fulldumpdb"
                     full_cap = int(expected_xml.get("fulldumpdb") or (backup_dir / "fulldumpdb").stat().st_size)
-                    full_live = (
-                        existing
+                    pre_overwrite_snapshots["fulldumpdb"] = (
+                        _capture_exclusive_pre_overwrite_snapshot(run_dir, "fulldumpdb", existing)
                         if len(existing) == full_cap
-                        else sess.read_part("fulldumpdb", full_cap, "fulldumpdb_pre_snapshot.bin")
-                    )
-                    if len(existing) != full_cap:
-                        sess.safe_unlink("fulldumpdb_pre_snapshot.bin")
-                    pre_overwrite_snapshots["fulldumpdb"] = _capture_exclusive_pre_overwrite_snapshot(
-                        run_dir, "fulldumpdb", full_live
+                        else _capture_large_snapshot(sess, run_dir, "fulldumpdb", full_cap)
                     )
 
                 if before_len < len(existing) and part not in pre_overwrite_snapshots and any(existing[before_len:]):
                     # The backup ends with the signed image; keep what lies behind it before it is overwritten.
                     failed_stage = f"snapshot_pre_overwrite:{part}"
                     pre_overwrite_snapshots[part] = _capture_exclusive_pre_overwrite_snapshot(run_dir, part, existing)
+                todo.append((op, "interrupted_zero_wipe" if resumed_zero_wipe else "interrupted_write" if resumed_write else None))
+
+            # fulldumpdb comes before init_boot_<openwrt_slot>, which uses w_force + guard.
+            for op, preimage in todo:
+                part = op["partition"]
+                fpath = Path(op["file"])
+                sz = op["size_bytes"]
+                exp_sha = op["sha256"]
+                is_must_zero = bool(allowlist[part].get("must_be_all_zero"))
 
                 failed_stage = f"stage_verified:{part}"
                 if is_link_or_reparse(fpath):
@@ -1823,10 +1845,8 @@ def execute_flash(
 
                 rec = {"partition": part, "method": exec_method, "size_bytes": sz, "readback_sha256": rb_sha}
                 results[part] = {"method": exec_method, "size_bytes": sz, "readback_sha256": rb_sha}
-                if resumed_zero_wipe or resumed_write:
-                    rec["observed_preimage"] = results[part]["observed_preimage"] = (
-                        "interrupted_zero_wipe" if resumed_zero_wipe else "interrupted_write"
-                    )
+                if preimage:
+                    rec["observed_preimage"] = results[part]["observed_preimage"] = preimage
                 verified_partitions.append(rec)
                 completed_keys.add(_op_key(op))
 
@@ -1943,6 +1963,8 @@ def execute_flash(
 
             # Explicit success path: all writes and readbacks verified before attempting session reset/close.
             failed_stage = "completed"
+            if any(o["partition"] == "misc" and int(o.get("offset", 0)) == MISC_BC_OFFSET for o in wof_ops):
+                settle_boot_flag_records(run_dir)
         except Exception as exc:
             diag = _probe_failure_diag(sess, exc)
             session_closed = True
@@ -2054,6 +2076,32 @@ def execute_flash(
             lk.release()
 
 
+def _refuse_plan_that_hides_an_interrupted_write(plan: dict[str, Any], earlier: dict[str, Any] | None) -> None:
+    """Success replaces the record of an earlier write, so this plan has to rewrite everything that one left half done."""
+    android_only = plan["profile"] == "1-android-ufi"
+    way_out = (
+        "或者到「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」核查并解锁，再换方案 / "
+        "Refusing: an earlier write was cut off and this profile does not repair it; finish the earlier profile, or run "
+        "`kit.py reconcile-state` first."
+    )
+    if earlier and earlier.get("status") == "UNREADABLE_RECORD":
+        raise ValueError(
+            "拒绝开始：上次的刷机记录文件已损坏，看不出写到了哪一步。请到「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」"
+            "核查并解锁后再刷 / Refusing: flash_state.json is damaged; run `kit.py reconcile-state` first."
+        )
+    if earlier and (earlier.get("profile") == "1-android-ufi") != android_only:
+        slot = "OpenWrt" if android_only else "安卓"
+        raise ValueError(f"拒绝开始：上次刷机写到一半中断了，{slot}可能只写了一部分，而现在选的方案不会修复它。请用原来的方案重新刷完，{way_out}")
+    if plan["profile"] == "2-dual-stock-openwrt":
+        try:
+            refuse_interrupted_android_stage(Path(plan["out_dir"]))
+        except ValueError as exc:
+            raise ValueError(
+                "拒绝开始：上次用方案 3 写安卓系统时中断了，安卓可能只写了一部分，而它是 OpenWrt 起不来时的退路。"
+                f"请用方案 3 重新刷完，{way_out}"
+            ) from exc
+
+
 def _abort_note(reset_sent: bool, earlier: dict[str, Any] | None) -> str:
     if earlier:
         what = "Nothing was written in this attempt; an earlier write is still unfinished"
@@ -2066,11 +2114,13 @@ def _abort_note(reset_sent: bool, earlier: dict[str, Any] | None) -> str:
 
 def _retire_openwrt_host_key(out_dir: Path) -> None:
     """The root filesystem written next makes a new SSH host key; the recorded one would lock the user out."""
-    cred, pin = out_dir / "openwrt-credentials.json", out_dir / "openwrt-host-key.json"
+    pin = out_dir / "openwrt-host-key.json"
     try:
-        rec = read_json(cred) if cred.is_file() else None
-        if isinstance(rec, dict) and rec.pop("ssh_host_key_sha256", None):
-            write_json(cred, rec)
+        for name in ("openwrt-credentials.json", "openwrt-credentials.pending.json"):
+            cred = out_dir / name
+            rec = read_json(cred) if cred.is_file() else None
+            if isinstance(rec, dict) and rec.pop("ssh_host_key_sha256", None):
+                write_json(cred, rec)
         if pin.is_file() and not is_link_or_reparse(pin):
             stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             pin.replace(out_dir / f"openwrt-host-key.replaced-{stamp}.json")
@@ -2402,6 +2452,7 @@ def execute_rollback_a(
             "reset_stage": "pending_reset",
         }
         write_json(run_dir / "rollback_state.json", summary)
+        settle_boot_flag_records(run_dir.with_name("flash-run"))
 
         def _persist_rb_reset_sent() -> None:
             summary["reset_sent"] = True

@@ -38,7 +38,7 @@ from fetch_assets import (
     interactive_select,
     list_available_packs,
 )
-from flash_images import _acquire_workspace_locks, execute_flash, execute_rollback_a
+from flash_images import _acquire_workspace_locks, execute_flash, execute_rollback_a, validate_plan_safety
 from host_network import audit_default_routes
 from inspect_backup import inspect_backup_dir
 from provision_android import _detect_completed_slot_stage, provision_android
@@ -272,7 +272,8 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
     report["backup"] = verify_backup_dir(backup_dir, require_complete_table=True, require_existing_manifest=True)
     report["inspect"] = inspect_backup_dir(backup_dir, out_dir / "hardware_facts.json")
     with _workspace_locked(out_dir):
-        plan = build_profile(
+        flashed = _flashed_plan(args, out_dir, backup_dir)
+        plan = flashed or build_profile(
             backup_dir=backup_dir,
             profile_id=args.profile,
             out_dir=out_dir,
@@ -280,6 +281,7 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
             adb_pubkey_path=getattr(args, "adb_pubkey", None),
             usb_mode=getattr(args, "usb_mode", None),
         )
+    report["already_flashed"] = flashed is not None
     from common import sha256_file as _sha256_plan_file
 
     plan_file = out_dir / "flash_plan.json"
@@ -376,6 +378,47 @@ def _workspace_locked(out_dir: Path) -> Iterator[None]:
     finally:
         for lk in reversed(locks):
             lk.release()
+
+
+def _flashed_plan(args: argparse.Namespace, out_dir: Path, backup_dir: Path) -> dict[str, Any] | None:
+    """The plan on disk, if exactly this plan was written and read back completely.
+
+    Building it again could change it (a newer kit, or a rollback token that is used up), and then the finished flash
+    would not be recognised: the only thing left would be to write everything again, which the changed device refuses.
+    """
+    from build_images import validate_adb_pubkey
+    from common import sha256_file
+
+    plan_path, run_dir = out_dir / "flash_plan.json", out_dir / "flash-run"
+    try:
+        plan, plan_sha = read_json(plan_path), sha256_file(plan_path)
+        if plan["profile"] != args.profile or plan["backup_sha256sums_sha256"] != sha256_file(backup_dir / "SHA256SUMS.txt"):
+            return None
+        for name in ("flash_result.json", "flash_state.json"):
+            rec = read_json(run_dir / name)
+            if rec["status"] != "FLASH_AND_READBACK_VERIFIED" or rec["plan_sha256"] != plan_sha:
+                return None
+        stage = plan.get("android_a_stage") or {}
+        usb_mode, pubkey = getattr(args, "usb_mode", None), getattr(args, "adb_pubkey", None)
+        if usb_mode and usb_mode != stage.get("usb_mode"):
+            return None
+        if pubkey and validate_adb_pubkey(pubkey)[1] != stage.get("adb_pubkey_sha256"):
+            return None
+        validate_plan_safety(plan)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return plan
+
+
+def _saved_openwrt_auth(args: argparse.Namespace, *dirs: Path) -> AuthContext:
+    """The password this kit set on the device: without it, a set-up OpenWrt cannot be rebooted into download mode."""
+    cred = _rel(args.credentials_file) if getattr(args, "credentials_file", None) else None
+    return resolve_auth_context(
+        explicit_password=getattr(args, "root_password", None),
+        credentials_file=cred or next((p for d in dirs if (p := d / "openwrt-credentials.json").is_file()), None),
+        host=args.openwrt_host,
+        ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None),
+    )
 
 
 def _saved_host_key(hk_file: Path) -> str | None:
@@ -502,7 +545,8 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             except Exception:
                 approved_rollback_token = None
         with _workspace_locked(out_dir):
-            plan = build_profile(
+            flashed = _flashed_plan(args, out_dir, backup_dir) if getattr(args, "resume", False) else None
+            plan = flashed or build_profile(
                 backup_dir=backup_dir,
                 profile_id=args.profile,
                 out_dir=out_dir,
@@ -528,24 +572,15 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         prev_flash_path = out_dir / "flash-run" / "flash_result.json"
         prev_state_path = out_dir / "flash-run" / "flash_state.json"
         resumed_flash: dict[str, Any] | None = None
-        if getattr(args, "resume", False) and prev_flash_path.is_file() and prev_state_path.is_file():
+        if flashed is not None:
             try:
                 prev_res = read_json(prev_flash_path)
                 prev_state = read_json(prev_state_path)
-                from common import sha256_file as _sha256_file
-
-                cur_plan_sha = _sha256_file(plan_path)
                 if (
-                    isinstance(prev_res, dict)
-                    and isinstance(prev_state, dict)
-                    and prev_res.get("status") == "FLASH_AND_READBACK_VERIFIED"
-                    and prev_state.get("status") == "FLASH_AND_READBACK_VERIFIED"
-                    and prev_res.get("profile") == plan["profile"]
+                    prev_res.get("profile") == plan["profile"]
                     and prev_state.get("profile") == plan["profile"]
                     and prev_res.get("backup_sha256sums_sha256") == plan.get("backup_sha256sums_sha256")
                     and prev_state.get("backup_sha256sums_sha256") == plan.get("backup_sha256sums_sha256")
-                    and prev_res.get("plan_sha256") == cur_plan_sha
-                    and prev_state.get("plan_sha256") == cur_plan_sha
                 ):
                     reset_confirmed = prev_res.get("reset_sent") is True and prev_state.get("reset_sent") is True
                     pending_live_booted = False
@@ -565,12 +600,11 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                     if reset_confirmed:
                         resumed_flash = {**prev_res, "resumed_from_verified_flash": True}
                     elif pending_live_booted:
-                        resumed_flash = {
-                            **prev_res,
-                            "reset_sent": True,
-                            "reset_stage": "confirmed_live_boot",
-                            "resumed_from_verified_flash": True,
-                        }
+                        booted = {"reset_sent": True, "reset_stage": "confirmed_live_boot"}
+                        # On disk too: a later --resume may find the device in Android, where OpenWrt cannot answer.
+                        write_json(prev_state_path, {**prev_state, **booted})
+                        write_json(prev_flash_path, {**prev_res, **booted})
+                        resumed_flash = {**prev_res, **booted, "resumed_from_verified_flash": True}
             except Exception:
                 resumed_flash = None
 
@@ -650,7 +684,8 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 poll_fn = getattr(getattr(brom_sess, "proc", None), "poll", None)
                 if callable(poll_fn) and poll_fn() is None:
-                    brom_sess.close(reboot=False)
+                    # execute_flash closes the session itself once it has used it; still open means it refused before.
+                    brom_sess.close(reboot=not getattr(brom_sess, "_closed", True))
             raise
 
     steps["device_mutated"] = bool(steps["flash"].get("device_mutated", True))
@@ -1104,6 +1139,7 @@ def main(argv: list[str] | None = None) -> int:
                 webui_password=args.webui_password,
                 webui_host=args.webui_host,
                 openwrt_host=args.openwrt_host,
+                auth_context=_saved_openwrt_auth(args, odir.parent / "build"),
                 adb_serial=args.adb_serial,
                 spd_mode=args.spd_mode,
                 usb_dev=args.usb_dev,
@@ -1119,14 +1155,15 @@ def main(argv: list[str] | None = None) -> int:
     elif cmd == "inspect":
         out = inspect_backup_dir(_rel(args.backup_dir), _rel(args.out) if args.out else None)
     elif cmd == "build":
-        out = build_profile(
-            backup_dir=_rel(args.backup_dir),
-            profile_id=args.profile,
-            out_dir=_rel(args.out_dir),
-            tools_dir=args.tools_dir,
-            adb_pubkey_path=args.adb_pubkey,
-            usb_mode=args.usb_mode,
-        )
+        with _workspace_locked(_rel(args.out_dir)):
+            out = build_profile(
+                backup_dir=_rel(args.backup_dir),
+                profile_id=args.profile,
+                out_dir=_rel(args.out_dir),
+                tools_dir=args.tools_dir,
+                adb_pubkey_path=args.adb_pubkey,
+                usb_mode=args.usb_mode,
+            )
     elif cmd == "flash":
         plan_p = _rel(args.plan)
         exp_fl_sha = str(getattr(args, "expected_plan_sha256", None) or "").strip()
@@ -1150,6 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
             webui_password=args.webui_password,
             webui_host=args.webui_host,
             openwrt_host=args.openwrt_host,
+            auth_context=_saved_openwrt_auth(args, plan_p.parent),
             adb_serial=args.adb_serial,
             execute=args.execute,
             spd_mode=args.spd_mode,
@@ -1175,6 +1213,7 @@ def main(argv: list[str] | None = None) -> int:
             webui_password=args.webui_password,
             webui_host=args.webui_host,
             openwrt_host=args.openwrt_host,
+            auth_context=_saved_openwrt_auth(args, _rel(args.plan).parent),
             adb_serial=args.adb_serial,
             execute=args.execute,
             spd_mode=args.spd_mode,
@@ -1201,18 +1240,6 @@ def main(argv: list[str] | None = None) -> int:
         else:
             # Same host requirements as the read-only backup (spd_dump only; no ADB key needed).
             assert_preflight_ready(operation="backup", tools_dir=args.tools_dir)
-        rs_cred = _rel(args.credentials_file) if args.credentials_file else None
-        if rs_cred is None:
-            for cand in (rs_work / "openwrt-credentials.json", rs_work / "build" / "openwrt-credentials.json"):
-                if cand.is_file():
-                    rs_cred = cand
-                    break
-        rs_auth = resolve_auth_context(
-            explicit_password=args.root_password,
-            credentials_file=rs_cred,
-            host=args.openwrt_host,
-            ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None),
-        )
         out = execute_rescue_slot(
             rs_work,
             tools_dir=args.tools_dir,
@@ -1221,7 +1248,7 @@ def main(argv: list[str] | None = None) -> int:
             webui_password=args.webui_password,
             webui_host=args.webui_host,
             openwrt_host=args.openwrt_host,
-            auth_context=rs_auth,
+            auth_context=_saved_openwrt_auth(args, rs_work, rs_work / "build"),
             adb_serial=args.adb_serial,
             spd_mode=args.spd_mode,
             usb_dev=args.usb_dev,

@@ -124,7 +124,7 @@ def test_another_profile_cannot_hide_an_android_slot_that_profile_1_left_half_wr
     (out / "flash-run").mkdir(exist_ok=True)
     write_json(out / "flash-run" / "flash_state.json", cut)
     dev = Device(synthetic_env["backup_dir"])
-    with pytest.raises(ValueError, match="finish profile 1 first"):
+    with pytest.raises(ValueError, match="finish the earlier profile"):
         _run_flash(plan_path, FlashSession(dev, out))
     assert dev.writes == [] and _state(out, "flash-run", "flash_state.json") == cut
 
