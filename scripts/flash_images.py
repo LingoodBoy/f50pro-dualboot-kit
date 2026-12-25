@@ -57,6 +57,7 @@ from common import (
     file_is_all_zero,
     has_link_or_reparse_in_ancestry,
     hash_identity_partition_bytes,
+    is_interrupted_write,
     is_link_or_reparse,
     opposite_slot,
     parse_avb_footer,
@@ -75,7 +76,7 @@ from common import (
     session_heartbeat,
     sha256_file,
     write_json,
-    write_left_unresolved,
+    unresolved_write,
 )
 
 
@@ -1280,7 +1281,14 @@ def execute_flash(
         if _has_unsafe_link(run_dir):
             raise ValueError(f"Refusing symlink/reparse flash-run directory: {run_dir}")
         run_dir.mkdir(parents=True, exist_ok=True)
-        earlier_write = write_left_unresolved(run_dir / "flash_state.json")
+        earlier = unresolved_write(run_dir / "flash_state.json")
+        if earlier and earlier.get("profile") == "1-android-ufi" and plan["profile"] != "1-android-ufi":
+            # Success here would replace that record, although this plan neither repairs nor checks the Android slot.
+            raise ValueError(
+                "拒绝开始：上次用方案 1 写安卓系统时中断了，安卓可能只写了一部分，而它是 OpenWrt 起不来时的退路。"
+                "请先用方案 1 重新刷完一次，再换别的方案 / Refusing: profile 1 was cut off while it wrote the Android slot; "
+                "finish profile 1 first."
+            )
         stage_dir = _make_private_stage_dir(run_dir, prefix=".stage-")
         fr_run_res = run_dir / "flash_result.json"
         if is_link_or_reparse(fr_run_res):
@@ -1353,7 +1361,8 @@ def execute_flash(
                     "profile": plan["profile"],
                     "failed_stage": "connect_sprd4",
                     "error": str(exc) or "Failed to connect to F50 Pro SPRD4/BROM port",
-                    "device_mutated": earlier_write,
+                    "device_mutated": earlier is not None,
+                    "earlier_interruption": earlier,
                     "reset_sent": False,
                     "slot_switched": False,
                     "auto_rollback_attempted": False,
@@ -1384,6 +1393,7 @@ def execute_flash(
         completed_keys: set[tuple[str, str, int]] = set()
         pre_overwrite_snapshots: dict[str, dict[str, Any]] = {}
         pre_read_cache: dict[tuple[str, str, int], bytes] = {}
+        accepted_live_bcab: bytes | None = None
         reconciling_committed_bcab = False
         any_write_attempted = False
         failed_stage = "precheck_gpt"
@@ -1482,7 +1492,9 @@ def execute_flash(
                         live_slice, stock_slice, android_slot=android_slot, openwrt_slot=openwrt_slot
                     )
                 if live_slice != stock_slice:
-                    if not live_matches_stock_drift:
+                    if live_matches_stock_drift:
+                        accepted_live_bcab = live_slice  # the last write must not refuse what was accepted before the first
+                    else:
                         if is_ow_active_plan and live_matches_planned:
                             reconciling_committed_bcab = True
                         if not reconciling_committed_bcab and not allow_dirty_target:
@@ -1610,7 +1622,7 @@ def execute_flash(
                 if live_dsp_sha != exp_before and not _is_interrupted_zero_wipe(live_dsp, bak_zero_p):
                     raise RuntimeError(
                         f"Live partition {part} differs from verified backup baseline before write "
-                        f"(live={live_dsp_sha} != backup={exp_before}); take a fresh backup or pass allow_dirty_target=True."
+                        f"(live={live_dsp_sha} != backup={exp_before}); take a fresh backup into a new directory and rebuild the plan."
                     )
 
             # Write full partitions first (fulldumpdb before init_boot_<openwrt_slot>, which uses w_force + guard)
@@ -1673,6 +1685,7 @@ def execute_flash(
                 live_before_sha = sha256_bytes(existing[:before_len]) if before_len < len(existing) else existing_sha
                 need_fulldump_snapshot = False
                 resumed_zero_wipe = False
+                resumed_write = False
                 if not allow_dirty_target or is_must_zero:
                     if not exp_before:
                         raise RuntimeError(
@@ -1708,7 +1721,11 @@ def execute_flash(
                             with (backup_dir / part).open("rb") as bfh:
                                 bak_boot = bfh.read(len(existing))
                             boot_log_expected = _is_expected_openwrt_boot_log_drift(existing, bak_boot)
-                        if not rw_ext4_expected and not boot_log_expected:
+                        if not rw_ext4_expected and not boot_log_expected and not is_must_zero and (backup_dir / part).is_file():
+                            # Power or cable lost in the middle of this very write: finish it.
+                            with (backup_dir / part).open("rb") as bfh:
+                                resumed_write = is_interrupted_write(existing, fpath.read_bytes(), bfh.read(len(existing)))
+                        if not rw_ext4_expected and not boot_log_expected and not resumed_write:
                             raise RuntimeError(
                                 f"Live partition {part} differs from verified backup baseline before write "
                                 f"(live={live_before_sha} != backup={exp_before}); take a fresh backup or pass allow_dirty_target=True."
@@ -1737,6 +1754,11 @@ def execute_flash(
                     pre_overwrite_snapshots["fulldumpdb"] = _capture_exclusive_pre_overwrite_snapshot(
                         run_dir, "fulldumpdb", full_live
                     )
+
+                if before_len < len(existing) and part not in pre_overwrite_snapshots and any(existing[before_len:]):
+                    # The backup ends with the signed image; keep what lies behind it before it is overwritten.
+                    failed_stage = f"snapshot_pre_overwrite:{part}"
+                    pre_overwrite_snapshots[part] = _capture_exclusive_pre_overwrite_snapshot(run_dir, part, existing)
 
                 failed_stage = f"stage_verified:{part}"
                 if is_link_or_reparse(fpath):
@@ -1772,6 +1794,8 @@ def execute_flash(
 
                         failed_stage = f"write:{part}"
                         _write_starts()
+                        if part == "fulldumpdb":
+                            _retire_openwrt_host_key(Path(plan["out_dir"]))
                         if op["op"] == "w_force":
                             sess.cmd(["w_force", part, str(staged_img)], f"Force Write {part} Done", timeout=300)
                             failed_stage = f"gpt_recheck_after_force:{part}"
@@ -1799,8 +1823,10 @@ def execute_flash(
 
                 rec = {"partition": part, "method": exec_method, "size_bytes": sz, "readback_sha256": rb_sha}
                 results[part] = {"method": exec_method, "size_bytes": sz, "readback_sha256": rb_sha}
-                if resumed_zero_wipe:
-                    rec["observed_preimage"] = results[part]["observed_preimage"] = "interrupted_zero_wipe"
+                if resumed_zero_wipe or resumed_write:
+                    rec["observed_preimage"] = results[part]["observed_preimage"] = (
+                        "interrupted_zero_wipe" if resumed_zero_wipe else "interrupted_write"
+                    )
                 verified_partitions.append(rec)
                 completed_keys.add(_op_key(op))
 
@@ -1861,7 +1887,7 @@ def execute_flash(
                                 openwrt_slot=openwrt_slot,
                             )
                         )
-                        if not expected_bcab_drift:
+                        if not expected_bcab_drift and live_slice_bytes != accepted_live_bcab:
                             raise RuntimeError(
                                 f"Live {part}+{offset} state differs from verified backup baseline before wof "
                                 f"(live={live_slice_sha} != backup={exp_before_slice}); pass --resume if BROM flash already succeeded or --allow-dirty-target."
@@ -1934,11 +1960,7 @@ def execute_flash(
             if safe_abort_reboot:
                 raw_rst = getattr(sess, "_reset_written", None)
                 abort_reset_sent = raw_rst if isinstance(raw_rst, bool) else (close_err is None)
-                diag["note"] = (
-                    "Zero flash writes attempted; sent FDL2 reset to return device cleanly to its untouched OS."
-                    if abort_reset_sent
-                    else "Zero flash writes attempted, but FDL2 reset was not confirmed; power-cycle USB before retrying."
-                )
+                diag["note"] = _abort_note(abort_reset_sent, earlier)
             else:
                 abort_reset_sent = False
             pending = [
@@ -1956,7 +1978,8 @@ def execute_flash(
                 "profile": plan["profile"],
                 "failed_stage": failed_stage,
                 "error": str(exc),
-                "device_mutated": bool(any_write_attempted or earlier_write),
+                "device_mutated": bool(any_write_attempted or earlier),
+                "earlier_interruption": None if any_write_attempted else earlier,
                 "safe_abort_reboot": bool(safe_abort_reboot),
                 "reset_sent": bool(abort_reset_sent),
                 "slot_switched": None if failed_stage.startswith(("offset_write:", "offset_readback:")) else False,
@@ -2031,6 +2054,30 @@ def execute_flash(
             lk.release()
 
 
+def _abort_note(reset_sent: bool, earlier: dict[str, Any] | None) -> str:
+    if earlier:
+        what = "Nothing was written in this attempt; an earlier write is still unfinished"
+    else:
+        what = "Zero flash writes attempted"
+    if not reset_sent:
+        return f"{what}, but FDL2 reset was not confirmed; power-cycle USB before retrying."
+    return f"{what}; sent FDL2 reset to return device cleanly to its {'previous' if earlier else 'untouched'} OS."
+
+
+def _retire_openwrt_host_key(out_dir: Path) -> None:
+    """The root filesystem written next makes a new SSH host key; the recorded one would lock the user out."""
+    cred, pin = out_dir / "openwrt-credentials.json", out_dir / "openwrt-host-key.json"
+    try:
+        rec = read_json(cred) if cred.is_file() else None
+        if isinstance(rec, dict) and rec.pop("ssh_host_key_sha256", None):
+            write_json(cred, rec)
+        if pin.is_file() and not is_link_or_reparse(pin):
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            pin.replace(out_dir / f"openwrt-host-key.replaced-{stamp}.json")
+    except (OSError, ValueError) as exc:  # not worth stopping a write that is under way
+        print(f"[WARN] 旧的 SSH 主机指纹没有清除，稍后连接新系统可能报指纹不符：{exc}", file=sys.stderr, flush=True)
+
+
 def execute_rollback_a(
     plan_path: Path,
     *,
@@ -2049,7 +2096,7 @@ def execute_rollback_a(
     expected_rollback_sha256: str | None = None,
     active_session: SpdSession | None = None,
 ) -> dict[str, Any]:
-    """Controlled, identity- and readback-verified rollback of misc+2048 BCAB back to stock Android slot _a."""
+    """Controlled, identity- and readback-verified switch of misc+2048 back to the stock Android slot of the plan."""
     if _has_unsafe_link(plan_path):
         raise ValueError(f"Refusing symlink/reparse flash_plan.json: {plan_path}")
     plan_raw = plan_path.read_bytes()
@@ -2183,12 +2230,13 @@ def execute_rollback_a(
         if _has_unsafe_link(run_dir):
             raise ValueError(f"Refusing symlink/reparse rollback-run directory: {run_dir}")
         run_dir.mkdir(parents=True, exist_ok=True)
-        earlier_write = write_left_unresolved(run_dir / "rollback_state.json")
+        earlier = unresolved_write(run_dir / "rollback_state.json")
         write_json(
             run_dir / "rollback_state.json",
             {
                 "status": "ROLLBACK_STARTED",
-                "device_mutated": earlier_write,
+                "device_mutated": earlier is not None,
+                "earlier_interruption": earlier,
                 "write_recorded_first": True,
                 "target_slot": target_suffix,
             },
@@ -2325,18 +2373,15 @@ def execute_rollback_a(
             if safe_abort_reboot:
                 raw_rst = getattr(sess, "_reset_written", None)
                 abort_reset_sent = raw_rst if isinstance(raw_rst, bool) else (close_err is None)
-                diag["note"] = (
-                    "Zero flash writes attempted; sent FDL2 reset to return device cleanly to its untouched OS."
-                    if abort_reset_sent
-                    else "Zero flash writes attempted, but FDL2 reset was not confirmed; power-cycle USB before retrying."
-                )
+                diag["note"] = _abort_note(abort_reset_sent, earlier)
             else:
                 abort_reset_sent = False
             fail_state = {
                 "status": "ROLLBACK_FAILED",
                 "failed_stage": failed_stage,
                 "error": str(exc),
-                "device_mutated": bool(any_write_attempted or earlier_write),
+                "device_mutated": bool(any_write_attempted or earlier),
+                "earlier_interruption": None if any_write_attempted else earlier,
                 "safe_abort_reboot": bool(safe_abort_reboot),
                 "reset_sent": bool(abort_reset_sent),
                 "diagnostic_channel": diag,

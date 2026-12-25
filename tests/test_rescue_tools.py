@@ -392,13 +392,13 @@ def test_factory_unit_empty_super_b_preview_refusals_and_32_byte_rescue(tmp_path
     assert res["target_slot"] == "a" and res["mode"] == "android_permanent" and res["data_partitions_written"] == []
     assert dev.writes == [("misc", 2048, want)]
     assert [c[:3] for c in sess.cmds if c[0] == "wof"] == [["wof", "misc", 2048]]
-    assert dev.reads[-1] == ("misc", 4096)  # full 4 KiB readback after the write
+    assert dev.reads[-1] == ("misc", MIB)  # the whole partition is read back after the write
     assert dev.images["misc"] == before["misc"][:2048] + want + before["misc"][2080:]
     assert all(dev.images[p] == before[p] for p in before if p != "misc")
     assert sess.closed_reboot is True
 
     run = work / "rescue-run"
-    assert (run / "pre_rescue_misc.bin").read_bytes() == before["misc"]
+    assert (run / "pre_rescue_misc.bin").read_bytes() == before["misc"].ljust(MIB, b"\x00")
     assert (run / "rescue_target_bcab.bin").read_bytes() == want
     assert list((run / "pre_overwrite_snapshots").glob("misc.*.pre_overwrite.img"))
     state = json.loads((run / "rescue_state.json").read_text(encoding="utf-8"))
@@ -887,15 +887,18 @@ def test_an_unfinished_android_slot_is_never_offered_as_the_way_out(tmp_path: Pa
     assert rep["recommended_fault_scenario"] is None and rep["alternative_fault_scenarios"] == []
     assert "不要切换到安卓" in rep["recommended_action"] and "不要用「故障 5" in rep["recommended_action"]
 
-    with pytest.raises(ValueError, match="Refusing to switch to Android"):
-        _execute(dev, build, prev, target="a", mode="auto")
+    for slot in ("a", "b"):  # previewed before the write was cut off: _b would fall back to the half-written slot
+        with pytest.raises(ValueError, match="Refusing to switch to Android"):
+            _execute(dev, build, prev, target=slot, mode="auto")
     # `rescue-slot --work-dir` also takes the session directory, one level above.
-    prev_session, _ = _preview(dev, tmp_path)
-    with pytest.raises(ValueError, match="Refusing to switch to Android"):
-        _execute(dev, tmp_path, prev_session, target="a", mode="auto")
+    for work in (build, tmp_path):
+        fresh, _ = _preview(dev, work)
+        assert {t["slot"] for t in fresh["targets"]} == {"b"}
+        assert fresh["slots"]["a"]["detected_role"] == "android_write_unfinished"
     assert dev.writes == []
-    res, _ = _execute(dev, build, prev, target="b", mode="auto")
+    res, _ = _execute(dev, tmp_path, fresh, target="b", mode="auto")
     assert res["status"] == "RESCUE_SLOT_VERIFIED", "going back to OpenWrt stays possible"
+    assert res["mode"] == "openwrt_permanent_no_empty_fallback"
 
     # The OpenWrt slot itself was cut off as well: the boot slot repair is offered, still without Android.
     fail = {"status": "FLASH_FAILED", "device_mutated": True, "failed_stage": "write:boot_b"}

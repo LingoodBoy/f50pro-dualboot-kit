@@ -179,6 +179,7 @@ def test_apply_slot_a_verifies_identity_stock_sha_capacity_and_two_stage_upload(
 
     # 3. Stock SHA mismatch on init_boot_a -> abort BEFORE dd writes trustos_a
     cmds_stock: list[str] = []
+    foreign_ib = b"\xaa" * int(plan["android_a_stage"]["init_boot_a"]["size_bytes"])
 
     def _run_stock(client, cmd, *, check=True, timeout=60.0):
         cmds_stock.append(cmd)
@@ -188,12 +189,14 @@ def test_apply_slot_a_verifies_identity_stock_sha_capacity_and_two_stage_upload(
             if f"/dev/block/by-name/{pname}" in cmd:
                 return 0, sha256_bytes((bdir / pname).read_bytes()) + "\n", ""
         if "/dev/block/by-name/init_boot_a" in cmd:
-            return 0, "a" * 64 + "\n", ""
+            return 0, sha256_bytes(foreign_ib) + "\n", ""
         return 0, "", ""
 
     with (
         patch("provision_android.wait_for_openwrt_ssh", return_value=MagicMock()),
         patch("provision_android.ssh_run", side_effect=_run_stock),
+        patch("provision_android.open_remote_fs", return_value=MagicMock()),
+        patch("provision_android.sftp_get_bytes", return_value=foreign_ib),
     ):
         with pytest.raises(RuntimeError, match="stock SHA-256 mismatch"):
             apply_slot_a_from_openwrt(plan, isolate_host=False)
@@ -344,6 +347,7 @@ def test_ufi_ttyd_hardening_and_profile3_rollback_token_cold_reboot(
         res = provision_android(
             plan_path=out3 / "flash_plan.json",
             tools_dir=synthetic_env["tools_dir"],
+            serial="SER1",
             return_to_openwrt=False,
         )
 
@@ -372,7 +376,7 @@ def test_ufi_ttyd_hardening_and_profile3_rollback_token_cold_reboot(
         patch("provision_android.time.sleep"),
         pytest.raises(RuntimeError, match="invalid or unchanged /proc/sys/kernel/random/boot_id"),
     ):
-        provision_android(plan_path=out3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False)
+        provision_android(plan_path=out3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False, serial="SER1")
 
 
 def test_openclash_builtin_kmods_apk_v2_and_subscription_preservation(tmp_path: Path) -> None:
@@ -1005,7 +1009,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android._su", side_effect=lambda _e, s, **k: "6\n" if "board_id" in s else "e" * 64 + "\n"),
         pytest.raises(RuntimeError, match="Target device identity mismatch on Android ADB"),
     ):
-        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False)
+        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False, serial="SER1")
     assert not any("install" in c or "known-good-b-bcab" in c for c in adb_wrong_calls)
 
     with (
@@ -1023,7 +1027,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.time.sleep"),
         pytest.raises(RuntimeError, match="invalid or unchanged /proc/sys/kernel/random/boot_id"),
     ):
-        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False)
+        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False, serial="SER1")
 
     # Empty ps or wildcard 0.0.0.0:1146 or non-UUID boot_ids or split-process ttyd must NOT pass hardened verification
     bids = iter(["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"])
@@ -1049,7 +1053,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.time.sleep"),
         pytest.raises(RuntimeError, match="hardened bound ttyd"),
     ):
-        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False)
+        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False, serial="SER1")
 
     # Non-UUID arbitrary boot_id strings must be rejected
     bids_bad = iter(["arbitrary-a", "arbitrary-b"])
@@ -1068,7 +1072,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.time.sleep"),
         pytest.raises(RuntimeError, match="invalid or unchanged /proc/sys/kernel/random/boot_id"),
     ):
-        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False)
+        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False, serial="SER1")
 
     # Strict manifest requires partition_list.xml entry; trimmed backup still records expected_before_sha256; PTY backslash password redacted
     bdir_no_xml_entry = tmp_path / "bak_no_xml_entry"
@@ -1138,7 +1142,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.time.sleep"),
         pytest.raises(RuntimeError, match="invalid or unchanged /proc/sys/kernel/random/boot_id"),
     ):
-        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False)
+        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False, serial="SER1")
 
     # :::1146 wildcard listener and multi-PID partial match must be rejected
     bids_wc = iter(["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"])
@@ -1168,7 +1172,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.time.sleep"),
         pytest.raises(RuntimeError, match="hardened bound ttyd"),
     ):
-        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False)
+        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False, serial="SER1")
 
     # Matching wof slice treats offset write as already_verified no-op (never issues redundant wof)
     out_wof = tmp_path / "wof_noop"
@@ -1244,7 +1248,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
             patch("provision_android.time.sleep"),
             pytest.raises(RuntimeError, match="hardened bound ttyd"),
         ):
-            provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False)
+            provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False, serial="SER1")
 
     # Extracted cache validator rejects symlinks on root, metadata, or files; OpenClash rejects symlinked pack root
     from fetch_assets import _is_extracted_cache_valid
@@ -1298,7 +1302,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.time.sleep"),
         pytest.raises(RuntimeError, match="hardened bound ttyd"),
     ):
-        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False)
+        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False, serial="SER1")
 
     # Windows isolate_usb_rndis_adapter rejects incomplete route audit & attaches audit field
     from host_network import isolate_usb_rndis_adapter
@@ -1690,7 +1694,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.time.sleep"),
         pytest.raises(RuntimeError, match="Target device identity mismatch on Android ADB post-reboot"),
     ):
-        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False)
+        provision_android(plan_path=out_p3 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False, serial="SER1")
     assert not any("f50pro-keep-android-test" in c for c in post_reject_su_cmds)
 
     # (f) Standalone kit.py provision-openwrt requires --plan
@@ -1998,6 +2002,8 @@ def test_apply_slot_a_allow_dirty_target_snapshots_before_write(
     with (
         patch("provision_android.wait_for_openwrt_ssh", return_value=MagicMock()),
         patch("provision_android.ssh_run", side_effect=_run_default),
+        patch("provision_android.open_remote_fs", return_value=MagicMock()),
+        patch("provision_android.sftp_get_bytes", return_value=live_dirty_ib),
     ):
         with pytest.raises(RuntimeError, match="stock SHA-256 mismatch"):
             apply_slot_a_from_openwrt(plan, isolate_host=False)

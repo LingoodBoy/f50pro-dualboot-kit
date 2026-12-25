@@ -27,12 +27,14 @@ from common import (
     build_android_trial_bcab_with_openwrt_fallback,
     build_slot_bcab_block,
     compute_unit_identity_digest,
+    is_interrupted_write,
     opposite_slot,
     parse_boot_control,
     read_json,
     read_verified_asset_bytes,
     resolve_auth_context,
     resolve_tool,
+    settle_boot_flag_records,
     sha256_bytes,
     sha256_file,
     win_no_window_kwargs,
@@ -439,7 +441,7 @@ def _commit_android_trial_boot_verified(
             f"Post-write misc+2048 BCAB readback mismatch for Android trial (_{android_slot}, tries={tries}) "
             f"on {context_label}: {post['bcab'].hex()} != {trial_bcab.hex()}"
         )
-    _record_android_stage(plan_obj, "ANDROID_STAGE_VERIFIED", ["misc+2048"], [])
+    settle_boot_flag_records(_android_run_dir(plan_obj))
     return {
         "next_boot_mode": "android_trial_with_openwrt_fallback",
         "trial_bcab_sha256": trial_sha,
@@ -485,6 +487,44 @@ def _android_read_misc_state(adb_exe: Path, *, serial: str | None = None) -> dic
     return {"size": int(sz_s), "head_sha": head_sha, "bcab": bytes.fromhex(bcab_hex), "tail_sha": tail_sha}
 
 
+def _read_android_misc_checked(
+    adb_exe: Path, *, serial: str | None, android_slot: str, openwrt_slot: str, label: str, accept_permanent: bool
+) -> dict[str, Any]:
+    """Live misc state, refused unless it carries the Android suffix and the OpenWrt fallback byte is still exactly 0xFE.
+
+    That is the trial armed by _commit_android_trial_boot_verified, possibly decremented or marked successful by this
+    boot. ``accept_permanent`` also takes the block an earlier --stay-android run has left, for a repeated run.
+    """
+    pre = _android_read_misc_state(adb_exe, serial=serial)
+    try:
+        pre_info = parse_boot_control(b"\x00" * 2048 + pre["bcab"])
+    except ValueError as exc:
+        raise RuntimeError(f"Corrupt live misc+2048 BCAB before {label}: {exc}") from exc
+    ow_off = 12 if openwrt_slot == "a" else 14
+    permanent = accept_permanent and pre["bcab"] == build_slot_bcab_block(android_slot, trial=False)
+    if not permanent and (pre_info.get("suffix") != f"_{android_slot}" or pre["bcab"][ow_off] != 0xFE):
+        raise RuntimeError(
+            f"Unexpected live misc+2048 BCAB before {label} (suffix={pre_info.get('suffix')!r}, "
+            f"openwrt_byte=0x{pre['bcab'][ow_off]:02x}); expected Android _{android_slot} trial with OpenWrt "
+            f"_{openwrt_slot} fallback 0xFE."
+        )
+    return pre
+
+
+def _detect_adb_serial(adb_exe: Path) -> str:
+    """Pin the one connected device, so that later commands cannot reach a second one plugged in halfway."""
+    for attempt in range(5):
+        if attempt:
+            time.sleep(2)
+        found = _adb(adb_exe, ["get-serialno"], check=False).strip()
+        if found and found != "unknown" and not re.search(r"\s", found):
+            return found
+    raise RuntimeError(
+        "读不到这台设备的 ADB 序列号，无法保证后面的操作都针对同一台设备。请只连接这一台设备后重试，"
+        "或用 --adb-serial 指定（provision-android 用 --serial）/ Cannot read a unique ADB serial; connect only one device."
+    )
+
+
 def _android_write_bcab_verified(
     adb_exe: Path,
     new_bcab: bytes,
@@ -495,28 +535,18 @@ def _android_write_bcab_verified(
     openwrt_slot: str,
     label: str,
     plan_obj: dict[str, Any],
+    accept_permanent: bool = False,
 ) -> dict[str, Any]:
-    """Over Android ADB root: rewrite misc+2048 only while still in the OpenWrt-backed Android trial state.
+    """Over Android ADB root: rewrite misc+2048 only in a state _read_android_misc_checked accepts.
 
-    The preimage must carry the Android suffix with the OpenWrt fallback byte still exactly 0xFE (trial armed by
-    _commit_android_trial_boot_verified, possibly decremented or marked successful by this boot). Head/tail SHA-256
-    and the 32 written bytes are read back and verified.
+    Head/tail SHA-256 and the 32 written bytes are read back and verified.
     """
     if len(new_bcab) != 32:
         raise ValueError(f"Invalid BCAB length for {label}: {len(new_bcab)}")
     parse_boot_control(b"\x00" * 2048 + new_bcab)
-    pre = _android_read_misc_state(adb_exe, serial=serial)
-    try:
-        pre_info = parse_boot_control(b"\x00" * 2048 + pre["bcab"])
-    except ValueError as exc:
-        raise RuntimeError(f"Corrupt live misc+2048 BCAB before {label}: {exc}") from exc
-    ow_off = 12 if openwrt_slot == "a" else 14
-    if pre_info.get("suffix") != f"_{android_slot}" or pre["bcab"][ow_off] != 0xFE:
-        raise RuntimeError(
-            f"Unexpected live misc+2048 BCAB before {label} (suffix={pre_info.get('suffix')!r}, "
-            f"openwrt_byte=0x{pre['bcab'][ow_off]:02x}); expected Android _{android_slot} trial with OpenWrt "
-            f"_{openwrt_slot} fallback 0xFE."
-        )
+    pre = _read_android_misc_checked(
+        adb_exe, serial=serial, android_slot=android_slot, openwrt_slot=openwrt_slot, label=label, accept_permanent=accept_permanent
+    )
     new_sha = sha256_bytes(new_bcab)
     stage_file.parent.mkdir(parents=True, exist_ok=True)
     stage_file.write_bytes(new_bcab)
@@ -536,13 +566,17 @@ def _android_write_bcab_verified(
         raise RuntimeError(f"misc partition mutated outside BCAB [2048:2080] during {label}!")
     if post["bcab"] != new_bcab:
         raise RuntimeError(f"misc+2048 BCAB readback mismatch after {label}: {post['bcab'].hex()} != {new_bcab.hex()}")
-    _record_android_stage(plan_obj, "ANDROID_STAGE_VERIFIED", ["misc+2048"], [])
+    settle_boot_flag_records(_android_run_dir(plan_obj))
     return {"label": label, "bcab_sha256": new_sha, "preimage_bcab_hex": pre["bcab"].hex()}
+
+
+def _android_run_dir(plan: dict[str, Any]) -> Path:
+    return Path(str(plan.get("out_dir") or Path(plan["backup_dir"]).parent)) / "flash-run"
 
 
 def _record_android_stage(plan: dict[str, Any], status: str, done: list[str], pending: list[str]) -> None:
     """Let `reconcile-state` see a write that stopped here: flash_state.json only covers the OpenWrt slot."""
-    state_dir = Path(str(plan.get("out_dir") or Path(plan["backup_dir"]).parent)) / "flash-run"
+    state_dir = _android_run_dir(plan)
     state_dir.mkdir(parents=True, exist_ok=True)
     write_json(
         state_dir / ANDROID_STAGE_STATE,
@@ -558,7 +592,7 @@ def _record_android_stage(plan: dict[str, Any], status: str, done: list[str], pe
 
 def _settle_android_slot_record(plan: dict[str, Any], done: list[str]) -> None:
     """The slot was just verified. A boot flag write that was cut off stays on record until that write succeeds."""
-    record = Path(str(plan.get("out_dir") or Path(plan["backup_dir"]).parent)) / "flash-run" / ANDROID_STAGE_STATE
+    record = _android_run_dir(plan) / ANDROID_STAGE_STATE
     try:
         if read_json(record).get("status") == "ANDROID_BOOT_FLAG_WRITING":
             return
@@ -724,7 +758,7 @@ def apply_slot_a_from_openwrt(
 
         results: dict[str, Any] = {}
         to_write: list[tuple[str, dict[str, Any], bytes]] = []
-        dirty_parts: list[tuple[str, str, int, str, str]] = []
+        to_inspect: list[tuple[str, str, bytes, str, str, str, int]] = []
         for part in stage_parts:
             spec, payload = staged_payloads[part]
             dev = f"/dev/block/by-name/{part}"
@@ -761,37 +795,50 @@ def apply_slot_a_from_openwrt(
             else:
                 _, stock_out, _ = ssh_run(ssh, f"head -c {stock_len} {dev} | sha256sum | cut -d' ' -f1")
                 stock_cur_sha = stock_out.strip().lower()
-            if stock_cur_sha != exp_stock_sha:
-                if not allow_dirty_target:
+            if stock_cur_sha != exp_stock_sha or stock_len < part_sz:
+                to_inspect.append((part, dev, payload, cur_sha, stock_cur_sha, exp_stock_sha, stock_len))
+            to_write.append((part, spec, payload))
+
+        # Phase 2: save what the backup does not hold, then stage & verify ALL remote /tmp images BEFORE issuing any dd to slot _a.
+        staged_remote: list[tuple[str, dict[str, Any], str]] = []
+        remote_tmp_cleanup: list[str] = []
+        snapshots: dict[str, dict[str, Any]] = {}
+        sftp = open_remote_fs(ssh) if to_write else None
+        try:
+            snap_run_dir = _android_run_dir(plan)
+            for part, dev, payload, cur_sha, stock_cur_sha, exp_stock_sha, stock_len in to_inspect:
+                part_sz, want = len(payload), max(len(payload), stock_len)
+                remote_dirty = f"/tmp/{part}.dirty.prewrite.img"
+                remote_tmp_cleanup.append(remote_dirty)
+                ssh_run(ssh, f"head -c {want} {dev} > {remote_dirty}", timeout=90)
+                live_bytes = sftp_get_bytes(sftp, remote_dirty)
+                live_snap_sha = sha256_bytes(live_bytes[:part_sz])
+                if len(live_bytes) != want or live_snap_sha != cur_sha:
+                    raise RuntimeError(
+                        f"Dirty pre-overwrite snapshot verification failed for {dev}: "
+                        f"got bytes={len(live_bytes)} sha={live_snap_sha} != expected bytes={want} sha={cur_sha}"
+                    )
+                before = (bdir / part).read_bytes()
+                if stock_cur_sha == exp_stock_sha:
+                    if not any(live_bytes[stock_len:]):
+                        continue
+                    note = {"tail_beyond_backup": True}  # the backup ends with the signed image
+                elif is_interrupted_write(live_bytes[:part_sz], payload, before) and live_bytes[part_sz:] == before[part_sz:]:
+                    note = {"observed_preimage": "interrupted_write"}  # power or cable lost in this very write: finish it
+                elif allow_dirty_target:
+                    note = {"dirty_target_overwritten": True}
+                else:
                     raise RuntimeError(
                         f"Target {dev} stock SHA-256 mismatch before write: live={stock_cur_sha} != expected_stock={exp_stock_sha}; "
                         "take a fresh backup or pass --allow-dirty-target"
                     )
-                dirty_parts.append((part, dev, part_sz, cur_sha, exp_stock_sha))
-            to_write.append((part, spec, payload))
-
-        # Phase 2: snapshot any dirty live partitions, then stage & verify ALL remote /tmp images BEFORE issuing any dd to slot _a.
-        staged_remote: list[tuple[str, dict[str, Any], str]] = []
-        remote_tmp_cleanup: list[str] = []
-        dirty_snapshots: dict[str, dict[str, Any]] = {}
-        sftp = open_remote_fs(ssh) if (to_write or dirty_parts) else None
-        try:
-            snap_run_dir = Path(str(plan.get("out_dir") or bdir.parent)) / "flash-run"
-            for part, dev, part_sz, cur_sha, exp_stock_sha in dirty_parts:
-                remote_dirty = f"/tmp/{part}.dirty.prewrite.img"
-                remote_tmp_cleanup.append(remote_dirty)
-                ssh_run(ssh, f"head -c {part_sz} {dev} > {remote_dirty}", timeout=90)
-                live_bytes = sftp_get_bytes(sftp, remote_dirty)
-                live_snap_sha = sha256_bytes(live_bytes)
-                if len(live_bytes) != part_sz or live_snap_sha != cur_sha:
-                    raise RuntimeError(
-                        f"Dirty pre-overwrite snapshot verification failed for {dev}: "
-                        f"got bytes={len(live_bytes)} sha={live_snap_sha} != expected bytes={part_sz} sha={cur_sha}"
-                    )
                 snap_run_dir.mkdir(parents=True, exist_ok=True)
-                dirty_snapshots[part] = {
-                    **_capture_exclusive_pre_overwrite_snapshot(snap_run_dir, part, live_bytes),
-                    "expected_stock_sha256": exp_stock_sha,
+                snapshots[part] = {
+                    **note,
+                    "pre_overwrite_snapshot": {
+                        **_capture_exclusive_pre_overwrite_snapshot(snap_run_dir, part, live_bytes),
+                        "expected_stock_sha256": exp_stock_sha,
+                    },
                 }
 
             for part, spec, payload in to_write:
@@ -815,11 +862,7 @@ def apply_slot_a_from_openwrt(
                 rb_sha = rb_sha.strip().lower()
                 if rb_sha != str(spec["sha256"]).lower():
                     raise RuntimeError(f"Readback SHA mismatch writing {dev} from OpenWrt: {rb_sha} != {spec['sha256']}")
-                part_res: dict[str, Any] = {"status": "written_verified", "sha256": rb_sha}
-                if part in dirty_snapshots:
-                    part_res["dirty_target_overwritten"] = True
-                    part_res["pre_overwrite_snapshot"] = dirty_snapshots[part]
-                results[part] = part_res
+                results[part] = {"status": "written_verified", "sha256": rb_sha, **snapshots.get(part, {})}
             # Also when everything was already in place: that settles an earlier interrupted record.
             _settle_android_slot_record(plan, list(results))
         finally:
@@ -843,6 +886,40 @@ def apply_slot_a_from_openwrt(
     finally:
         ssh.close()
     return results
+
+
+def _known_good_openwrt_bcab(out_dir: Path, openwrt_slot: str) -> Path:
+    live_bc = out_dir / f"known-good-{openwrt_slot}-bcab.bin"
+    if not live_bc.is_file():
+        live_bc = out_dir / "stage3" / f"known-good-{openwrt_slot}-bcab.bin"
+    if not live_bc.is_file():
+        raise FileNotFoundError(
+            f"Missing slot-matched known-good-{openwrt_slot}-bcab.bin in {out_dir} or {out_dir / 'stage3'}; "
+            "re-run provision-openwrt so the verified OpenWrt boot-control block is captured before installing switch-to-openwrt.sh."
+        )
+    bc_bytes = live_bc.read_bytes()
+    if len(bc_bytes) != 32:
+        raise ValueError(f"Invalid {live_bc.name} length: expected 32 bytes, got {len(bc_bytes)}")
+    bc_meta = parse_boot_control(b"\x00" * 2048 + bc_bytes)
+    if bc_meta.get("suffix") != f"_{openwrt_slot}":
+        raise ValueError(
+            f"Refusing to install mismatched boot-control block {live_bc}: "
+            f"suffix={bc_meta.get('suffix')!r} (expected '_{openwrt_slot}')"
+        )
+    return live_bc
+
+
+def _verify_approved_backup(plan: dict[str, Any]) -> None:
+    from brom_backup import verify_backup_dir
+
+    backup_dir = plan.get("backup_dir")
+    expected_sums = plan.get("backup_sha256sums_sha256")
+    if not backup_dir or not expected_sums:
+        raise ValueError("Android provisioning requires an approved backup manifest")
+    backup_path = Path(backup_dir)
+    verify_backup_dir(backup_path, require_complete_table=True, require_existing_manifest=True)
+    if sha256_file(backup_path / "SHA256SUMS.txt") != expected_sums:
+        raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
 
 
 def provision_android(
@@ -873,16 +950,7 @@ def provision_android(
     if profile_id not in ("1-android-ufi", "3-dual-full"):
         raise ValueError(f"Profile {profile_id!r} does not permit Android provisioning")
     if profile_id == "1-android-ufi":
-        from brom_backup import verify_backup_dir
-
-        backup_dir = plan.get("backup_dir")
-        expected_sums = plan.get("backup_sha256sums_sha256")
-        if not backup_dir or not expected_sums:
-            raise ValueError("Android provisioning requires an approved backup manifest")
-        backup_path = Path(backup_dir)
-        verify_backup_dir(backup_path, require_complete_table=True, require_existing_manifest=True)
-        if sha256_file(backup_path / "SHA256SUMS.txt") != expected_sums:
-            raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
+        _verify_approved_backup(plan)
     from build_images import verify_magisk_runtime
     from flash_images import validate_plan_safety
 
@@ -942,6 +1010,7 @@ def provision_android(
                 file=sys.stderr,
                 flush=True,
             )
+            _verify_approved_backup(plan)  # otherwise done by the stage that is skipped here
     if dual_boot and resumed_stage is None:
         from_owrt_res = apply_slot_a_from_openwrt(
             plan,
@@ -986,10 +1055,7 @@ def provision_android(
         openwrt_fallback_probe=fallback_probe,
     )
     if serial is None:
-        # Pin the exact ADB serial immediately so subsequent commands cannot drift to a second device plugged in mid-run.
-        detected_ser = _adb(adb_exe, ["get-serialno"], check=False).strip()
-        if detected_ser and detected_ser != "unknown" and "\n" not in detected_ser:
-            serial = detected_ser
+        serial = _detect_adb_serial(adb_exe)
     # Verify per-unit hardware identity over ADB root BEFORE pushing APKs, scripts, or known-good-b-bcab.bin!
     verify_target_identity_with_runner(
         lambda cmd: _run_su_with_adb_recovery(adb_exe, cmd, serial=serial, expected_slot=android_suffix),
@@ -1000,6 +1066,25 @@ def provision_android(
     if resumed_stage is not None:
         # Both partitions were just compared with the plan: that settles an earlier interrupted record.
         _settle_android_slot_record(plan, sorted(resumed_stage["verified_partitions"]))
+        # Checked before anything is changed: without the completion marker every boot returns to OpenWrt after 480 s.
+        _read_android_misc_checked(
+            adb_exe,
+            serial=serial,
+            android_slot=android_slot,
+            openwrt_slot=openwrt_slot,
+            label="Android provisioning",
+            accept_permanent=True,
+        )
+    if dual_boot:
+        _known_good_openwrt_bcab(out_dir, openwrt_slot)
+        # If this run is cut off, the pause marker must not outlive the next boot: it holds back the return to OpenWrt.
+        _su(
+            adb_exe,
+            "mkdir -p /data/adb/service.d && F=/data/adb/service.d/00-f50pro-clear-pause.sh && "
+            "printf '%s\\n' '#!/system/bin/sh' 'K=/data/local/tmp/f50pro-keep-android-test' "
+            "'[ \"$(getprop sys.boot_completed)\" = 1 ] || rm -f \"$K\"' > \"$F\" && chmod 755 \"$F\"",
+            serial=serial,
+        )
     # Pause any failsafe timer during active provisioning AND clear any stale completion marker from an
     # earlier run so the upcoming cold boot MUST pass.
     _su(
@@ -1099,23 +1184,7 @@ def provision_android(
 
         if dual_boot:
             keys_bin = tools_dir / "openwrt-base" / "mu300-keys"
-            live_bc = out_dir / f"known-good-{openwrt_slot}-bcab.bin"
-            if not live_bc.is_file():
-                live_bc = out_dir / "stage3" / f"known-good-{openwrt_slot}-bcab.bin"
-            if not live_bc.is_file():
-                raise FileNotFoundError(
-                    f"Missing slot-matched known-good-{openwrt_slot}-bcab.bin in {out_dir} or {out_dir / 'stage3'}; "
-                    "re-run provision-openwrt so the verified OpenWrt boot-control block is captured before installing switch-to-openwrt.sh."
-                )
-            bc_bytes = live_bc.read_bytes()
-            if len(bc_bytes) != 32:
-                raise ValueError(f"Invalid {live_bc.name} length: expected 32 bytes, got {len(bc_bytes)}")
-            bc_meta = parse_boot_control(b"\x00" * 2048 + bc_bytes)
-            if bc_meta.get("suffix") != openwrt_suffix:
-                raise ValueError(
-                    f"Refusing to install mismatched boot-control block {live_bc}: "
-                    f"suffix={bc_meta.get('suffix')!r} (expected {openwrt_suffix!r})"
-                )
+            live_bc = _known_good_openwrt_bcab(out_dir, openwrt_slot)
             # Normalize CRLF -> LF and substitute active slot layout before pushing to Android /system/bin/sh.
             tmp_key_dm = out_dir / "stage3" / "ufi-key-daemon.sh"
             tmp_sw = out_dir / "stage3" / "switch-to-openwrt.sh"
@@ -1161,6 +1230,7 @@ def provision_android(
                 openwrt_slot=openwrt_slot,
                 label="Android trial BCAB re-arm before cold reboot",
                 plan_obj=plan,
+                accept_permanent=resumed_stage is not None,
             )
 
         # Keep 480s auto-rollback ARMED across the cold reboot by removing only the temporary pause marker;

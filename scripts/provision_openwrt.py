@@ -27,6 +27,7 @@ from common import (
     ASSETS_DIR,
     DEFAULT_CACHE_DIR,
     DEFAULT_TOOLS_DIR,
+    OPENWRT_BOOT_FLAG_STATE,
     PROFILES,
     REPO_ROOT,
     AuthContext,
@@ -43,6 +44,7 @@ from common import (
     read_verified_asset_bytes,
     read_verified_json,
     resolve_auth_context,
+    settle_boot_flag_records,
     sha256_bytes,
     sha256_file,
     shell_hash_identity_partition_cmd,
@@ -2366,6 +2368,21 @@ def _verify_misc_bcab_preimage(
     }
 
 
+def _record_openwrt_boot_flag_write(run_dir: Path) -> None:
+    """Let `reconcile-state` see a write of the 32 bytes at misc+2048 that was cut off here."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    write_json(
+        run_dir / OPENWRT_BOOT_FLAG_STATE,
+        {
+            "status": "OPENWRT_BOOT_FLAG_WRITING",
+            "failed_stage": "boot_flag_write",
+            "device_mutated": True,
+            "completed_partitions": [],
+            "pending_partitions": ["misc+2048"],
+        },
+    )
+
+
 def _commit_openwrt_next_boot_verified(
     exec_fn,
     *,
@@ -2391,7 +2408,10 @@ def _commit_openwrt_next_boot_verified(
     bak_bcab = pre_chk["backup_bcab"]
     planned_trial_bcab = pre_chk["planned_trial_bcab"]
 
-    nb_cmd ="/opt/mu300/bin/mu300-next-boot linux" if target == "linux" else "/opt/mu300/bin/mu300-next-boot android && sync"
+    run_dir = Path(str(plan_obj["out_dir"])) / "flash-run" if plan_obj and plan_obj.get("out_dir") else None
+    if run_dir:
+        _record_openwrt_boot_flag_write(run_dir)
+    nb_cmd = "/opt/mu300/bin/mu300-next-boot linux" if target == "linux" else "/opt/mu300/bin/mu300-next-boot android && sync"
     rc_boot, boot_out = exec_fn(nb_cmd, 20.0 if target == "android" else 10.0)
     if rc_boot not in (0, None):
         raise RuntimeError(f"mu300-next-boot {target} failed on {context_label} rc={rc_boot}: {boot_out!r}")
@@ -2427,6 +2447,8 @@ def _commit_openwrt_next_boot_verified(
         raise RuntimeError(
             f"Post-write misc+2048 BCAB failed exact verification for {target} (_{target_slot}) on {context_label}"
         )
+    if run_dir:
+        settle_boot_flag_records(run_dir)
     return post_bcab
 
 

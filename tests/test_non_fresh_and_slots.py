@@ -14,6 +14,7 @@ from brom_backup import parse_partition_xml
 from build_images import build_magisk_init_boot_pure_python, build_profile, derive_own_trustos_noavb
 from common import (
     BOOT_MAGIC,
+    BSP_SYNC_BASE_PARTITIONS,
     MISC_BC_OFFSET,
     build_slot_bcab_block,
     build_trial_bcab,
@@ -881,6 +882,9 @@ def test_v124_round2_dsp_prewrite_ext4_snapshot_bcab_and_postboot_reconcile(
         "\n".join(xml_lines[:-1] + ['  <Partition id="l_agdsp_b" size="0"/>', xml_lines[-1]]),
         encoding="utf-8",
     )
+    with pytest.raises(ValueError, match="Invalid or duplicate entry"):
+        parse_partition_xml(bdir_0cap / "partition_list.xml")
+    (bdir_0cap / "partition_list.xml").write_text("\n".join(xml_lines), encoding="utf-8")  # not listed at all
     _rehash(bdir_0cap)
     out_0cap = tmp_path / "r2_0cap_out"
     build_profile(backup_dir=bdir_0cap, profile_id="2-dual-stock-openwrt", out_dir=out_0cap, tools_dir=synthetic_env["tools_dir"])
@@ -2619,7 +2623,7 @@ def test_v1210_inspect_super_slots_per_slot_metadata_backup_and_overlap(
     # Active _b backup with valid MU3356 images in both slots must build for _b (no false SUPER_SLOT_EMPTY) and refuse _a.
     bdir = tmp_path / "ota_b_backup"
     shutil.copytree(synthetic_env["backup_dir"], bdir)
-    for base in ("boot", "vendor_boot", "init_boot", "trustos"):
+    for base in {"boot", "vendor_boot", "init_boot", "trustos", *BSP_SYNC_BASE_PARTITIONS}:
         (bdir / f"{base}_b").write_bytes((bdir / f"{base}_a").read_bytes())
     (bdir / "misc").write_bytes(make_synthetic_misc("_b", total_size=mib))
     (bdir / "super").write_bytes(ota_b_bytes)

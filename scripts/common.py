@@ -87,6 +87,8 @@ FORBIDDEN_PARTITIONS = frozenset({
 ANDROID_STAGE_STATE = "android_stage_state.json"
 # Statuses in that record with which the Android slot itself is complete; the second one was cut off at misc+2048.
 ANDROID_SLOT_WRITTEN = ("ANDROID_STAGE_VERIFIED", "ANDROID_BOOT_FLAG_WRITING")
+# The running OpenWrt rewrites its own 32 bytes at misc+2048 while it is being set up.
+OPENWRT_BOOT_FLAG_STATE = "openwrt_boot_flag_state.json"
 
 BSP_SYNC_BASE_PARTITIONS: tuple[str, ...] = (
     "uboot",
@@ -931,19 +933,71 @@ def refuse_interrupted_android_stage(out_dir: Path) -> None:
             )
 
 
-def write_left_unresolved(state_path: Path) -> bool:
-    """The session recorded here sent a write and never finished: a later attempt that stops early must keep saying so."""
+def unresolved_write(state_path: Path) -> dict[str, Any] | None:
+    """What the session recorded here was writing when it was cut off, or None when it finished or never wrote.
+
+    A later attempt that stops before it writes anything stores this as ``earlier_interruption``, so the record keeps
+    naming the partitions that are really half written instead of, say, a failed connection.
+    """
     try:
         state = read_json(state_path)
     except FileNotFoundError:
-        return False
+        return None
     except (OSError, ValueError):
-        return True  # a damaged record cannot prove that nothing was written
-    return (
+        return {"status": "UNREADABLE_RECORD"}  # a damaged record cannot prove that nothing was written
+    if not (
         isinstance(state, dict)
         and state.get("device_mutated") is True
         and str(state.get("status")).endswith(("_STARTED", "_WRITING", "_FAILED"))
-    )
+    ):
+        return None
+    if isinstance(state.get("earlier_interruption"), dict):
+        return state["earlier_interruption"]
+    keep = (
+        "status", "profile", "failed_stage", "error", "target_slot",
+        "completed_partitions", "verified_partitions", "pending_partitions", "pending_operations",
+    )  # fmt: skip
+    return {k: state[k] for k in keep if k in state}
+
+
+def settle_boot_flag_records(run_dir: Path) -> None:
+    """misc+2048 was just written and read back: that answers any record of an earlier write of it that was cut off."""
+    for name, writing, done in (
+        (ANDROID_STAGE_STATE, "ANDROID_BOOT_FLAG_WRITING", "ANDROID_STAGE_VERIFIED"),
+        (OPENWRT_BOOT_FLAG_STATE, "OPENWRT_BOOT_FLAG_WRITING", "OPENWRT_BOOT_FLAG_VERIFIED"),
+    ):
+        try:
+            rec = read_json(run_dir / name)
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict) and rec.get("status") == writing:
+            settled = {"status": done, "failed_stage": None, "completed_partitions": ["misc+2048"], "pending_partitions": []}
+            write_json(run_dir / name, {**rec, **settled})
+
+
+def write_left_unresolved(state_path: Path) -> bool:
+    return unresolved_write(state_path) is not None
+
+
+def is_interrupted_write(live: bytes, target: bytes, before: bytes) -> bool:
+    """True if every sector holds either the planned or the backed-up bytes: only a cut-off write of ours leaves that.
+
+    Finishing such a write loses nothing. ``before`` may be shorter than the partition (spd_dump trims signed images).
+    """
+    end = min(len(live), len(before))
+    if not end or len(live) != len(target):
+        return False
+    chunk, sector = 1 << 20, 512
+    for off in range(0, end, chunk):
+        stop = min(off + chunk, end)
+        part = live[off:stop]
+        if part == target[off:stop] or part == before[off:stop]:
+            continue
+        for s in range(off, stop, sector):
+            e = min(s + sector, stop)
+            if live[s:e] != target[s:e] and live[s:e] != before[s:e]:
+                return False
+    return True
 
 
 def write_json(path: Path, obj: Any) -> None:

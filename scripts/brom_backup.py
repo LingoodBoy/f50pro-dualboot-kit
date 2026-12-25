@@ -36,6 +36,7 @@ from common import (
     REPO_ROOT,
     AuthContext,
     detect_host_platform,
+    is_link_or_reparse,
     parse_boot_control,
     resolve_auth_context,
     resolve_tool,
@@ -1501,7 +1502,9 @@ def probe_connected_zte_model(webui_host: str = "auto") -> tuple[str, bool]:
     return model, False
 
 
-def refuse_unsupported_model_before_spd_dump(webui_host: str = "auto", *, checked_before: bool = False) -> str:
+def refuse_unsupported_model_before_spd_dump(
+    webui_host: str = "auto", *, checked_before: bool = False, _tries: int = 3
+) -> str:
     """Run before every spd_dump launch. Returns the model seen, raises UnsupportedDeviceModel otherwise.
 
     ``checked_before`` is for the quick relaunch after a missed download window inside one command: the device
@@ -1520,8 +1523,18 @@ def refuse_unsupported_model_before_spd_dump(webui_host: str = "auto", *, checke
             "Entering download mode erases its SPL and bricks it. This kit only supports MU3356."
         )
     # Look again: reading the model takes seconds, enough to plug in another device.
-    if max(len(devices or []), len(spd_candidate_usb_devices() or [])) > 1:
+    devices_now = spd_candidate_usb_devices()
+    if max(len(devices or []), len(devices_now or [])) > 1:
         raise UnsupportedDeviceModel(SEVERAL_USB_DEVICES_MSG)
+    if not checked_before and devices_now is not None and devices and sorted(devices_now) != sorted(devices):
+        # Whatever answered may not be what hangs on the cable now (swapped, or still starting up).
+        if _tries > 1:
+            time.sleep(2.0)
+            return refuse_unsupported_model_before_spd_dump(webui_host, _tries=_tries - 1)
+        raise UnsupportedDeviceModel(
+            "Refusing to start spd_dump: the device model is unverified (the USB device kept changing while it was being "
+            "checked). Leave one F50 Pro plugged in, wait until it has started completely, then try again."
+        )
     shown = model if re.match(r"^[A-Z0-9._-]{1,32}$", model) else "<unexpected>"
     if model and model != "MU3356" and via_usb:
         raise UnsupportedDeviceModel(
@@ -1577,7 +1590,9 @@ def parse_partition_xml(xml_path: Path) -> dict[str, int]:
     root = ET.parse(xml_path).getroot()
     out: dict[str, int] = {}
     for elem in root.iter("Partition"):
-        raw = int(elem.attrib["size"], 0)
+        name, raw = elem.attrib["id"], int(elem.attrib["size"], 0)
+        if name in out or not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or raw <= 0:
+            raise ValueError(f"Invalid or duplicate entry in {xml_path.name}: {name!r} size={raw}")
         if raw == 0xFFFFFFFF:
             out[elem.attrib["id"]] = 0
         elif raw < 1048576:
@@ -1695,7 +1710,10 @@ def _verify_backup_dir_impl(
             errors.append(str(exc))
             existing_sums = {}
     elif require_existing_manifest:
-        errors.append(f"Missing required backup integrity manifest: {sums_path}")
+        errors.append(
+            f"Missing required backup integrity manifest: {sums_path}（备份没有校验清单：上次备份没有做完，或清单被删除，"
+            "无法证明内容完好；请用一个新的空目录重新备份）"
+        )
 
     table: dict[str, int] = {}
     try:
@@ -1734,15 +1752,14 @@ def _verify_backup_dir_impl(
                 warnings.append(f"{part} trimmed to signed/NV payload {actual_sz} B (< {expected_sz} B)")
         elif actual_sz != expected_sz and expected_sz > 0:
             errors.append(f"{part} byte count {actual_sz} != table {expected_sz}")
-        digest = sha256_file(fpath)
+        if part in ("boot_b", "vendor_boot_b", "init_boot_b"):
+            digest, _, empty_b_slots[part] = scan_file_digest_and_zero(fpath)
+        else:
+            digest = sha256_file(fpath)
         actual_sums[part] = digest
         sums_lines.append(f"{digest}  {part}")
         checked_bytes += actual_sz
         checked_files += 1
-        if part in ("boot_b", "vendor_boot_b", "init_boot_b"):
-            with fpath.open("rb") as fh:
-                head = fh.read(65536)
-            empty_b_slots[part] = not any(head)
 
     spl_path = backup_dir / "splloader"
     if "splloader" not in table:
@@ -1982,26 +1999,35 @@ def _drain_stream_to_queue(
     *,
     banner: str | None = None,
 ) -> None:
-    if banner:
-        log_handle.write(banner)
-        log_handle.flush()
-    for line in stream:
-        log_handle.write(_sanitize_operational_log_line(line))
-        log_handle.flush()
-        out_queue.put(line)
-    out_queue.put(None)
+    log_ok = True
+
+    def log(text: str) -> None:
+        nonlocal log_ok
+        if not log_ok:
+            return
+        try:
+            log_handle.write(text)
+            log_handle.flush()
+        except (OSError, ValueError) as exc:  # disk full: the tool's output still has to reach the waiting command
+            log_ok = False
+            print(f"[WARN] 日志写入失败，后面的输出不再记录：{exc}", file=sys.stderr, flush=True)
+
+    try:
+        if banner:
+            log(banner)
+        for line in stream:
+            log(_sanitize_operational_log_line(line))
+            out_queue.put(line)
+    finally:
+        out_queue.put(None)
 
 
-def _drain_path_to_queue(
-    stream: Any,
-    out_queue: queue.Queue[str | None],
-    log_path: Path,
-    *,
-    mode: str = "w",
-    banner: str | None = None,
-) -> None:
-    with log_path.open(mode, encoding="utf-8") as lf:
-        _drain_stream_to_queue(stream, out_queue, lf, banner=banner)
+def _open_tool_log(path: Path, mode: str) -> Any:
+    """Refuse a linked log file: opening it for writing would empty whatever it points to, such as a backup image."""
+    if is_link_or_reparse(path) or (path.is_file() and path.stat().st_nlink > 1):
+        raise ValueError(f"Refusing linked log file: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path.open(mode, encoding="utf-8")
 
 
 # FDL2 drops the link ~15-20 s after the last host command (pass8 2026-12-05); ping at >= 4 s idle.
@@ -2063,21 +2089,24 @@ class SpdSession:
             cmd, self.launch_meta = build_spd_invocation(tools_dir, spd_args, spd_mode=spd_mode, usb_dev=usb_dev)
 
         spawn = popen_factory or subprocess.Popen
-        self.proc = spawn(
-            cmd,
-            cwd=run_cwd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            **win_no_window_kwargs(),
-        )
-        actual_log = log_path or (self.work_dir / log_name)
-        actual_log.parent.mkdir(parents=True, exist_ok=True)
-        self.log = actual_log.open(log_mode, encoding="utf-8")
+        # The log first: once spd_dump runs, a failure here would leave it running with nobody to stop it.
+        self.log = _open_tool_log(log_path or (self.work_dir / log_name), log_mode)
+        try:
+            self.proc = spawn(
+                cmd,
+                cwd=run_cwd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                **win_no_window_kwargs(),
+            )
+        except BaseException:
+            self.log.close()
+            raise
         self.tail: list[str] = []
         self.handshake_seen = False
         self._reset_written = False
@@ -2296,6 +2325,8 @@ class SpdSession:
             raise ValueError(f"Invalid read_part range for {part}: offset={offset} size={size}")
         p = self.work_dir / fname
         self.safe_unlink(fname)
+        if p.exists():
+            raise RuntimeError(f"Cannot remove the previous readback file {p}; its old content could pass for a new read")
         chsize_len = self._run_read_part_cmd(part, offset, size, fname, timeout=timeout)
         trimmed = chsize_len if (chsize_len is not None and chsize_len < size) else None
         self._wait_file_size(p, size if trimmed is None else trimmed, f"{part} (+{offset})")
@@ -2621,24 +2652,29 @@ def run_brom_backup(
     for attempt in range(1, 5):
         if attempt > 1:
             refuse_unsupported_model_before_spd_dump(webui_host, checked_before=True)
-        proc = subprocess.Popen(
-            cmd,
-            cwd=output_dir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            **win_no_window_kwargs(),
-        )
+        log_fh = _open_tool_log(log_path, "w" if attempt == 1 else "a")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=output_dir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                **win_no_window_kwargs(),
+            )
+        except BaseException:
+            log_fh.close()
+            raise
 
         lines: queue.Queue[str | None] = queue.Queue()
         banner = f"\n--- pre-handshake retry attempt {attempt} ---\n" if attempt > 1 else None
         reader_thread = threading.Thread(
-            target=_drain_path_to_queue,
-            args=(proc.stdout, lines, log_path),
-            kwargs={"mode": "w" if attempt == 1 else "a", "banner": banner},
+            target=_drain_stream_to_queue,
+            args=(proc.stdout, lines, log_fh),
+            kwargs={"banner": banner},
             daemon=True,
         )
         reader_thread.start()
@@ -2711,6 +2747,7 @@ def run_brom_backup(
                         kill_fn()
                         proc.wait(timeout=5)
             reader_thread.join(timeout=2)
+            log_fh.close()
         if rc == 0:
             break
         pre_race = (not handshake_seen) and any(

@@ -35,6 +35,7 @@ from common import (
     dhtb_data_size,
     encode_lz4_legacy_stored,
     encode_newc_cpio,
+    file_is_all_zero,
     is_link_or_reparse,
     opposite_slot,
     parse_avb_footer,
@@ -1709,6 +1710,11 @@ def build_profile(
             if sf.stat().st_size == 0 or sf.stat().st_size > dst_cap:
                 raise ValueError(
                     f"Source {src_p} ({sf.stat().st_size} B) exceeds target {dst_p} capacity ({dst_cap} B)"
+                )
+            if file_is_all_zero(sf):
+                raise ValueError(
+                    f"拒绝构建：备份里正在使用的 {src_p} 全是零，用它写 {dst_p} 会让设备无法开机，请重新备份 / "
+                    f"Refusing to copy an all-zero {src_p}: a slot without it cannot boot"
                 )
             ops.append(_op(dst_p, sf, backup_dir=backup_dir))
 

@@ -1495,7 +1495,7 @@ def audit_default_routes(
             return out_miss
         r4 = _run_cmd(["ip", "-j", "route", "show", "default"], check=False)
         r6 = _run_cmd(["ip", "-j", "-6", "route", "show", "default"], check=False)
-        if r6.returncode != 0 and not Path("/proc/net/if_inet6").exists():
+        if r6.returncode != 0 and Path("/proc/net").is_dir() and not Path("/proc/net/if_inet6").exists():
             r6 = subprocess.CompletedProcess(r6.args, 0, "[]", "")  # booted with ipv6.disable=1: no IPv6 route can leak
         # Always parse whichever address family succeeded so an active IPv4 leak is never masked by an IPv6 query error.
         info = parse_linux_ip_routes(

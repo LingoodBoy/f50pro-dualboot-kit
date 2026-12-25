@@ -783,6 +783,8 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         return orig_commit(*a, **kw)
 
     def _fake_adb(_exe, args_l, **_k):
+        if args_l == ["get-serialno"]:
+            return "SER1"
         if args_l == ["shell", "cat", "/proc/sys/kernel/random/boot_id"]:
             return next(boot_ids)
         if args_l[:1] == ["push"] and args_l[2] == "/data/local/tmp/f50pro-bcab.bin":

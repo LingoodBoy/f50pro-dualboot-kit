@@ -12,8 +12,9 @@ Safety model:
   canonical SHA-256. Phase 2 re-verifies that digest, re-classifies the LIVE device in a fresh session, recomputes
   the target BCAB, checks that the unit has the identity seen by the preview (digests of ``ztecfg`` / ``persist``) and
   the live ``misc`` preimage (only U-Boot tries/priority progression tolerated), then writes exactly 32 bytes at
-  ``misc+2048`` and reads the full 4 KiB head back before sending reset. A preview without an identity never writes. No system, boot,
+  ``misc+2048`` and reads all of ``misc`` back before sending reset. A preview without an identity never writes. No system, boot,
   rootfs, super or user data partition is ever written.
+- An Android slot whose last write was cut off (``android_stage_state.json``) is neither a target nor a fallback.
 - ``reconcile_workspace_state`` inspects ``active_write_intent.json`` locks plus state / failure reports left by
   interrupted flash, rollback, rescue or Android-slot sessions and only clears locks against a matching report digest
   (and an explicit acknowledgement when a partial write is detected).
@@ -39,6 +40,7 @@ from common import (
     DEFAULT_TOOLS_DIR,
     IDENTITY_PARTITIONS,
     MISC_BC_OFFSET,
+    OPENWRT_BOOT_FLAG_STATE,
     VENDOR_BOOT_MAGIC,
     AuthContext,
     build_android_trial_bcab_with_openwrt_fallback,
@@ -51,12 +53,14 @@ from common import (
     refuse_interrupted_android_stage,
     resolve_tool,
     sha256_bytes,
+    unresolved_write,
     write_json,
     write_left_unresolved,
 )
 from flash_images import (
     _SpdSession,
     _WorkspaceLock,
+    _abort_note,
     _acquire_workspace_locks,
     _capture_exclusive_pre_overwrite_snapshot,
     _make_private_stage_dir,
@@ -450,12 +454,27 @@ def _classify_with_session(
         "head_bytes_read": sum(len(v) for v in heads.values()) + len(super_head),
         "unit_identity": unit_identity,
         "misc": misc_info,
+        "misc_capacity": misc_cap,
         "super_slots": super_slots,
         "fulldumpdb_ext4_valid": ext4_ok,
         "slots": slots,
         "bootable_slots": [s for s in ("a", "b") if slots[s]["bootable"]],
     }
     return report, misc
+
+
+def _block_unfinished_android_slot(report: dict[str, Any], build_dir: Path) -> None:
+    """Partition heads cannot show that trustos is half written, but the record of that write can.
+
+    Such a slot must not be booted, and must not be what U-Boot falls back to when OpenWrt fails to start.
+    """
+    try:
+        refuse_interrupted_android_stage(build_dir)
+    except ValueError as exc:
+        for rec in report["slots"].values():
+            if rec["os"] == "android":
+                rec.update(bootable=False, detected_role="android_write_unfinished", reason=str(exc).split(" / ")[0])
+        report["bootable_slots"] = [s for s in ("a", "b") if report["slots"][s]["bootable"]]
 
 
 def _close_session(sess: Any, *, reboot: bool) -> tuple[bool, str | None]:
@@ -640,12 +659,16 @@ def _resolve_target_slot(target: str, slots_info: dict[str, Any]) -> str:
     return slot
 
 
-def _build_targets(slots_info: dict[str, Any], mode: str) -> list[dict[str, Any]]:
-    """List every distinct bootable rescue option (OpenWrt slots first, recommended option first)."""
+def _build_targets(slots_info: dict[str, Any], mode: str, *, newest_slot: str = "") -> list[dict[str, Any]]:
+    """List every distinct bootable rescue option (OpenWrt slots first, recommended option first).
+
+    ``newest_slot``: after an OTA both Android slots describe the same area of ``super``, and only the slot the unit
+    was switched to still fits its content. That one is recommended.
+    """
     modes = ("auto", "trial", "permanent") if mode == "auto" else (mode,)
     order = sorted(
         (s for s in ("a", "b") if (slots_info.get(s) or {}).get("bootable")),
-        key=lambda s: (0 if slots_info[s]["os"] == "openwrt" else 1, s),
+        key=lambda s: (0 if slots_info[s]["os"] == "openwrt" else 1, s != newest_slot, s),
     )
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -794,8 +817,11 @@ def execute_rescue_slot(
         raise ValueError(f"Invalid rescue target {target!r}; expected one of {RESCUE_TARGETS}")
     if mode not in RESCUE_MODES:
         raise ValueError(f"Invalid rescue mode {mode!r}; expected one of {RESCUE_MODES}")
-    run_dir = work_dir / RESCUE_RUN_DIRNAME
     _assert_safe_path(work_dir, "rescue work directory")
+    if (work_dir / "build").is_dir():  # the session directory: every other record lives in its build/
+        work_dir = work_dir / "build"
+        _assert_safe_path(work_dir, "rescue work directory")
+    run_dir = work_dir / RESCUE_RUN_DIRNAME
     _assert_safe_path(run_dir, "rescue-run directory")
 
     exp_prev = exp_bcab = ""
@@ -879,9 +905,11 @@ def _rescue_preview_phase(
         active_session=active_session,
         reset_after=reset_after_preview,
     )
+    _block_unfinished_android_slot(live, run_dir.parent)
     reset_sent = bool(live.get("reset_sent"))
     slots_info = live["slots"]
-    targets = _build_targets(slots_info, mode)
+    newest = str(live["misc"].get("active_suffix") or "").lstrip("_") if live["super_slots"].get("slots_overlap") else ""
+    targets = _build_targets(slots_info, mode, newest_slot=newest)
     selected: dict[str, Any] | None = None
     if target != "auto":
         sel_slot = _resolve_target_slot(target, slots_info)
@@ -966,13 +994,20 @@ def _rescue_execute_phase(
             "只读检测没有读到这台设备的身份信息，无法确认写入的是同一台设备，已拒绝写入 / Rescue preview has no unit identity; "
             "re-run the read-only preview with this version."
         )
-    if (prev_slots.get(target_slot) or {}).get("os") == "android":
+    if any(rec.get("os") == "android" and rec.get("bootable") for rec in prev_slots.values()):
+        # Cut off after this preview: the approved bytes would boot, or fall back to, a half-written Android slot.
         refuse_interrupted_android_stage(run_dir.parent)
 
-    earlier_write = write_left_unresolved(run_dir / "rescue_state.json")
+    earlier = unresolved_write(run_dir / "rescue_state.json")
     write_json(
         run_dir / "rescue_state.json",
-        {"status": "RESCUE_STARTED", "device_mutated": earlier_write, "write_recorded_first": True, "target_slot": target_slot},
+        {
+            "status": "RESCUE_STARTED",
+            "device_mutated": earlier is not None,
+            "earlier_interruption": earlier,
+            "write_recorded_first": True,
+            "target_slot": target_slot,
+        },
     )
     stage_dir = _make_private_stage_dir(run_dir, prefix=".rescuestage-")
     sess: Any = None
@@ -1000,6 +1035,7 @@ def _rescue_execute_phase(
         try:
             masks = {part: rec.get("volatile_mask") for part, rec in prev_identity.items()}
             live, before_misc = _classify_with_session(sess, run_dir, identity_masks=masks)
+            _block_unfinished_android_slot(live, run_dir.parent)
 
             failed_stage = "verify_identity"
             if _json_roundtrip(live["unit_identity"]) != prev_identity:
@@ -1031,6 +1067,14 @@ def _rescue_execute_phase(
             live_misc_state = _assess_misc_drift(preview.get("misc") or {}, live["misc"], before_misc)
             if len(before_misc) < MISC_BC_OFFSET + 32:
                 raise RuntimeError(f"Live misc head too small: {len(before_misc)} B")
+            if live["misc_capacity"] > len(before_misc):
+                # The head is enough to decide; what gets written is saved and checked as a whole.
+                failed_stage = "read_full_misc"
+                full_misc = sess.read_part("misc", live["misc_capacity"], "misc_rescue_before.bin")
+                sess.safe_unlink("misc_rescue_before.bin")
+                if bytes(full_misc[: len(before_misc)]) != bytes(before_misc):
+                    raise RuntimeError("misc changed while it was being read; re-run the read-only preview.")
+                before_misc = bytes(full_misc)
 
             failed_stage = "persist_preimage"
             _write_bytes_checked(run_dir / "pre_rescue_misc.bin", before_misc)
@@ -1077,11 +1121,7 @@ def _rescue_execute_phase(
             if close_err:
                 diag["close_error"] = close_err
             if safe_abort_reboot:
-                diag["note"] = (
-                    "Zero flash writes attempted; sent FDL2 reset to return device to its untouched state."
-                    if abort_reset_sent
-                    else "Zero flash writes attempted, but FDL2 reset was not confirmed; power-cycle USB before retrying."
-                )
+                diag["note"] = _abort_note(abort_reset_sent, earlier)
             fail_state = {
                 "status": "RESCUE_FAILED",
                 "target": target,
@@ -1091,7 +1131,8 @@ def _rescue_execute_phase(
                 "bcab_sha256": exp_bcab,
                 "failed_stage": failed_stage,
                 "error": str(exc),
-                "device_mutated": bool(any_write_attempted or earlier_write),
+                "device_mutated": bool(any_write_attempted or earlier),
+                "earlier_interruption": None if any_write_attempted else earlier,
                 "safe_abort_reboot": safe_abort_reboot,
                 "reset_sent": bool(abort_reset_sent),
                 "completed_partitions": [],
@@ -1266,6 +1307,12 @@ def _assess_run(build_dir: Path, spec: tuple[str, str, str, str, frozenset[str]]
         rec["files"][ANDROID_STAGE_STATE] = stage2_sha
     slot_interrupted = stage2 is not None and stage2.get("status") not in ANDROID_SLOT_WRITTEN
     flag_interrupted = stage2 is not None and stage2.get("status") == "ANDROID_BOOT_FLAG_WRITING"
+    if not slot_interrupted and not flag_interrupted:
+        ow_flag, ow_flag_sha, _ = _read_json_record(run_dir / OPENWRT_BOOT_FLAG_STATE)
+        if ow_flag is not None:
+            rec["files"][OPENWRT_BOOT_FLAG_STATE] = ow_flag_sha
+            if ow_flag.get("status") != "OPENWRT_BOOT_FLAG_VERIFIED":
+                stage2, flag_interrupted = ow_flag, True
     stage2_interrupted = slot_interrupted or flag_interrupted
     rec["android_stage_interrupted"], rec["boot_flag_interrupted"] = slot_interrupted, flag_interrupted
 
@@ -1280,6 +1327,8 @@ def _assess_run(build_dir: Path, spec: tuple[str, str, str, str, frozenset[str]]
         return rec
 
     def _fill(evidence: dict[str, Any], source: str) -> None:
+        # The latest attempt may have written nothing: what matters is the one that was cut off.
+        evidence = {**evidence, **(evidence.get("earlier_interruption") or {})}
         rec["evidence_source"] = source
         rec["last_status"] = evidence.get("status")
         rec["device_mutated"] = evidence.get("device_mutated")
@@ -1341,7 +1390,7 @@ def _assess_run(build_dir: Path, spec: tuple[str, str, str, str, frozenset[str]]
         else:
             rec["assessment"] = "partial_write_detected"
             rec["detail_zh"] = (
-                f"{run_name} 上次会话在写入阶段中断（{evidence.get('failed_stage') or evidence.get('status') or '未知阶段'}），"
+                f"{run_name} 上次会话在写入阶段中断（{rec['failed_stage'] or rec['last_status'] or '未知阶段'}），"
                 "设备可能已被部分写入。"
             )
         return rec
@@ -1359,7 +1408,7 @@ def _assess_run(build_dir: Path, spec: tuple[str, str, str, str, frozenset[str]]
             _fill(fail, "failure_report")
             rec["assessment"] = "partial_write_detected"
             rec["detail_zh"] = (
-                f"{run_name} 留有未解决的写入失败报告（{fail.get('failed_stage') or fail.get('status')}），"
+                f"{run_name} 留有未解决的写入失败报告（{rec['failed_stage'] or rec['last_status']}），"
                 "之后没有成功的写入会话覆盖它，设备可能处于部分写入状态。"
             )
             return rec
@@ -1397,7 +1446,7 @@ def reconcile_workspace_state(
     if not clear_locks or not build_found:
         return _reconcile(build_dir, build_found, clear_locks, expected_report_sha256, acknowledge_partial_write)
     # Lock first, then compare the digest: another process must not write between the check and the unlock.
-    ws_locks = _acquire_workspace_locks([build_dir])
+    ws_locks = _acquire_workspace_locks([build_dir, *([session_dir] if _runs_outside_build(build_dir) else [])])
     try:
         return _reconcile(build_dir, build_found, clear_locks, expected_report_sha256, acknowledge_partial_write)
     finally:
@@ -1405,11 +1454,19 @@ def reconcile_workspace_state(
             lk.release()
 
 
+def _runs_outside_build(build_dir: Path) -> list[tuple[str, str, str, str, frozenset[str]]]:
+    """Up to v1.4.1 `rescue-slot --work-dir <session>` kept its record next to build/ instead of inside it."""
+    if build_dir.name != "build":
+        return []
+    return [(f"../{spec[0]}", *spec[1:]) for spec in _RUN_SPECS if (build_dir.parent / spec[0]).is_dir()]
+
+
 def _reconcile(
     build_dir: Path, build_found: bool, clear_locks: bool, expected_report_sha256: str | None, acknowledge_partial_write: bool
 ) -> dict[str, Any]:
     """Body of reconcile_workspace_state; the caller holds the workspace lock when ``clear_locks`` is set."""
-    runs = [_assess_run(build_dir, spec) for spec in _RUN_SPECS] if build_found else []
+    specs = [*_RUN_SPECS, *_runs_outside_build(build_dir)]
+    runs = [_assess_run(build_dir, spec) for spec in specs] if build_found else []
     locks_found = [f"{r['run']}/active_write_intent.json" for r in runs if r["lock_present"]]
     partial_runs = [r for r in runs if r["assessment"] == "partial_write_detected"]
     if partial_runs:
@@ -1444,9 +1501,9 @@ def _reconcile(
         scenario = "usb_bootloop" if boot_slot else None
         if any(r["android_stage_interrupted"] for r in partial_runs):
             action = (
-                "先不要切换到安卓，也不要用「故障 5：受控切回原厂安卓」。命令行版可以补写安卓槽：运行 kit.py "
-                "provision-android --plan <flash_plan.json> --expected-plan-sha256 <计划摘要> --allow-dirty-target（写入前会先保存快照），成功后再核查一次；图形版请点「反馈问题」。"
-                "解锁只是清除记录，不会修好安卓槽。"
+                "先不要切换到安卓，也不要用「故障 5：受控切回原厂安卓」。设备还能进 OpenWrt 时，重新运行一次刚才的刷机就会把安卓槽补写完整"
+                "（图形版先解锁，再点「③ 开始正式刷入」；命令行版用 kit.py auto 加 --reuse-backup --resume，或单独运行 provision-android），"
+                "成功后再核查一次。解锁只是清除记录，不会修好安卓槽。"
                 + ("设备不能开机时，用「故障 1：疯狂跳 USB 连接」只读检测，只选 OpenWrt 槽修复。" if boot_slot else "")
             )
         else:
@@ -1508,12 +1565,13 @@ def _reconcile(
                 lock_p.replace(run_dir / f"active_write_intent.cleared.{stamp}.json")
                 result["cleared_locks"].append(f"{r['run']}/active_write_intent.json")
         if r["assessment"] == "partial_write_detected":
-            state_name, fail_name = next(spec[2:4] for spec in _RUN_SPECS if spec[0] == r["run"])
+            state_name, fail_name = next(spec[2:4] for spec in specs if spec[0] == r["run"])
             for name in (
                 fail_name,
                 # Left in place it would be reported again, or carried over into the next rollback or rescue record.
                 *([state_name] if write_left_unresolved(run_dir / state_name) else []),
                 *([ANDROID_STAGE_STATE] if r["android_stage_interrupted"] or r["boot_flag_interrupted"] else []),
+                *([OPENWRT_BOOT_FLAG_STATE] if r["boot_flag_interrupted"] else []),
             ):
                 fail_p = run_dir / name
                 if fail_p.is_file() and not is_link_or_reparse(fail_p):

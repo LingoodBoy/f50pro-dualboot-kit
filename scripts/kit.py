@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import traceback
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from brom_backup import run_brom_backup, run_brom_backup_session, verify_backup_dir
 from build_images import build_profile
@@ -36,10 +38,10 @@ from fetch_assets import (
     interactive_select,
     list_available_packs,
 )
-from flash_images import execute_flash, execute_rollback_a
+from flash_images import _acquire_workspace_locks, execute_flash, execute_rollback_a
 from host_network import audit_default_routes
 from inspect_backup import inspect_backup_dir
-from provision_android import provision_android
+from provision_android import _detect_completed_slot_stage, provision_android
 from provision_openwrt import (
     VALID_USB_NET_MODES,
     _assert_openwrt_updater_pubkey_ready,
@@ -265,16 +267,18 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
             write_json(work_dir / "auto_dry_run_report.json", report)
             return report
 
-    report["backup"] = verify_backup_dir(backup_dir, require_complete_table=True)
+    # Only the run that made a backup may write its manifest: signing it later would approve whatever is there by then.
+    report["backup"] = verify_backup_dir(backup_dir, require_complete_table=True, require_existing_manifest=True)
     report["inspect"] = inspect_backup_dir(backup_dir, out_dir / "hardware_facts.json")
-    plan = build_profile(
-        backup_dir=backup_dir,
-        profile_id=args.profile,
-        out_dir=out_dir,
-        tools_dir=tools_dir,
-        adb_pubkey_path=getattr(args, "adb_pubkey", None),
-        usb_mode=getattr(args, "usb_mode", None),
-    )
+    with _workspace_locked(out_dir):
+        plan = build_profile(
+            backup_dir=backup_dir,
+            profile_id=args.profile,
+            out_dir=out_dir,
+            tools_dir=tools_dir,
+            adb_pubkey_path=getattr(args, "adb_pubkey", None),
+            usb_mode=getattr(args, "usb_mode", None),
+        )
     from common import sha256_file as _sha256_plan_file
 
     plan_file = out_dir / "flash_plan.json"
@@ -327,13 +331,14 @@ def run_online_probe(args: argparse.Namespace) -> dict[str, Any]:
         explicit_password=args.root_password,
         credentials_file=cred_p,
         host=args.openwrt_host,
+        ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None),
     )
     read_ops = ["host_route_audit", "openwrt_ssh_readonly", "openwrt_luci_http_get"]
     if args.profile is None or PROFILES[args.profile]["android_root"]:
         read_ops.append("android_adb_readonly")
     backup_check = None
     if args.backup_dir:
-        backup_check = verify_backup_dir(_rel(args.backup_dir), require_complete_table=True)
+        backup_check = verify_backup_dir(_rel(args.backup_dir), require_complete_table=True, require_existing_manifest=True)
         read_ops.append("local_backup_sha256_verify")
 
     verify_rep = verify_environment(
@@ -359,6 +364,42 @@ def run_online_probe(args: argparse.Namespace) -> dict[str, Any]:
         "backup_verify": backup_check,
         "verify": verify_rep,
     }
+
+
+@contextlib.contextmanager
+def _workspace_locked(out_dir: Path) -> Iterator[None]:
+    """Images and plan must not be replaced under a flash that another process is running from the same directory."""
+    locks = _acquire_workspace_locks([out_dir])
+    try:
+        yield
+    finally:
+        for lk in reversed(locks):
+            lk.release()
+
+
+def _saved_host_key(hk_file: Path) -> str | None:
+    try:
+        rec = read_json(hk_file)
+    except (OSError, ValueError):
+        return None
+    return str(rec["ssh_host_key_sha256"]) if isinstance(rec, dict) and rec.get("ssh_host_key_sha256") else None
+
+
+def _resumed_inside_android(
+    args: argparse.Namespace, steps: dict[str, Any], plan: dict[str, Any], out_dir: Path, tools_dir: Path
+) -> dict[str, Any] | None:
+    """--resume after the switch to Android: OpenWrt is set up already and cannot answer now, so do not wait for it."""
+    done, flashed = out_dir / "openwrt_provision_report.json", out_dir / "flash-run" / "flash_result.json"
+    if (
+        steps.get("brom_session_mode") != "resumed_after_verified_flash"
+        or not (PROFILES[args.profile]["openwrt"] and PROFILES[args.profile]["android_root"])
+        or not done.is_file()
+        or done.stat().st_mtime < flashed.stat().st_mtime
+    ):
+        return None
+    return _detect_completed_slot_stage(
+        resolve_tool("adb", tools_dir), plan, serial=args.adb_serial, android_slot=str(plan.get("android_slot") or "a").lower()
+    )
 
 
 def run_auto(args: argparse.Namespace) -> dict[str, Any]:
@@ -417,19 +458,11 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
 
     cred_file = out_dir / "openwrt-credentials.json"
     hk_file = out_dir / "openwrt-host-key.json"
-    cli_hk_pin = getattr(args, "ssh_host_key_sha256", None)
-    if not cli_hk_pin and hk_file.is_file():
-        try:
-            hk_rec = read_json(hk_file)
-            if isinstance(hk_rec, dict) and hk_rec.get("ssh_host_key_sha256"):
-                cli_hk_pin = str(hk_rec["ssh_host_key_sha256"])
-        except Exception:
-            pass
     pre_auth_ctx = resolve_auth_context(
         explicit_password=args.root_password,
         credentials_file=cred_file if cred_file.is_file() else None,
         host=args.openwrt_host,
-        ssh_host_key_sha256=cli_hk_pin,
+        ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None) or _saved_host_key(hk_file),
     )
     expected_plan_sha = getattr(args, "expected_plan_sha256", None)
 
@@ -466,15 +499,16 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                     approved_rollback_token = cand_tok
             except Exception:
                 approved_rollback_token = None
-        plan = build_profile(
-            backup_dir=backup_dir,
-            profile_id=args.profile,
-            out_dir=out_dir,
-            tools_dir=tools_dir,
-            adb_pubkey_path=args.adb_pubkey,
-            usb_mode=args.usb_mode,
-            rollback_token=approved_rollback_token,
-        )
+        with _workspace_locked(out_dir):
+            plan = build_profile(
+                backup_dir=backup_dir,
+                profile_id=args.profile,
+                out_dir=out_dir,
+                tools_dir=tools_dir,
+                adb_pubkey_path=args.adb_pubkey,
+                usb_mode=args.usb_mode,
+                rollback_token=approved_rollback_token,
+            )
         if expected_plan_sha:
             from common import sha256_file as _sha256_plan
 
@@ -578,7 +612,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         entered_flash = False
         try:
             # The FDL2 session stays open across this offline inspect + build: pulse its throttled keepalive.
-            with heartbeat_scope(session_heartbeat(brom_sess)):
+            with heartbeat_scope(session_heartbeat(brom_sess)), _workspace_locked(out_dir):
                 steps["inspect"] = inspect_backup_dir(backup_dir, out_dir / "hardware_facts.json")
                 plan = build_profile(
                     backup_dir=backup_dir,
@@ -627,8 +661,18 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             f"(close_warning={steps['flash'].get('close_warning')!r}); power-cycle/reset the device before provisioning."
         )
 
+    # Read again: writing a new root filesystem retires the SSH host key recorded for the old one.
+    pre_auth_ctx = resolve_auth_context(
+        explicit_password=args.root_password,
+        credentials_file=cred_file if cred_file.is_file() else None,
+        host=args.openwrt_host,
+        ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None) or _saved_host_key(hk_file),
+    )
     profile = PROFILES[args.profile]
-    if profile["openwrt"]:
+    in_android = _resumed_inside_android(args, steps, plan, out_dir, tools_dir)
+    if in_android is not None:
+        steps["provision_openwrt"] = {"status": "already_done", "device_now_in": in_android["slot"]}
+    elif profile["openwrt"]:
         steps["provision_openwrt"] = provision_openwrt(
             profile_id=args.profile,
             openwrt_host=args.openwrt_host,
@@ -655,14 +699,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         steps["device_mutations"].append("provision_openwrt_ssh")
         if not args.no_host_isolate:
             steps["host_network_mutated"] = True
-    eff_hk_pin = getattr(args, "ssh_host_key_sha256", None) or pre_auth_ctx.ssh_host_key_sha256
-    if not eff_hk_pin and hk_file.is_file():
-        try:
-            hk_rec2 = read_json(hk_file)
-            if isinstance(hk_rec2, dict) and hk_rec2.get("ssh_host_key_sha256"):
-                eff_hk_pin = str(hk_rec2["ssh_host_key_sha256"])
-        except Exception:
-            pass
+    eff_hk_pin = getattr(args, "ssh_host_key_sha256", None) or pre_auth_ctx.ssh_host_key_sha256 or _saved_host_key(hk_file)
     auth_ctx: AuthContext = resolve_auth_context(
         explicit_password=args.root_password,
         credentials_file=cred_file if cred_file.is_file() else None,
@@ -765,6 +802,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--openwrt-host", default="192.168.77.1")
     p_pr.add_argument("--root-password")
     p_pr.add_argument("--credentials-file", type=Path)
+    p_pr.add_argument("--ssh-host-key-sha256", help="Pinned SSH server host key SHA-256 hex digest")
     p_pr.add_argument("--profile", choices=list(PROFILES))
     p_pr.add_argument("--expected-active-os", default="auto", choices=["auto", "openwrt", "android"])
     p_pr.add_argument("--openclash", action="store_true")
@@ -801,7 +839,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
     p_fl.add_argument("--execute", action="store_true")
 
-    p_rb = sub.add_parser("rollback-a", help="Controlled, identity- & readback-verified rollback of misc+2048 to slot _a")
+    p_rb = sub.add_parser("rollback-a", help="Controlled, identity- & readback-verified switch of misc+2048 back to the plan's stock Android slot")
     p_rb.add_argument("--plan", type=Path, required=True)
     p_rb.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     p_rb.add_argument("--webui-password")
@@ -811,8 +849,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--spd-mode", default="auto", choices=["auto", "direct", "sudo", "su", "termux-usb"])
     p_rb.add_argument("--usb-dev")
     p_rb.add_argument("--expected-plan-sha256", help="Require flash_plan.json SHA-256 to match preview digest")
-    p_rb.add_argument("--expected-rollback-sha256", help="Require misc_rollback_a.bin SHA-256 to match preview digest")
-    p_rb.add_argument("--allow-unexpected-misc", action="store_true", help="Explicit override if live misc+2048 is not expected slot _b layout")
+    p_rb.add_argument("--expected-rollback-sha256", help="Require the previewed misc_rollback_<slot>.bin SHA-256")
+    p_rb.add_argument("--allow-unexpected-misc", action="store_true", help="Explicit override if live misc+2048 is not the expected OpenWrt layout")
     p_rb.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
     p_rb.add_argument("--execute", action="store_true")
 
@@ -852,7 +890,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--expected-report-sha256", help="Require the report_sha256 from a prior read-only check")
     p_rc.add_argument("--acknowledge-partial-write", action="store_true", help="Explicitly acknowledge a detected partial write")
 
-    p_ow = sub.add_parser("provision-openwrt", help="Provision OpenWrt _b after flashing")
+    p_ow = sub.add_parser("provision-openwrt", help="Provision the flashed OpenWrt slot")
     p_ow.add_argument("--profile", required=True, choices=[k for k, v in PROFILES.items() if v["openwrt"]])
     p_ow.add_argument("--openwrt-host", default="192.168.77.1")
     p_ow.add_argument("--wifi-ssid", default="F50Pro-OpenWrt")
@@ -876,7 +914,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ow.add_argument("--ssh-host-key-sha256", help="Pinned SSH server host key SHA-256 hex digest")
     p_ow.add_argument("--skip-openwrt-updater", action="store_true", help="Skip installing OpenWrt in-device patch updater")
 
-    p_an = sub.add_parser("provision-android", help="Provision Magisk + UFI-TOOLS on Android _a")
+    p_an = sub.add_parser("provision-android", help="Provision Magisk + UFI-TOOLS on the Android slot")
     p_an.add_argument("--plan", type=Path, required=True)
     p_an.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     p_an.add_argument("--openwrt-host", default="192.168.77.1")
@@ -983,6 +1021,23 @@ def _merge_stdin_secrets(args: argparse.Namespace) -> None:
             setattr(args, key, str(val))
 
 
+# A sleeping PC drops the USB link, possibly in the middle of a write.
+_LONG_DEVICE_COMMANDS = ("backup", "flash", "rollback-a", "rescue-slot", "provision-openwrt", "provision-android", "auto")
+
+
+def _keep_computer_awake() -> None:
+    """No automatic sleep until this process ends. Closing the lid or shutting down still works."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)  # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        elif sys.platform == "darwin":
+            subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -994,6 +1049,8 @@ def main(argv: list[str] | None = None) -> int:
         profile=getattr(args, "profile", None) or "",
         secrets=[str(v) for v in (getattr(args, name, None) for name in _SECRET_ARGS) if v],
     )
+    if cmd in _LONG_DEVICE_COMMANDS:
+        _keep_computer_awake()
     exit_code = 0
     if hasattr(args, "tools_dir") and args.tools_dir is not None:
         args.tools_dir = _rel(args.tools_dir)

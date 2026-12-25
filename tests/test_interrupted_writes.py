@@ -206,6 +206,9 @@ class _OpenWrt:
         elif cmd.startswith("head -c") and "sha256sum" in cmd:
             size, dev = cmd.split()[2:4]
             out = sha256_bytes(self.dev.parts[dev.rsplit("/", 1)[1]][: int(size)])
+        elif cmd.startswith("head -c") and " > /tmp/" in cmd:
+            _, _, size, dev, _, copy = cmd.split()
+            self.tmp[copy] = self.dev.parts[dev.rsplit("/", 1)[1]][: int(size)]
         elif cmd.startswith("sha256sum /tmp/"):
             out = sha256_bytes(self.tmp[cmd.split()[1]])
         elif cmd.startswith("dd if="):
