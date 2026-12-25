@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
-import json
 import lzma
 import re
 import secrets
@@ -36,7 +35,6 @@ from common import (
     encode_lz4_legacy_stored,
     encode_newc_cpio,
     file_is_all_zero,
-    is_link_or_reparse,
     keep_unfinished_partitions,
     opposite_slot,
     parse_avb_footer,
@@ -50,6 +48,7 @@ from common import (
     repack_vendor_boot_v4,
     sha256_bytes,
     sha256_file,
+    verify_tool_pack,
     write_json,
     xz_compress_crc32,
 )
@@ -109,9 +108,13 @@ def derive_own_trustos_noavb(
 
     sml_rest = bytearray(sml_trim[0x200:])
     tr_rel = sml_dhtb["trailer_offset"] - 0x200
-    for field_off in (0x18, 0x28):
+    # The trustos code goes in front of everything the trailer points at. The last two segments are empty on known devices.
+    for field_off in (0x18, 0x28, 0x38, 0x58):
+        if tr_rel + field_off + 8 > len(sml_rest):
+            break
         val = struct.unpack_from("<Q", sml_rest, tr_rel + field_off)[0]
-        struct.pack_into("<Q", sml_rest, tr_rel + field_off, val + tos_pay_sz)
+        if val or field_off in (0x18, 0x28):
+            struct.pack_into("<Q", sml_rest, tr_rel + field_off, val + tos_pay_sz)
 
     wrapped = bytes(hdr) + bytes(tos_code) + bytes(sml_rest)
     if pad_to_size is not None:
@@ -1382,7 +1385,7 @@ def build_magisk_init_boot_pure_python(
     if not re.fullmatch(r"[A-Za-z0-9_,.-]{1,64}", str(usb_mode or "")):
         raise ValueError(f"Unsafe or invalid usb_mode for boot script injection: {usb_mode!r}")
     effective_token = (
-        (rollback_token if rollback_token is not None else secrets.token_hex(16))
+        (rollback_token or secrets.token_hex(16))
         if enable_return_b_timer
         else ""
     )
@@ -1414,7 +1417,7 @@ def build_magisk_init_boot_pure_python(
                 strip_names.add(nm)
     for k in list(dedup):
         if (
-            k in strip_names
+            (k in strip_names and k != "init")
             or k == ".backup"
             or k.startswith(".backup/")
             or k == "overlay.d"
@@ -1684,25 +1687,6 @@ def build_profile(
         else canonical_and_bcab
     )
 
-    def _assert_pack_dir_safe(pack_dir: Path) -> None:
-        if is_link_or_reparse(pack_dir):
-            raise ValueError(f"Refusing symlink/reparse tool pack directory: {pack_dir}")
-        vman_p = pack_dir / ".verified.manifest.json"
-        if is_link_or_reparse(vman_p):
-            raise ValueError(f"Refusing symlink/reparse verified manifest: {vman_p}")
-        if vman_p.is_file():
-            vman = json.loads(vman_p.read_text(encoding="utf-8"))
-            files_map = vman.get("files") if isinstance(vman, dict) else None
-            if not isinstance(files_map, dict) or not files_map:
-                raise ValueError(f"Invalid verified pack manifest: {vman_p}")
-            for rel_name, fmeta in files_map.items():
-                fp = pack_dir / str(rel_name)
-                if not fp.is_file() or is_link_or_reparse(fp):
-                    raise FileNotFoundError(f"Missing verified pack asset: {fp}")
-                exp_sha = str((fmeta or {}).get("sha256") or "").lower()
-                if not exp_sha or sha256_file(fp) != exp_sha:
-                    raise ValueError(f"Verified pack asset SHA-256 mismatch: {fp}")
-
     rollback_path: Path | None = None
     initramfs_retargeted = False
     opp_coproc = hw.get("slot_opposite_coprocessor_populated") or {}
@@ -1710,13 +1694,10 @@ def build_profile(
     l_agdsp_zeroed_for_openwrt = False
     if profile["openwrt"]:
         owrt_pack = tools_dir / "openwrt-base"
-        _assert_pack_dir_safe(owrt_pack)
         k_path = owrt_pack / "Image-6.12.94-u30pro-p1.wrapped"
         ram_path = owrt_pack / "initramfs-f50pro-generic.cpio.lz4"
         rootfs_path = owrt_pack / "openwrt-f50pro-25.12.6-base-rootfs.ext4"
-        for req in (k_path, ram_path, rootfs_path):
-            if is_link_or_reparse(req) or not req.is_file():
-                raise FileNotFoundError(f"Missing or unsafe OpenWrt base asset: {req}. Run fetch_assets.py first.")
+        verify_tool_pack(owrt_pack, [p.name for p in (k_path, ram_path, rootfs_path)], whole=True)
         _refuse_short_rootfs(rootfs_path)
 
         for src_p, dst_p in bsp_sync_pairs(effective_android_slot, effective_openwrt_slot):
@@ -1809,10 +1790,8 @@ def build_profile(
 
     if profile["android_root"]:
         apk_pack = tools_dir / "android-pkgs"
-        _assert_pack_dir_safe(apk_pack)
         apk_path = apk_pack / "Magisk-canary-28103.apk"
-        if is_link_or_reparse(apk_path) or not apk_path.is_file():
-            raise FileNotFoundError(f"Missing or unsafe {apk_path}; run fetch_assets.py first.")
+        verify_tool_pack(apk_pack, [apk_path.name], whole=True)
         if adb_pubkey_path is None:
             adb_pubkey_path = Path.home() / ".android" / "adbkey.pub"
         key_line, key_sha = validate_adb_pubkey(adb_pubkey_path)

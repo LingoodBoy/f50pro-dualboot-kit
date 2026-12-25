@@ -768,7 +768,7 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         if "dd if=/tmp/init_boot_a.new.img" in cmd:
             written_parts.add("init_boot_a")
             return (0, "", "")
-        if "mu300-next-boot android" in cmd or "default-boot" in cmd:
+        if "mu300-next-boot android" in cmd or ("default-boot" in cmd and "echo linux" not in cmd):
             raise AssertionError(f"Android stage must not commit a permanent Android boot: {cmd}")
         if "seek=2048" in cmd and "conv=notrunc" in cmd and "of=\"$M\"" in cmd:
             nextboot_state["done"] = True
@@ -812,6 +812,8 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         if "seek=2048" in scmd and "/data/local/tmp/f50pro-bcab.bin" in scmd:
             android_misc["bcab"] = android_misc["staged"]
             return ""
+        if scmd.endswith("switch-to-openwrt.sh"):
+            return "misc+2048 verified OK; rebooting to OpenWrt _b"
         if "ss -tlnp" in scmd:
             return "LISTEN 0 128 127.0.0.1:2333 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:1146 0.0.0.0:* users:((\"ttyd\",pid=4242,fd=3))\n"
         if "ps -ef" in scmd:

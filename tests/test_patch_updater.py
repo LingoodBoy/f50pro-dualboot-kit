@@ -4279,6 +4279,9 @@ def test_pass11_remediations(tmp_path: Path, capsys) -> None:
     pa_tools = tmp_path / "pa_tools"
     (pa_tools / "openwrt-base").mkdir(parents=True)
     (pa_tools / "openwrt-base" / "mu300-keys").write_bytes(b"KEYS")
+    (pa_tools / "android-pkgs").mkdir()
+    for apk in ("UFI-TOOLS.apk", "Magisk-canary-28103.apk"):
+        (pa_tools / "android-pkgs" / apk).write_bytes(b"APK")
     pa_plan = pa_out / "flash_plan.json"
     pa_plan.write_text(json.dumps({"profile": "3-dual-full", "out_dir": str(pa_out), "android_slot": "a", "openwrt_slot": "b"}), encoding="utf-8")
     pa_cred = pa_out / "openwrt-credentials.json"

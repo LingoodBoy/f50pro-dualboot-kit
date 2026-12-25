@@ -39,6 +39,7 @@ from common import (
     settle_unfinished_partitions,
     sha256_bytes,
     sha256_file,
+    verify_tool_pack,
     win_no_window_kwargs,
     write_json,
 )
@@ -147,7 +148,7 @@ def _adb(adb_exe: Path, args: list[str], *, serial: str | None = None, check: bo
     allow_transport_retry = (
         bool(args)
         and args[0] not in ("reboot", "get-state", "connect")
-        and "switch-to-openwrt.sh" not in cmd_str
+        and not re.search(r"/system/bin/sh /data/adb/switch-to-openwrt\.sh(?! --dry-run)", cmd_str)
         and not re.search(r"(?:^|[;&|\s])reboot(?:\s|$)", cmd_str)
     )
     attempts = 8 if allow_transport_retry else 1
@@ -201,6 +202,37 @@ def _su(adb_exe: Path, script: str, *, serial: str | None = None, check: bool = 
     return _adb(adb_exe, ["shell", f"{su_bin} -c {shlex.quote(script)}"], serial=serial, check=check, timeout=timeout)
 
 
+def _remove_from_device(adb_exe: Path, paths: list[str], *, serial: str | None) -> None:
+    """Best effort: a leftover temporary file is no reason to stop."""
+    try:
+        _su(adb_exe, "rm -f " + " ".join(paths), serial=serial, check=False)
+    except RuntimeError:
+        pass
+
+
+def _install_on_device(adb_exe: Path, files: list[tuple[Path, str, str]], *, serial: str | None) -> None:
+    """Install (local file, final path, mode) as root, compared on the device before it replaces what is there.
+
+    _adb repeats a command whose answer was lost when USB dropped, so everything here has to work a second time: the
+    pushed copies stay until all files are in place. A new file also gets the owner and label of /data/adb, and
+    replaces a program that is running.
+    """
+    pushed: list[str] = []
+    for local, dest, mode in files:
+        name = dest.rsplit("/", 1)[-1]
+        src, new = f"/data/local/tmp/f50pro-new-{name}", f"/data/adb/.f50pro-new-{name}"
+        _adb(adb_exe, ["push", str(local), src], serial=serial)
+        pushed.append(src)
+        _su(
+            adb_exe,
+            f"{{ cp {src} {new} && chown 0:0 {new} && chmod {mode} {new} && "
+            f"[ \"$(sha256sum < {new} | cut -d ' ' -f 1)\" = {sha256_file(local)} ] && mv -f {new} {dest}; }} || "
+            f"{{ echo 'cannot install {dest}'; exit 5; }}",
+            serial=serial,
+        )
+    _remove_from_device(adb_exe, pushed, serial=serial)
+
+
 def _run_su_with_adb_recovery(
     adb_exe: Path,
     cmd: str,
@@ -244,6 +276,19 @@ def _read_boot_id_with_adb_recovery(
 
 _OPENWRT_FALLBACK_PROBE_INTERVAL_SEC = 10.0
 
+# What adb says while it is no use waiting any longer, and what to do about it.
+_ADB_WAIT_ADVICE = (
+    (
+        "more than one device",
+        "电脑上连着不止一台 ADB 设备，工具不知道该用哪一台：请只留下这台 F50 Pro，"
+        "或用 --adb-serial 指定序列号（直接运行 provision_android.py 时用 --serial）",
+    ),
+    (
+        "unauthorized",
+        "设备不认这台电脑的 ADB 密钥：请用制作刷机计划的那台电脑（同一个系统用户）继续，或重新制作计划",
+    ),
+)
+
 
 def wait_for_adb_slot_a(
     adb_exe: Path,
@@ -259,32 +304,44 @@ def wait_for_adb_slot_a(
     When openwrt_fallback_probe is given, it is polled every few seconds after fallback_grace_sec; a non-empty
     result means U-Boot already fell back to OpenWrt after a failed Android trial boot, so fail fast.
     """
-    start = time.monotonic()
-    deadline = start + timeout
-    next_probe_at = start + max(0.0, float(fallback_grace_sec))
-    while time.monotonic() < deadline:
-        if serial and ":" in serial:
-            subprocess.run(
-                [str(adb_exe), "connect", serial],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                **win_no_window_kwargs(),
-            )
-        res = subprocess.run(
-            [str(adb_exe), "get-state"] if not serial else [str(adb_exe), "-s", serial, "get-state"],
+    def ask_adb(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(adb_exe), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             **win_no_window_kwargs(),
         )
-        if res.returncode == 0 and res.stdout.strip() == "device":
-            slot = _adb(adb_exe, ["shell", "getprop", "ro.boot.slot_suffix"], serial=serial, check=False)
-            booted = _adb(adb_exe, ["shell", "getprop", "sys.boot_completed"], serial=serial, check=False)
-            if slot == expected_slot and booted == "1":
-                uid = _su(adb_exe, "id -u", serial=serial, check=False)
-                if uid.strip() == "0":
-                    return slot
+
+    start = time.monotonic()
+    deadline = start + timeout
+    next_probe_at = start + max(0.0, float(fallback_grace_sec))
+    advice, advice_seen, advice_shown = "", 0, ""
+    while time.monotonic() < deadline:
+        try:
+            if serial and ":" in serial:
+                ask_adb("connect", serial)
+            res = ask_adb(*(["-s", serial] if serial else []), "get-state")
+            if res.returncode == 0 and res.stdout.strip() == "device":
+                advice, advice_seen = "", 0
+                slot = _adb(adb_exe, ["shell", "getprop", "ro.boot.slot_suffix"], serial=serial, check=False)
+                booted = _adb(adb_exe, ["shell", "getprop", "sys.boot_completed"], serial=serial, check=False)
+                if slot == expected_slot and booted == "1":
+                    uid = _su(adb_exe, "id -u", serial=serial, check=False)
+                    if uid.strip() == "0":
+                        return slot
+            else:
+                said = f"{res.stderr or ''}\n{res.stdout or ''}".lower()
+                now = next((text for token, text in _ADB_WAIT_ADVICE if token in said), "")
+                advice, advice_seen = now, (advice_seen + 1 if now and now == advice else 1)
+                # Both can show up for a moment while the device starts.
+                if advice and advice_seen >= 4 and advice != advice_shown:
+                    print(f"[WARN] {advice}。", file=sys.stderr, flush=True)
+                    advice_shown = advice
+        except (subprocess.TimeoutExpired, RuntimeError):
+            pass  # adb hangs while the device starts or USB reconnects: ask again until the deadline
         if openwrt_fallback_probe is not None and time.monotonic() >= next_probe_at:
             next_probe_at = time.monotonic() + _OPENWRT_FALLBACK_PROBE_INTERVAL_SEC
             try:
@@ -299,7 +356,10 @@ def wait_for_adb_slot_a(
                     "无需继续等待；请导出诊断报告排查后再重试。"
                 )
         time.sleep(2.5)
-    raise TimeoutError(f"Timed out waiting for rooted Android {expected_slot} over ADB")
+    raise TimeoutError(
+        f"Timed out waiting for rooted Android {expected_slot} over ADB / 等待安卓 {expected_slot} 通过 ADB 上线超时"
+        + (f"：{advice}" if advice else "")
+    )
 
 
 def _make_openwrt_fallback_probe(
@@ -400,7 +460,8 @@ def _commit_android_trial_boot_verified(
 
     Replaces `mu300-next-boot android` (Android 0xFF permanent / OpenWrt 0x0F), which leaves no way back when the
     freshly rooted Android crashes early. Only the 32-byte BCAB at misc+2048 is written (conv=notrunc); the rest of
-    misc is SHA-256 verified unchanged and /etc/mu300/default-boot intentionally stays `linux`.
+    misc is SHA-256 verified unchanged. /etc/mu300/default-boot must say `linux`: after a fallback OpenWrt only keeps
+    itself bootable then, and with anything else its next restart would go to the Android that has just failed, for good.
     """
     if android_slot not in ("a", "b") or openwrt_slot != opposite_slot(android_slot):
         raise ValueError(f"Invalid slot roles android={android_slot!r} openwrt={openwrt_slot!r}")
@@ -418,6 +479,16 @@ def _commit_android_trial_boot_verified(
             f"Refusing Android trial BCAB write on {context_label}: verified backup misc baseline unavailable"
         )
     pre = pre_chk["pre"]
+
+    rc_def, def_out = exec_fn(
+        _sh_c_quote(
+            'C=/etc/mu300/default-boot; [ "$(cat "$C" 2>/dev/null)" = linux ] && exit 0; '
+            'mkdir -p "${C%/*}" && echo linux > "$C.new" && chmod 644 "$C.new" && mv -f "$C.new" "$C" && sync'
+        ),
+        20.0,
+    )
+    if rc_def not in (0, None):
+        raise RuntimeError(f"Cannot make OpenWrt the default system on {context_label} rc={rc_def}: {def_out!r}")
 
     _record_android_stage(plan_obj, "ANDROID_BOOT_FLAG_WRITING", [], ["misc+2048"])
     esc = "".join(f"\\{b:03o}" for b in trial_bcab)
@@ -506,7 +577,13 @@ def _read_android_misc_checked(
     except ValueError as exc:
         raise RuntimeError(f"Corrupt live misc+2048 BCAB before {label}: {exc}") from exc
     ow_off = 12 if openwrt_slot == "a" else 14
-    permanent = accept_permanent and pre["bcab"] == build_slot_bcab_block(android_slot, trial=False)
+    # Android counts its own tries down or resets them once it has started; priority and "successful" stay.
+    permanent = (
+        accept_permanent
+        and pre_info.get("suffix") == f"_{android_slot}"
+        and pre["bcab"][26 - ow_off] & 0x8F == 0x8F
+        and pre["bcab"][ow_off] == 0x0F
+    )
     if not permanent and (pre_info.get("suffix") != f"_{android_slot}" or pre["bcab"][ow_off] != 0xFE):
         raise RuntimeError(
             f"Unexpected live misc+2048 BCAB before {label} (suffix={pre_info.get('suffix')!r}, "
@@ -561,9 +638,9 @@ def _android_write_bcab_verified(
     _su(
         adb_exe,
         f"S={remote_tmp}; "
-        f"[ \"$(sha256sum < \"$S\" | cut -d ' ' -f 1)\" = {new_sha} ] || {{ rm -f \"$S\"; exit 3; }}; "
+        f"[ \"$(sha256sum < \"$S\" | cut -d ' ' -f 1)\" = {new_sha} ] || exit 3; "
         "dd if=\"$S\" of=/dev/block/by-name/misc bs=1 seek=2048 count=32 conv=notrunc 2>/dev/null; "
-        "rc=$?; rm -f \"$S\"; sync; exit $rc",
+        "rc=$?; sync; exit $rc",  # the file stays: _adb may have to run this again
         serial=serial,
     )
     post = _android_read_misc_state(adb_exe, serial=serial)
@@ -572,7 +649,41 @@ def _android_write_bcab_verified(
     if post["bcab"] != new_bcab:
         raise RuntimeError(f"misc+2048 BCAB readback mismatch after {label}: {post['bcab'].hex()} != {new_bcab.hex()}")
     settle_boot_flag_records(_android_run_dir(plan_obj))
+    _remove_from_device(adb_exe, [remote_tmp], serial=serial)
     return {"label": label, "bcab_sha256": new_sha, "preimage_bcab_hex": pre["bcab"].hex()}
+
+
+def _switch_to_openwrt(adb_exe: Path, *, serial: str | None, boot_id: str) -> None:
+    """Run the switch script on Android and make sure that the device really went down.
+
+    _adb never repeats this command, and the answer is lost when USB drops at the wrong moment. Waiting for OpenWrt
+    would then end in a timeout that says nothing about the device still being in Android.
+    """
+    for _ in range(2):
+        try:
+            said = _su(adb_exe, "/system/bin/sh /data/adb/switch-to-openwrt.sh", serial=serial, check=False)
+        except RuntimeError:  # adb hung, as it can when the device goes down
+            said = ""
+        abort = next((ln.split("ABORT:", 1)[1].strip() for ln in said.splitlines() if "ABORT:" in ln), None)
+        if abort is not None:
+            raise RuntimeError(
+                f"安卓已经配置好，但设备没有切回 OpenWrt（{abort}），现在仍在安卓。请重新运行一次；"
+                f"仍然这样请导出诊断报告 / switch-to-openwrt.sh refused: {abort}"
+            )
+        if "rebooting to OpenWrt" in said:
+            return
+        # No answer: it is either restarting or never got the command. Asking too early could meet a mere USB dropout.
+        time.sleep(30)
+        try:
+            now = _adb(adb_exe, ["shell", "cat", "/proc/sys/kernel/random/boot_id"], serial=serial, check=False, timeout=10)
+        except RuntimeError:
+            now = ""
+        if now.strip().lower() != boot_id.strip().lower():
+            return
+    raise RuntimeError(
+        "安卓已经配置好，但切回 OpenWrt 的命令两次都没有执行，设备仍在安卓。请重新插拔 USB 线后再运行一次 / "
+        "The device is still in Android: the command that switches it to OpenWrt did not run."
+    )
 
 
 def _android_run_dir(plan: dict[str, Any]) -> Path:
@@ -973,6 +1084,10 @@ def provision_android(
     android_suffix = f"_{android_slot}"
     openwrt_suffix = f"_{openwrt_slot}"
     adb_exe = resolve_tool("adb", tools_dir)
+    # These get root on the device: a missing or damaged one must not turn up when half of the work is done.
+    verify_tool_pack(tools_dir / "android-pkgs", ["Magisk-canary-28103.apk", "UFI-TOOLS.apk"])
+    if profile_id == "3-dual-full":
+        verify_tool_pack(tools_dir / "openwrt-base", ["mu300-keys"])
 
     cred_path = credentials_file
     if cred_path is None and (out_dir / "openwrt-credentials.json").is_file():
@@ -1104,15 +1219,11 @@ def provision_android(
     try:
         # 1. Stage complete Magisk 10+1 runtime in /data/adb/magisk
         _su(adb_exe, "mkdir -p /data/adb/magisk /data/adb/service.d && chmod 700 /data/adb", serial=serial)
-        for name, item in entries.items():
-            tmp_dst = f"/data/local/tmp/m_{name}"
-            _adb(adb_exe, ["push", str(manifest_path.parent / name), tmp_dst], serial=serial)
-            _su(
-                adb_exe,
-                f"test \"$(sha256sum < {tmp_dst} | cut -d ' ' -f 1)\" = {item['sha256']} && "
-                f"mv {tmp_dst} /data/adb/magisk/{name} && chmod {item['mode']} /data/adb/magisk/{name}",
-                serial=serial,
-            )
+        _install_on_device(
+            adb_exe,
+            [(manifest_path.parent / name, f"/data/adb/magisk/{name}", item["mode"]) for name, item in entries.items()],
+            serial=serial,
+        )
         _su(adb_exe, "ln -sf /data/adb/magisk/magisk /data/adb/magisk/resetprop", serial=serial)
 
         # 2. Install Magisk manager & UFI-TOOLS APKs
@@ -1173,19 +1284,14 @@ def provision_android(
         tmp_login.write_text(ttyd_login_txt, encoding="utf-8", newline="\n")
         tmp_hash.write_text(ttyd_pw_sha256 + "\n", encoding="utf-8", newline="\n")
 
-        _adb(adb_exe, ["push", str(tmp_90), "/data/local/tmp/90-ufi-tools.sh"], serial=serial)
-        _adb(adb_exe, ["push", str(tmp_dm), "/data/local/tmp/ufi-tools-daemon.sh"], serial=serial)
-        _adb(adb_exe, ["push", str(tmp_login), "/data/local/tmp/ufi-ttyd-login.sh"], serial=serial)
-        _adb(adb_exe, ["push", str(tmp_hash), "/data/local/tmp/ufi-ttyd.sha256"], serial=serial)
-        _su(
+        _install_on_device(
             adb_exe,
-            "mv /data/local/tmp/90-ufi-tools.sh /data/adb/service.d/90-ufi-tools.sh && "
-            "mv /data/local/tmp/ufi-tools-daemon.sh /data/adb/ufi-tools-daemon.sh && "
-            "mv /data/local/tmp/ufi-ttyd-login.sh /data/adb/ufi-ttyd-login.sh && "
-            "mv /data/local/tmp/ufi-ttyd.sha256 /data/adb/ufi-ttyd.sha256 && "
-            "chmod 755 /data/adb/service.d/90-ufi-tools.sh /data/adb/ufi-tools-daemon.sh && "
-            "chmod 700 /data/adb/ufi-ttyd-login.sh && "
-            "chmod 600 /data/adb/ufi-ttyd.sha256",
+            [
+                (tmp_90, "/data/adb/service.d/90-ufi-tools.sh", "755"),
+                (tmp_dm, "/data/adb/ufi-tools-daemon.sh", "755"),
+                (tmp_login, "/data/adb/ufi-ttyd-login.sh", "700"),
+                (tmp_hash, "/data/adb/ufi-ttyd.sha256", "600"),
+            ],
             serial=serial,
         )
 
@@ -1208,21 +1314,17 @@ def provision_android(
                 .replace("__OPENWRT_SLOT_SUFFIX__", openwrt_suffix)
             )
             tmp_sw.write_text(sw_txt, encoding="utf-8", newline="\n")
-            _adb(adb_exe, ["push", str(keys_bin), "/data/local/tmp/mu300-keys"], serial=serial)
-            _adb(adb_exe, ["push", str(tmp_key_dm), "/data/local/tmp/ufi-key-daemon.sh"], serial=serial)
-            _adb(adb_exe, ["push", str(tmp_sw), "/data/local/tmp/switch-to-openwrt.sh"], serial=serial)
-            _adb(adb_exe, ["push", str(live_bc), "/data/local/tmp/known-good-b-bcab.bin"], serial=serial)
-            _su(
+            _install_on_device(
                 adb_exe,
-                "mv /data/local/tmp/mu300-keys /data/adb/mu300-keys && "
-                "mv /data/local/tmp/ufi-key-daemon.sh /data/adb/ufi-key-daemon.sh && "
-                "mv /data/local/tmp/switch-to-openwrt.sh /data/adb/switch-to-openwrt.sh && "
-                "mv /data/local/tmp/known-good-b-bcab.bin /data/adb/known-good-b-bcab.bin && "
-                "chmod 755 /data/adb/mu300-keys /data/adb/ufi-key-daemon.sh /data/adb/switch-to-openwrt.sh && "
-                "chmod 644 /data/adb/known-good-b-bcab.bin && "
-                "/system/bin/sh /data/adb/switch-to-openwrt.sh --dry-run",
+                [
+                    (keys_bin, "/data/adb/mu300-keys", "755"),
+                    (tmp_key_dm, "/data/adb/ufi-key-daemon.sh", "755"),
+                    (tmp_sw, "/data/adb/switch-to-openwrt.sh", "755"),
+                    (live_bc, "/data/adb/known-good-b-bcab.bin", "644"),
+                ],
                 serial=serial,
             )
+            _su(adb_exe, "/system/bin/sh /data/adb/switch-to-openwrt.sh --dry-run", serial=serial)
 
         trial_rearm_res: dict[str, Any] | None = None
         if dual_boot and trial_bcab is not None:
@@ -1367,7 +1469,7 @@ def provision_android(
         usb_cfg = _adb(adb_exe, ["shell", "getprop", "persist.sys.usb.config"], serial=serial)
         returned_to_openwrt = False
         if dual_boot and return_to_openwrt:
-            _su(adb_exe, "/system/bin/sh /data/adb/switch-to-openwrt.sh", serial=serial, check=False)
+            _switch_to_openwrt(adb_exe, serial=serial, boot_id=post_boot_id)
             switched_to_openwrt = True
             time.sleep(10)
             ret_pin = _resolve_saved_openwrt_pin(
@@ -1426,7 +1528,7 @@ def provision_android(
         }
         write_json(out_dir / "android_provision_report.json", res)
         return res
-    except Exception:
+    except BaseException:  # Ctrl+C too
         if pause_marker_active and not switched_to_openwrt:
             try:
                 _su(adb_exe, "rm -f /data/local/tmp/f50pro-keep-android-test", serial=serial, check=False)

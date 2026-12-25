@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import time
+import zipfile
 import zlib
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ import pytest
 
 import brom_backup as bb
 import build_images as bi
+import fetch_assets as fa
 import flash_images as fi
 import kit
 import provision_android as pa
@@ -26,12 +28,19 @@ from common import (
     ANDROID_STAGE_STATE,
     MISC_BC_OFFSET,
     OPENWRT_BOOT_FLAG_STATE,
+    REPO_ROOT,
+    build_android_trial_bcab_with_openwrt_fallback,
     build_slot_bcab_block,
+    decompress_lz4_legacy,
     derive_expected_rollback_bcab,
+    dhtb_data_size,
+    encode_lz4_legacy_stored,
     encode_newc_cpio,
     parse_boot_control,
+    parse_dhtb_header,
     parse_newc_cpio,
     refuse_unfinished_slot,
+    repack_boot_v4_with_avb,
     resolve_auth_context,
     settle_unfinished_partitions,
     sha256_bytes,
@@ -947,6 +956,400 @@ def test_the_advice_knows_the_android_slot_without_the_plan(tmp_path: Path) -> N
         {"status": "FLASH_WRITING", "device_mutated": True, "pending_partitions": ["trustos_b", "init_boot_b"]},
     )
     assert rt.reconcile_workspace_state(tmp_path)["alternative_fault_scenarios"] == [], "Android in _b is the half-written one"
+
+
+# ---------------------------------------------------------------- review 11: images and the Android side
+
+
+class _Phone:
+    """Android behind adb. Its commands really run in a POSIX shell, with /data and the partitions in a directory."""
+
+    TOOLS = (
+        'chown() { :; }; blockdev() { wc -c < "$2" | tr -d " "; }; sync() { :; }; '
+        'su() { shift; ( eval "$1" ); }; '
+    )
+
+    def __init__(self, root: Path, bcab: bytes = b"") -> None:
+        self.root = root
+        for name in ("data/local/tmp", "data/adb/magisk", "data/adb/service.d", "dev"):
+            (root / name).mkdir(parents=True)
+        self.misc = root / "dev" / "misc"
+        self.misc.write_bytes(b"H" * MISC_BC_OFFSET + bcab.ljust(32, b"\0") + b"T" * (8192 - MISC_BC_OFFSET - 32))
+        self.lose_answers_to: list[str] = []
+        self.log: list[str] = []
+
+    def adb(self, cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        args = cmd[3:] if cmd[1:2] == ["-s"] else cmd[1:]
+        text = " ".join(args)
+        self.log.append(text)
+        rc, said, err = 0, "", ""
+        if args[0] == "push":
+            shutil.copyfile(args[1], self.root / args[2].lstrip("/"))
+        elif args[0] == "shell" and text.startswith("shell if [ -x /debug_ramdisk/su ]"):
+            said = "su"
+        elif args[0] == "shell":
+            script = " ".join(args[1:]).replace("/data/", "data/").replace("/dev/block/by-name/", "dev/")
+            res = _REAL_RUN(["sh", "-c", self.TOOLS + script], cwd=self.root, capture_output=True, text=True, timeout=30)
+            rc, said, err = res.returncode, res.stdout, res.stderr
+        for lost in self.lose_answers_to:
+            if lost in text:
+                self.lose_answers_to.remove(lost)
+                return subprocess.CompletedProcess(cmd, 1, "", "error: closed")
+        return subprocess.CompletedProcess(cmd, rc, said, err)
+
+
+_REAL_RUN = subprocess.run
+_NEEDS_SH = pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX shell")
+
+
+@pytest.fixture
+def phone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Phone:
+    dev = _Phone(tmp_path / "phone", build_android_trial_bcab_with_openwrt_fallback("a", "b", tries=2))
+    monkeypatch.setattr(pa.subprocess, "run", dev.adb)
+    monkeypatch.setattr(pa.time, "sleep", lambda _s: None)
+    return dev
+
+
+@_NEEDS_SH
+def test_a_boot_flag_whose_answer_was_lost_is_written_again(phone: _Phone, tmp_path: Path) -> None:
+    """agy review 11 P1-1: the command deleted its own source, so the repeat failed and the record stayed open."""
+    new = build_android_trial_bcab_with_openwrt_fallback("a", "b", tries=3)
+    plan = {"out_dir": str(tmp_path / "s" / "build")}
+    phone.lose_answers_to = ["seek=2048"]
+    pa._android_write_bcab_verified(
+        Path("adb"), new, serial="S", stage_file=tmp_path / "x.bin", android_slot="a", openwrt_slot="b", label="t", plan_obj=plan
+    )
+    assert phone.lose_answers_to == [] and sum("seek=2048" in line for line in phone.log) == 2
+    assert phone.misc.read_bytes()[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] == new
+    assert list((phone.root / "data/local/tmp").iterdir()) == []
+    assert rt.reconcile_workspace_state(tmp_path / "s")["status"] == "clean"
+
+
+@_NEEDS_SH
+def test_files_are_installed_even_if_usb_drops_after_each_step(phone: _Phone, tmp_path: Path) -> None:
+    """agy review 11 P1-1 and P3-2."""
+    files = []
+    for name, dest in (("a", "/data/adb/switch-to-openwrt.sh"), ("b", "/data/adb/service.d/90-ufi-tools.sh")):
+        (tmp_path / name).write_bytes(name.encode() * 100)
+        files.append((tmp_path / name, dest, "755"))
+    old = phone.root / "data/adb/switch-to-openwrt.sh"
+    old.write_bytes(b"old")
+    phone.lose_answers_to = ["push", "mv "]
+    pa._install_on_device(Path("adb"), files, serial="S")
+    assert phone.lose_answers_to == []
+    for local, dest, _mode in files:
+        assert (phone.root / dest.lstrip("/")).read_bytes() == local.read_bytes()
+    left = [p.name for p in phone.root.rglob("*") if "f50pro-new" in p.name]
+    assert left == []
+
+    # What arrived is not what was sent: the installed file stays as it was.
+    real = phone.adb
+
+    def garbled(cmd: list[str], **kw: Any) -> Any:
+        res = real(cmd, **kw)
+        if "push" in cmd:
+            (phone.root / cmd[-1].lstrip("/")).write_bytes(b"cut")
+        return res
+
+    pa.subprocess.run = garbled
+    with pytest.raises(RuntimeError, match="cannot install /?data/adb/switch-to-openwrt.sh"):
+        pa._install_on_device(Path("adb"), files, serial="S")
+    assert old.read_bytes() == b"a" * 100
+
+
+def test_only_the_real_switch_command_is_never_repeated(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def gone(cmd: list[str], **_kw: Any) -> Any:
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, "", "error: closed")
+
+    monkeypatch.setattr(pa.subprocess, "run", gone)
+    monkeypatch.setattr(pa.time, "sleep", lambda _s: None)
+    for script, times in (
+        ("su -c '/system/bin/sh /data/adb/switch-to-openwrt.sh'", 1),
+        ("su -c '/system/bin/sh /data/adb/switch-to-openwrt.sh --dry-run'", 8),
+        ("su -c 'mv -f /data/adb/.f50pro-new-switch-to-openwrt.sh /data/adb/switch-to-openwrt.sh'", 8),
+    ):
+        calls.clear()
+        pa._adb(Path("adb"), ["shell", script], check=False)
+        assert len(calls) == times, script
+
+
+def _clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
+    now = {"t": 0.0}
+    monkeypatch.setattr(pa.time, "monotonic", lambda: now["t"])
+    monkeypatch.setattr(pa.time, "sleep", lambda s: now.__setitem__("t", now["t"] + s))
+    return now
+
+
+def test_waiting_for_android_goes_on_when_adb_hangs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """agy review 11 P1-2: one adb call that took over five seconds ended a wait of three minutes."""
+    now = _clock(monkeypatch)
+
+    def adb(cmd: list[str], **kw: Any) -> Any:
+        if now["t"] < 20 and "get-state" in cmd or now["t"] < 40 and "sys.boot_completed" in cmd:
+            now["t"] += kw["timeout"]
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+        text = " ".join(cmd)
+        said = "device" if "get-state" in text else "_a" if "slot_suffix" in text else "1" if "boot_completed" in text else "0"
+        return subprocess.CompletedProcess(cmd, 0, said + "\n", "")
+
+    monkeypatch.setattr(pa.subprocess, "run", adb)
+    assert pa.wait_for_adb_slot_a(Path("adb"), timeout=180, serial="S") == "_a"
+
+
+@pytest.mark.parametrize(
+    ("said", "advice"),
+    [("error: more than one device/emulator", "只留下这台 F50 Pro"), ("error: device unauthorized.", "ADB 密钥"), ("error: no devices/emulators found", "")],
+)
+def test_the_wait_says_what_adb_complains_about(
+    said: str, advice: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """agy review 11 P1-2: the reason was thrown away, and only `timed out` was left."""
+    _clock(monkeypatch)
+    monkeypatch.setattr(pa.subprocess, "run", lambda cmd, **_k: subprocess.CompletedProcess(cmd, 1, "", said))
+    with pytest.raises(TimeoutError, match="Timed out waiting for rooted Android _a") as err:
+        pa.wait_for_adb_slot_a(Path("adb"), timeout=60)
+    shown = capsys.readouterr().err
+    assert advice in str(err.value)
+    assert shown.count("[WARN]") == (1 if advice else 0) and advice in shown
+
+
+def test_a_switch_that_did_not_happen_is_reported_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """agy review 11 P2-3: the answer was dropped, and the kit waited for an OpenWrt that never came."""
+    monkeypatch.setattr(pa.time, "sleep", lambda _s: None)
+    answers: list[str] = []
+    boot = {"id": "one"}
+    monkeypatch.setattr(pa, "_adb", lambda *_a, **_k: boot["id"])
+    monkeypatch.setattr(pa, "_su", lambda *_a, **_k: answers.pop(0))
+
+    def switch(*said: str) -> None:
+        answers[:] = said
+        pa._switch_to_openwrt(Path("adb"), serial="S", boot_id="one")
+        assert answers == []
+
+    switch("misc+2048 verified OK; rebooting to OpenWrt _b")
+    switch("", "misc+2048 verified OK; rebooting to OpenWrt _b")
+    with pytest.raises(RuntimeError, match="仍在安卓.*misc readback verify failed"):
+        switch("SWITCH_TO_OPENWRT(_b)\nABORT: misc readback verify failed")
+    with pytest.raises(RuntimeError, match="两次都没有执行"):
+        switch("", "")
+    boot["id"] = ""  # it left the bus: restarting
+    switch("")
+
+
+def test_android_is_only_tried_once_openwrt_is_the_default(android_stage: Any) -> None:  # noqa: F811
+    """agy review 11 P2-4: after a failed try OpenWrt would have come up once and then gone back to that Android for good."""
+    _out, _plan, _dev, ow, stage = android_stage
+    asked: list[str] = []
+    real = ow.run
+
+    def run(client: Any, cmd: str, **kw: Any) -> Any:
+        asked.append(cmd)
+        if "default-boot" in cmd:
+            return 1, "", "Read-only file system"
+        return real(client, cmd, **kw)
+
+    pa.ssh_run = run  # android_stage puts the original back
+    with pytest.raises(RuntimeError, match="default system"):
+        stage()
+    assert not any("seek=2048" in cmd for cmd in asked)
+
+
+def test_android_setup_can_be_repeated_after_android_counted_its_tries(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    live = {"bcab": b""}
+    monkeypatch.setattr(pa, "_android_read_misc_state", lambda *_a, **_k: live)
+    kw = {"serial": "S", "android_slot": "a", "openwrt_slot": "b", "label": "t", "accept_permanent": True}
+
+    def block(android: int, openwrt: int) -> bytes:
+        blk = bytearray(build_slot_bcab_block("a", trial=False))
+        blk[12], blk[14] = android, openwrt
+        struct.pack_into("<I", blk, 28, zlib.crc32(bytes(blk[:28])))
+        return bytes(blk)
+
+    for android in (0xFF, 0x9F, 0x8F):
+        live["bcab"] = block(android, 0x0F)
+        assert pa._read_android_misc_checked(Path("adb"), **kw) is live
+    for android, openwrt in ((0x7F, 0x0F), (0xFF, 0x6F)):
+        live["bcab"] = block(android, openwrt)
+        with pytest.raises(RuntimeError, match="fallback 0xFE"):
+            pa._read_android_misc_checked(Path("adb"), **kw)
+
+
+def test_a_damaged_app_is_found_before_the_device_is_touched(
+    synthetic_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agy review 11 P2-1: UFI-TOOLS and mu300-keys get root, and nobody looked at them."""
+    plan_path, _dev = _flash(synthetic_env, tmp_path / "s" / "build", PROFILE_3)
+    tools = synthetic_env["tools_dir"]
+    monkeypatch.setattr(pa, "resolve_tool", lambda *_a, **_k: tmp_path / "adb")
+
+    def touched(*_a: Any, **_k: Any) -> None:
+        raise PowerCut("device")
+
+    monkeypatch.setattr(pa, "_detect_completed_slot_stage", touched)
+    for pack, name in (("android-pkgs", "UFI-TOOLS.apk"), ("openwrt-base", "mu300-keys")):
+        manifest = tools / pack / ".verified.manifest.json"
+        manifest.write_text(json.dumps(fa._build_extracted_manifest(tools / pack, "0" * 64)), encoding="utf-8")
+        with pytest.raises(PowerCut):
+            pa.provision_android(plan_path=plan_path, tools_dir=tools)
+        good = (tools / pack / name).read_bytes()
+        (tools / pack / name).write_bytes(good + b"!")
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            pa.provision_android(plan_path=plan_path, tools_dir=tools)
+        (tools / pack / name).unlink()
+        with pytest.raises(FileNotFoundError, match=name):
+            pa.provision_android(plan_path=plan_path, tools_dir=tools)
+        (tools / pack / name).write_bytes(good)
+
+
+def test_a_file_that_is_not_on_the_record_is_not_flashed(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    pack = synthetic_env["tools_dir"] / "openwrt-base"
+    kernel = pack / "Image-6.12.94-u30pro-p1.wrapped"
+    raw = kernel.read_bytes()
+    kernel.unlink()
+    (pack / ".verified.manifest.json").write_text(json.dumps(fa._build_extracted_manifest(pack, "0" * 64)), encoding="utf-8")
+    kernel.write_bytes(raw)
+    with pytest.raises(ValueError, match=kernel.name):
+        bi.build_profile(
+            backup_dir=synthetic_env["backup_dir"], profile_id=PROFILE_2, out_dir=tmp_path / "o", tools_dir=synthetic_env["tools_dir"]
+        )
+
+
+def test_an_unpacking_that_broke_off_is_not_used(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """agy review 11 P2-1: all three files were there, one of them cut short, and `plan` was happy with them."""
+    names = ("Image-6.12.94-u30pro-p1.wrapped", "initramfs-f50pro-generic.cpio.lz4", "openwrt-f50pro-25.12.6-base-rootfs.ext4")
+    archive = tmp_path / "pack.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        for name in names:
+            zf.writestr(name, name * 50)
+    sha = sha256_file(archive)
+    monkeypatch.setattr(fa, "read_verified_json", lambda _p: {"base_url": "", "release_tag": "t", "packs": {"openwrt_base": {"sha256": sha}}})
+    monkeypatch.setattr(fa, "select_pack_keys", lambda *_a, **_k: ["openwrt_base"])
+    monkeypatch.setattr(fa, "_locate_or_fetch_verified_archive_handle", lambda *_a, **_k: (archive, None, archive.open("rb")))
+    tools, real = tmp_path / "tools", fa._safe_extract_zip
+
+    def cut(spool: Any, dest: Path) -> list[str]:
+        real(spool, dest)
+        (dest / names[0]).write_bytes(b"half")
+        raise PowerCut
+
+    monkeypatch.setattr(fa, "_safe_extract_zip", cut)
+    with pytest.raises(PowerCut):
+        fa.fetch_and_extract(tools_dir=tools, cache_dir=tmp_path / "c")
+    assert not kit._has_local_build_assets(tools, PROFILE_2)
+    with pytest.raises(ValueError, match="中断"):
+        bi.verify_tool_pack(tools / "openwrt-base", names)
+
+    monkeypatch.setattr(fa, "_safe_extract_zip", real)
+    fa.fetch_and_extract(tools_dir=tools, cache_dir=tmp_path / "c")
+    assert kit._has_local_build_assets(tools, PROFILE_2)
+    bi.verify_tool_pack(tools / "openwrt-base", names, whole=True)
+    assert fa.fetch_and_extract(tools_dir=tools, cache_dir=tmp_path / "c")["packs"]["openwrt_base"]["status"] == "cached"
+
+
+def test_a_repacked_image_does_not_announce_a_signature_it_no_longer_has(synthetic_env: dict[str, Path]) -> None:
+    """agy review 11 P1-3."""
+    stock = bytearray((synthetic_env["backup_dir"] / "init_boot_a").read_bytes())
+    plain, _ = repack_boot_v4_with_avb(bytes(stock))
+    struct.pack_into("<I", stock, 1580, 4096)
+    signed, _ = repack_boot_v4_with_avb(bytes(stock))
+    assert signed == plain and struct.unpack_from("<I", signed, 1580)[0] == 0
+
+
+def test_every_segment_behind_the_payload_moves_with_it(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    sml = (synthetic_env["backup_dir"] / "sml_a").read_bytes()
+    tos = (synthetic_env["backup_dir"] / "trustos_a").read_bytes()
+    trailer = parse_dhtb_header(sml)["trailer_offset"]
+    offset = synthetic_env["expected_tos_offset"]
+    known = bi.derive_own_trustos_noavb(sml, tos, offset)
+    moved = len(known) - len(sml[: dhtb_data_size(sml)])
+    assert struct.unpack_from("<Q", known, trailer + moved + 0x38)[0] == 0, "an empty segment stays empty"
+    other = bytearray(sml)
+    struct.pack_into("<Q", other, trailer + 0x38, 0x1234)
+    got = bi.derive_own_trustos_noavb(bytes(other), tos, offset)
+    assert struct.unpack_from("<Q", got, trailer + moved + 0x38)[0] == 0x1234 + moved
+
+
+def test_a_patched_image_always_has_init_and_a_token(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """agy review 11 P3-4: a removal list left by another tool could name init itself."""
+    stock = (synthetic_env["backup_dir"] / "init_boot_a").read_bytes()
+
+    def patch_image(image: bytes) -> tuple[dict[str, bytes], dict[str, Any]]:
+        raw, meta = bi.build_magisk_init_boot_pure_python(
+            stock_init_boot=image, magisk_apk_path=synthetic_env["tools_dir"] / "android-pkgs" / "Magisk-canary-28103.apk",
+            adb_key_line="k", known_good_b_bcab=None, usb_mode="charging,adb", enable_return_b_timer=True, env_dir=tmp_path / "env",
+            rollback_token="",
+        )
+        size = struct.unpack_from("<I", raw, 12)[0]
+        return {e["name"]: e["data"] for e in parse_newc_cpio(decompress_lz4_legacy(raw[4096 : 4096 + size]))}, meta
+
+    plain, meta = patch_image(stock)
+    assert len(meta["rollback_token"]) == 32
+    size = struct.unpack_from("<I", stock, 12)[0]
+    entries = parse_newc_cpio(decompress_lz4_legacy(stock[4096 : 4096 + size]))
+    entries.append({"name": ".backup/.rmlist", "mode": 0o100000, "data": b"init\0"})
+    listed, _ = repack_boot_v4_with_avb(stock, ramdisk=encode_lz4_legacy_stored(encode_newc_cpio(entries)))
+    assert patch_image(listed)[0]["init"] == plain["init"]
+
+
+def test_ctrl_c_takes_the_pause_marker_away(android_setup_stopped_by: Any) -> None:
+    """agy review 11 P3-5: with the marker left behind, the return to OpenWrt after 480 s does not happen."""
+    asked = android_setup_stopped_by(KeyboardInterrupt)
+    assert asked[-1] == "rm -f /data/local/tmp/f50pro-keep-android-test"
+
+
+@pytest.fixture
+def android_setup_stopped_by(synthetic_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    plan_path, _dev = _flash(synthetic_env, tmp_path / "s" / "build", PROFILE_3)
+    asked: list[str] = []
+
+    def run(error: type[BaseException]) -> list[str]:
+        def stop(*_a: Any, **_k: Any) -> str:
+            raise error
+
+        monkeypatch.setattr(pa, "resolve_tool", lambda *_a, **_k: tmp_path / "adb")
+        monkeypatch.setattr(pa, "_detect_completed_slot_stage", lambda *_a, **_k: None)
+        monkeypatch.setattr(pa, "apply_slot_a_from_openwrt", lambda *_a, **_k: {})
+        monkeypatch.setattr(pa, "wait_for_adb_slot_a", lambda *_a, **_k: "_a")
+        monkeypatch.setattr(pa, "verify_target_identity_with_runner", lambda *_a, **_k: {})
+        monkeypatch.setattr(pa, "_known_good_openwrt_bcab", lambda *_a, **_k: tmp_path / "x")
+        monkeypatch.setattr(pa.time, "sleep", lambda _s: None)
+        monkeypatch.setattr(pa, "_su", lambda _exe, cmd, **_k: asked.append(cmd) or "")
+        monkeypatch.setattr(pa, "_adb", stop)
+        with pytest.raises(error):
+            pa.provision_android(plan_path=plan_path, tools_dir=synthetic_env["tools_dir"], serial="S")
+        return asked
+
+    return run
+
+
+@_NEEDS_SH
+def test_the_firewall_waits_for_its_lock_and_covers_both_interfaces(tmp_path: Path) -> None:
+    """agy review 11 P2-2: a busy lock counted as a failure, and then the web terminal was never started."""
+    txt = (REPO_ROOT / "assets/android-scripts/ufi-tools-daemon.sh.tpl").read_text(encoding="utf-8")
+    part = txt[txt.index("# drop_from <") : txt.index("k=0\n")]
+
+    def run(iptables: str) -> tuple[str, list[str]]:
+        log = tmp_path / "log"
+        log.write_text("", encoding="utf-8")
+        head = f'iptables() {{ {iptables}; }}; ip6tables() {{ iptables "$@"; }}\n'
+        res = _REAL_RUN(["sh", "-c", head + part + 'echo "FW_OK=$FW_OK"'], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+        return res.stdout.strip(), log.read_text(encoding="utf-8").splitlines()
+
+    ok, rules = run('case "$*" in *-C*) return 1;; "-w 5 "*) echo "$*" >> log;; *) return 4;; esac')
+    assert ok == "FW_OK=1" and len(rules) == 16 and sum("v4-sipa+" in r for r in rules) == 8
+    ok, rules = run('case "$*" in *-w*|*-C*) return 2;; esac; echo "$*" >> log')
+    assert ok == "FW_OK=1" and len(rules) == 16, "an iptables that does not know -w"
+    assert run("return 4")[0] == "FW_OK=0"
+
+
+def test_the_web_terminal_gets_an_ordinary_shell() -> None:
+    """agy review 11 P3-1: ignored signals and the umask are inherited."""
+    txt = (REPO_ROOT / "assets/android-scripts/ufi-ttyd-login.sh").read_text(encoding="utf-8")
+    before = txt[txt.index("Login successful!") : txt.index("exec /system/bin/sh")]
+    assert "trap - INT TSTP" in before and "umask 022" in before
 
 
 # ---------------------------------------------------------------- the window

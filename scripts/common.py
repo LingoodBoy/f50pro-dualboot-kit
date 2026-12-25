@@ -1200,6 +1200,55 @@ def parse_simghdr(data: bytes, trailer_offset: int) -> dict[str, int]:
     }
 
 
+TOOL_PACK_UNPACKING_MARK = ".unpacking"
+
+
+def verify_tool_pack(pack_dir: Path, needed: Iterable[str], *, whole: bool = False) -> None:
+    """Refuse an unpacked release pack that is half there, or whose files changed since fetch_assets recorded them.
+
+    ``needed`` must be on that record; ``whole`` checks every other recorded file too.
+    """
+    if is_link_or_reparse(pack_dir):
+        raise ValueError(f"Refusing symlink/reparse tool pack directory: {pack_dir}")
+    if (pack_dir / TOOL_PACK_UNPACKING_MARK).exists():
+        raise ValueError(
+            f"上次解压离线资源 {pack_dir.name} 时中断了，文件不完整，请重新运行 `kit.py fetch-assets` / "
+            f"Unpacking {pack_dir} was interrupted; run `kit.py fetch-assets` again."
+        )
+    names = list(needed)
+    vman_p = pack_dir / ".verified.manifest.json"
+    if is_link_or_reparse(vman_p):
+        raise ValueError(f"Refusing symlink/reparse verified manifest: {vman_p}")
+    files_map: dict[str, Any] | None = None
+    if vman_p.is_file():
+        vman = json.loads(vman_p.read_text(encoding="utf-8"))
+        files_map = vman.get("files") if isinstance(vman, dict) else None
+        if not isinstance(files_map, dict) or not files_map:
+            raise ValueError(f"Invalid verified pack manifest: {vman_p}")
+        unlisted = [name for name in names if name not in files_map]
+        if unlisted:
+            raise ValueError(
+                f"离线资源 {pack_dir.name} 的校验记录里没有 {', '.join(unlisted)}，请重新运行 `kit.py fetch-assets` / "
+                f"Not in the verified pack manifest: {', '.join(unlisted)}"
+            )
+        if whole:
+            names += [str(name) for name in files_map if name not in names]
+    elif pack_dir.is_dir():
+        print(
+            f"[WARN] 离线资源 {pack_dir.name} 没有校验记录，无法确认文件完整；建议先运行 `kit.py fetch-assets`。",
+            file=sys.stderr,
+            flush=True,
+        )
+    for name in names:
+        fp = pack_dir / name
+        if not fp.is_file() or is_link_or_reparse(fp):
+            raise FileNotFoundError(f"Missing verified pack asset: {fp}. Run `kit.py fetch-assets` first.")
+        if files_map is not None:
+            exp_sha = str((files_map[name] or {}).get("sha256") or "").lower()
+            if not exp_sha or sha256_file(fp) != exp_sha:
+                raise ValueError(f"Verified pack asset SHA-256 mismatch: {fp}")
+
+
 def dhtb_data_size(data: bytes) -> int:
     """Compute exact Unisoc DHTB+SIMGHDR+certificate footprint, stripping partition zero tail."""
     dhtb = parse_dhtb_header(data)
@@ -1564,6 +1613,7 @@ def repack_boot_v4_with_avb(
 
     payload = bytearray(template[:page])
     struct.pack_into("<II", payload, 8, len(new_k), len(new_r))
+    struct.pack_into("<I", payload, 1580, 0)  # signature_size: the signature after the ramdisk is not carried over
     if new_k:
         payload.extend(new_k.ljust(align_up(len(new_k), page), b"\x00"))
     if new_r:

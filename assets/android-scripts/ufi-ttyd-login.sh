@@ -90,6 +90,9 @@ while true; do
 
     if [ -n "$input_pass" ] && [ "$input_pass" = "$EXPECTED_HASH" ]; then
         echo "Login successful!"
+        # The shell would inherit both: Ctrl+C dead in the terminal, new files readable by root only.
+        trap - INT TSTP
+        umask 022
         exec /system/bin/sh
     else
         retry_count=$((retry_count + 1))

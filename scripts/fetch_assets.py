@@ -21,6 +21,7 @@ from common import (
     HOST_PLATFORMS,
     MANIFEST_PATH,
     REPO_ROOT,
+    TOOL_PACK_UNPACKING_MARK,
     detect_host_platform,
     ensure_executable,
     is_link_or_reparse,
@@ -407,7 +408,7 @@ def _build_extracted_manifest(sub_out: Path, archive_sha256: str) -> dict[str, A
     for p in sorted(sub_out.rglob("*")):
         if not p.is_file():
             continue
-        if p.name in (".verified.sha256", ".verified.manifest.json"):
+        if p.name in (".verified.sha256", ".verified.manifest.json", TOOL_PACK_UNPACKING_MARK):
             continue
         rel = p.relative_to(sub_out).as_posix()
         files_meta[rel] = {"size": p.stat().st_size, "sha256": sha256_file(p)}
@@ -476,7 +477,7 @@ def _verify_extracted_against_archive(
         for p in sub_out.rglob("*"):
             if is_link_or_reparse(p):
                 return False
-            if p.name in (".verified.sha256", ".verified.manifest.json") and p.parent == sub_out:
+            if p.name in (".verified.sha256", ".verified.manifest.json", TOOL_PACK_UNPACKING_MARK) and p.parent == sub_out:
                 continue
             if p.is_file():
                 actual_rels.add(p.relative_to(sub_out).as_posix())
@@ -692,6 +693,8 @@ def fetch_and_extract(
                 extracted[key] = {"archive": str(arc), "dir": str(sub_out), "status": "cached"}
                 continue
             _clean_dir_contents(sub_out)
+            unpacking = sub_out / TOOL_PACK_UNPACKING_MARK
+            unpacking.write_text("", encoding="utf-8")
             files = (
                 _safe_extract_zip(spool, sub_out)
                 if is_zip
@@ -716,6 +719,7 @@ def fetch_and_extract(
             ext_manifest = _build_extracted_manifest(sub_out, meta["sha256"])
             manifest_f.write_text(json.dumps(ext_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             marker.write_text(meta["sha256"] + "\n", encoding="utf-8")
+            unpacking.unlink()
             extracted[key] = {
                 "archive": str(arc),
                 "dir": str(sub_out),

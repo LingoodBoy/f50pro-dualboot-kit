@@ -27,6 +27,7 @@ from common import (
     MANIFEST_PATH,
     PROFILES,
     REPO_ROOT,
+    TOOL_PACK_UNPACKING_MARK,
     AuthContext,
     detect_host_platform,
     heartbeat_scope,
@@ -222,6 +223,8 @@ def _has_local_build_assets(tools_dir: Path, profile_id: str) -> bool:
     """Return True when build_profile's required asset files are already present locally."""
     need_ow = PROFILES[profile_id]["openwrt"]
     need_and = PROFILES[profile_id]["android_root"]
+    if any((tools_dir / pack / TOOL_PACK_UNPACKING_MARK).exists() for pack in ("openwrt-base", "android-pkgs")):
+        return False  # unpacking broke off: whatever is there may be cut short
     if need_ow:
         ow = tools_dir / "openwrt-base"
         for fname in (

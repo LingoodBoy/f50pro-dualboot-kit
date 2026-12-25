@@ -2244,7 +2244,8 @@ def test_v1210_apply_slot_a_arms_trial_bcab_and_adb_wait_fails_fast_on_openwrt_f
     assert live_info["slots"]["a"]["successful"] is False and live_info["slots"]["a"]["tries_remaining"] == 3
     assert live_info["slots"]["b"]["successful"] is True and live_info["slots"]["b"]["raw_byte"] == 0xFE
     assert misc_state["bcab"][12] != 0xFF and misc_state["bcab"][14] != 0x0F
-    assert not any("mu300-next-boot" in c or "default-boot" in c for c in cmds)
+    assert not any("mu300-next-boot" in c for c in cmds)
+    assert [("echo linux" in c, "android" in c) for c in cmds if "default-boot" in c] == [(True, False)]
     write_idx = next(i for i, c in enumerate(cmds) if "seek=2048" in c)
     assert any("MISC_BCAB=" in c for c in cmds[write_idx + 1 :])
     assert cmds[-1] == "reboot" and write_idx < len(cmds) - 1
@@ -2357,7 +2358,9 @@ def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_
     out = tmp_path / "p3_out"
     (out / "stage3").mkdir(parents=True)
     tools = tmp_path / "tools"
-    (tools / "openwrt-base").mkdir(parents=True)
+    for rel in ("openwrt-base/mu300-keys", "android-pkgs/UFI-TOOLS.apk", "android-pkgs/Magisk-canary-28103.apk"):
+        (tools / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tools / rel).write_bytes(b"x")
     (out / "known-good-b-bcab.bin").write_bytes(build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=6))
     plan_p = out / "flash_plan.json"
     plan_p.write_text(
@@ -2439,7 +2442,7 @@ def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_
     assert res["android_trial_rearm"]["bcab_sha256"] == sha256_bytes(trial_a)
     assert res["android_permanent_bcab"]["bcab_sha256"] == sha256_bytes(build_slot_bcab_block("a", trial=False))
     assert android_misc["bcab"] == build_slot_bcab_block("a", trial=False)
-    assert not any("switch-to-openwrt.sh" in e and "--dry-run" not in e for e in events if e.startswith("su "))
+    assert not any(e.endswith("/system/bin/sh /data/adb/switch-to-openwrt.sh") for e in events)
 
     # Re-arm refuses a live misc no longer backed by the OpenWrt 0xFE fallback (never blind-writes).
     android_misc["bcab"] = build_slot_bcab_block("a", trial=False)

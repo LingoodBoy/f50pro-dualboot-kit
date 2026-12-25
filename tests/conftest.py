@@ -300,6 +300,7 @@ def synthetic_env(tmp_path: Path) -> dict[str, Path]:
     # 3. Synthetic tools directory (Magisk APK + OpenWrt base payloads)
     apk_dir = tools_dir / "android-pkgs"
     apk_dir.mkdir(parents=True)
+    (apk_dir / "UFI-TOOLS.apk").write_bytes(b"UFI")
     with zipfile.ZipFile(apk_dir / "Magisk-canary-28103.apk", "w") as zf:
         for arc in (
             "lib/arm64-v8a/libmagisk.so",
@@ -340,6 +341,7 @@ def synthetic_env(tmp_path: Path) -> dict[str, Path]:
         )
     )
     (ow_dir / "openwrt-f50pro-25.12.6-base-rootfs.ext4").write_bytes(b"EXT4" * 4096)
+    (ow_dir / "mu300-keys").write_bytes(b"KEYS")
 
     # 4. Valid synthetic 524-byte ADB RSA-2048 public key
     key_bin = bytearray(524)
