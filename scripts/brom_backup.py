@@ -1610,8 +1610,8 @@ def _signed_image_cut_short(path: Path) -> bool:
 
 def _refuse_unencodable_path(path: Path) -> None:
     try:
-        str(path).encode(SPD_PIPE_ENCODING)
-    except UnicodeEncodeError as exc:
+        _spd_token(path).encode(SPD_PIPE_ENCODING)
+    except ValueError as exc:  # a quotation mark or line break, or a character that the encoding does not have
         raise ValueError(
             f"工作目录的名字里有当前系统不支持的字符，刷机工具打不开：{path}。请换成纯英文的短路径，例如 D:\\F50Pro / "
             "work directory name cannot be passed to spd_dump"

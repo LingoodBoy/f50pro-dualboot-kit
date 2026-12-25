@@ -290,6 +290,8 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
     report["inspect"] = inspect_backup_dir(backup_dir, out_dir / "hardware_facts.json")
     with _workspace_locked(out_dir):
         flashed = _flashed_plan(args, out_dir, backup_dir)
+        if flashed is None:
+            _keep_unfinished_plan(args, out_dir, backup_dir)
         plan = flashed or build_profile(
             backup_dir=backup_dir,
             profile_id=args.profile,
@@ -397,8 +399,13 @@ def _workspace_locked(out_dir: Path) -> Iterator[None]:
             lk.release()
 
 
-def _refuse_other_request(args: argparse.Namespace, plan: dict[str, Any], backup_dir: Path) -> None:
-    """The plan on disk has to be the one that this command line asks for."""
+def _refuse_other_request(
+    args: argparse.Namespace, plan: dict[str, Any], backup_dir: Path, *, fill_defaults: bool = False
+) -> None:
+    """The plan on disk has to be the one that this command line asks for.
+
+    An option left out matches any plan, unless a plan is about to be built: then its default counts (``fill_defaults``).
+    """
     from build_images import validate_adb_pubkey
     from common import sha256_file
 
@@ -410,10 +417,50 @@ def _refuse_other_request(args: argparse.Namespace, plan: dict[str, Any], backup
         return  # these two options mean nothing to the other profile
     stage = plan.get("android_a_stage") or plan.get("magisk_runtime") or {}
     usb_mode, pubkey = getattr(args, "usb_mode", None), getattr(args, "adb_pubkey", None)
+    if fill_defaults:
+        usb_mode = usb_mode or PROFILES[args.profile]["default_usb_mode"]
+        pubkey = pubkey or Path.home() / ".android" / "adbkey.pub"
     if usb_mode and usb_mode != stage.get("usb_mode"):
         raise ValueError(f"--usb-mode 和现有的计划不一样（计划里是 {stage.get('usb_mode')}）/ the plan has another USB mode")
     if pubkey and validate_adb_pubkey(pubkey)[1] != stage.get("adb_pubkey_sha256"):
         raise ValueError("--adb-pubkey 和现有的计划不一样 / the plan has another ADB key")
+
+
+def _check_flash_on_record(run_dir: Path, plan_sha: str) -> None:
+    for name in ("flash_result.json", "flash_state.json"):
+        rec = read_json(run_dir / name)
+        if rec["status"] != "FLASH_AND_READBACK_VERIFIED" or rec["plan_sha256"] != plan_sha:
+            raise ValueError(f"{name} 里没有这份计划已经写完并核对通过的记录 / this plan is not on record as completely flashed")
+
+
+def _keep_unfinished_plan(args: argparse.Namespace, out_dir: Path, backup_dir: Path) -> None:
+    """Call before building a plan: refuse to replace one that is flashed while the steps after it are still to be done.
+
+    With other options than last time the new plan would be refused by the changed device anyway, and nothing could
+    continue the finished flash any more. A new backup, or a run that went through to the end, is a fresh start.
+    """
+    from common import sha256_file
+
+    try:
+        plan, plan_sha = read_json(out_dir / "flash_plan.json"), sha256_file(out_dir / "flash_plan.json")
+        _check_flash_on_record(out_dir / "flash-run", plan_sha)
+        if plan["backup_sha256sums_sha256"] != sha256_file(backup_dir / "SHA256SUMS.txt"):
+            return
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    try:
+        if read_json(out_dir.parent / "auto_execution_report.json")["flash"]["plan_sha256"] == plan_sha:
+            return
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        _refuse_other_request(args, plan, backup_dir)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            "这个工作目录里的分区上次已经写好，但后面的步骤还没有做完。现在换选项就没法接着做了，所以原来的计划没有改动，"
+            f"也没有写入设备。原因：{exc}。要接着做，请改回上次的选项；要换方案，请换一个新的空目录，重新备份并生成预览 / "
+            "the flashed plan was kept: use the options of the finished flash, or take a fresh backup into a new directory."
+        ) from exc
 
 
 def _flashed_plan(
@@ -427,14 +474,11 @@ def _flashed_plan(
     """
     from common import sha256_file
 
-    plan_path, run_dir = out_dir / "flash_plan.json", out_dir / "flash-run"
+    plan_path = out_dir / "flash_plan.json"
     try:
         plan, plan_sha = read_json(plan_path), sha256_file(plan_path)
         _refuse_other_request(args, plan, backup_dir)
-        for name in ("flash_result.json", "flash_state.json"):
-            rec = read_json(run_dir / name)
-            if rec["status"] != "FLASH_AND_READBACK_VERIFIED" or rec["plan_sha256"] != plan_sha:
-                raise ValueError(f"{name} 里没有这份计划已经写完并核对通过的记录 / this plan is not on record as completely flashed")
+        _check_flash_on_record(out_dir / "flash-run", plan_sha)
         validate_plan_safety(plan)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         if required:
@@ -530,6 +574,11 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(
             "--expected-plan-sha256 requires --reuse-backup so execution binds to the approved offline dry-run plan."
         )
+    if getattr(args, "resume", False) and not args.reuse_backup:
+        raise ValueError(
+            "--resume 要和 --reuse-backup 一起用，这次没有操作设备。少了它就会重新备份并重刷全部分区 / "
+            "--resume requires --reuse-backup: without it everything would be backed up and flashed again."
+        )
     if args.reuse_backup:
         if not (backup_dir / "partition_list.xml").is_file() or not (backup_dir / "SHA256SUMS.txt").is_file():
             raise FileNotFoundError(
@@ -597,7 +646,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                     "Re-run offline plan preview before executing."
                 )
             approved = read_json(plan_path)
-            _refuse_other_request(args, approved, backup_dir)  # building another plan would only replace the approved one
+            _refuse_other_request(args, approved, backup_dir)
             token, used_up = _rollback_token(approved, out_dir)
             approved_rollback_token = None if used_up else token or None
         with _workspace_locked(out_dir):
@@ -612,6 +661,10 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                     "要全部重刷，请换一个新的空目录，重新备份并生成预览 / this plan is completely flashed already: continue with "
                     "--resume, or take a fresh backup into a new directory to flash everything again."
                 )
+            if flashed is None and expected_plan_sha:  # another plan would replace the approved one, only to be refused
+                _refuse_other_request(args, approved, backup_dir, fill_defaults=True)
+            elif flashed is None and not allow_dirty:
+                _keep_unfinished_plan(args, out_dir, backup_dir)
             plan = flashed or build_profile(
                 backup_dir=backup_dir,
                 profile_id=args.profile,

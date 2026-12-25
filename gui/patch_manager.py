@@ -1241,16 +1241,15 @@ def _refuse_too_long_paths(kit_store_dir: Path, target_wrap: Path, payload_arc: 
     """
     if sys.platform != "win32":
         return
+    store = str(kit_store_dir.resolve())  # as the unpacked files are checked: a short name like LONGNA~1 gets longer
     with tarfile.open(payload_arc, "r:gz") as tf:
-        longest = max((len(os.path.join(os.path.abspath(target_wrap), name)) for name in tf.getnames()), default=0)
+        places = (os.path.normpath(os.path.join(store, target_wrap.name, name)) for name in tf.getnames())
+        longest = max(map(len, places), default=0)
     if longest <= 259:
         return
-    store = os.path.abspath(kit_store_dir)
-    probe = os.path.join(store, "p" * min(240, max(1, 262 - len(store))))
+    probe = os.path.join(store, "p" * min(255, max(1, 262 - len(store))))
     try:
-        with open(probe, "wb"):
-            pass
-        os.unlink(probe)
+        os.close(os.open(probe, os.O_CREAT | os.O_WRONLY | os.O_TEMPORARY))  # Windows removes it on closing
     except OSError as exc:
         raise RuntimeError(
             f"补丁没有安装：存放补丁的文件夹路径太长（装好后最长 {longest} 个字符，Windows 默认最多 259 个）。"

@@ -1416,21 +1416,25 @@ def execute_flash(
             nonlocal any_write_attempted
             if not any_write_attempted:
                 # First, so that a file held by a virus scanner stops this while the records still say "not written".
+                old_result = fr_run_res.read_bytes() if fr_run_res.is_file() else None
                 if not unlink_retrying(fr_run_res):
                     raise RuntimeError(f"文件被其他程序占用，还没有写入设备，请稍后重试 / file in use, nothing written: {fr_run_res}")
-                write_json(
-                    run_dir / "flash_state.json",
-                    {
-                        "status": "FLASH_WRITING",
-                        "profile": plan["profile"],
-                        "failed_stage": failed_stage,
-                        "device_mutated": True,
-                        "pending_operations": [
-                            {"op": o["op"], "partition": o["partition"], "offset": o.get("offset", 0), "size_bytes": o["size_bytes"]}
-                            for o in ordered_ops
-                        ],
-                    },
-                )
+                writing = {
+                    "status": "FLASH_WRITING",
+                    "profile": plan["profile"],
+                    "failed_stage": failed_stage,
+                    "device_mutated": True,
+                    "pending_operations": [
+                        {"op": o["op"], "partition": o["partition"], "offset": o.get("offset", 0), "size_bytes": o["size_bytes"]}
+                        for o in ordered_ops
+                    ],
+                }
+                try:
+                    write_json(run_dir / "flash_state.json", writing)
+                except OSError:
+                    if old_result is not None:  # nothing was sent: the finished flash can still be continued
+                        fr_run_res.write_bytes(old_result)
+                    raise
             any_write_attempted = True
 
         def _check_offset_write(op: dict[str, Any], before_full: bytes) -> tuple[bytes, bool, bool]:

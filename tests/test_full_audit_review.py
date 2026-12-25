@@ -5,6 +5,7 @@ import argparse
 import errno
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -53,19 +54,34 @@ def test_a_quoted_value_after_a_chinese_label_is_hidden(raw: str) -> None:
     "raw",
     [
         "SSID=MyHome 5G", "SSID=“MyHome 5G”", 'SSID="MyHome 5G', "wifi_ssid=MyHome 5G", 'SSID: "a\\"MyHome 5G"', "SSID = 'a\\'MyHome 5G'",
-        '密码: "ab\\"MyHome 5G"', "口令：'ab\\'MyHome 5G'", "密码：”MyHome 5G”",
+        '密码: "ab\\"MyHome 5G"', "口令：'ab\\'MyHome 5G'", "密码：”MyHome 5G”", "密码：”MyHome 5G", "热点名称：”MyHome 5G", "“密码：MyHome 5G”",
+        "SSID “MyHome 5G”", "{'wifi_ssid': 'MyHome 5G'}", "{'root_password': 'MyHome 5G'}", '{"密码": "MyHome 5G"}', "password=“MyHome 5G”",
     ],
 )  # fmt: skip
 def test_spaces_and_escaped_quotes_do_not_end_a_hidden_value(raw: str) -> None:
-    """agy review 6 P0-1."""
+    """agy reviews 6 and 7, P0-1."""
     clean = ir.sanitize_public_text(raw)
     assert "MyHome" not in clean and "5G" not in clean, clean
     assert ir.sanitize_public_text(clean) == clean
 
 
-@pytest.mark.parametrize("raw", ["请检查原厂后台密码：\nWebUIAuthError: HTTP 401", "“热点名称：”不能为空", "热点名称：\nboot_b write failed"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "请检查原厂后台密码：\nWebUIAuthError: HTTP 401", "“热点名称：”不能为空，“密码：”也不能为空", "热点名称：\nboot_b write failed",
+        "“SSID：”不能为空", "KeyError: 'wifi_ssid' in openwrt-credentials.json", "validate_openwrt_wifi_ssid() failed",
+    ],
+)  # fmt: skip
 def test_the_error_after_a_label_stays_readable(raw: str) -> None:
     assert ir.sanitize_public_text(raw) == raw
+
+
+@pytest.mark.parametrize("label", ["SSID", "SSID ", "密码", "密码："])
+def test_a_long_run_of_spaces_after_a_label_takes_no_time(label: str) -> None:
+    """agy review 7 P3-1: 20000 spaces took 17 seconds."""
+    start = time.perf_counter()
+    ir.sanitize_public_text(label + " " * 50000 + "\n")
+    assert time.perf_counter() - start < 5
 
 
 @pytest.mark.parametrize("name, raw", [
@@ -146,6 +162,7 @@ def test_every_way_to_name_a_folder_to_spd_dump_is_checked(monkeypatch: pytest.M
         lambda: _Reader(tmp_path, b"").switch_dir(bad),
         lambda: bb.run_brom_backup(bad, authorize_device_reboot=True),
         lambda: bb.run_brom_backup_session(tmp_path / "b", bad, authorize_device_reboot=True),
+        lambda: bb.run_brom_backup_session(tmp_path / "b", tmp_path / 'a "quoted" name', authorize_device_reboot=True),
     ):
         with pytest.raises(ValueError, match="纯英文"):
             call()
@@ -258,13 +275,13 @@ def test_a_patch_folder_that_is_too_deep_is_named(monkeypatch: pytest.MonkeyPatc
     store.mkdir()
     with tarfile.open(arc, "w:gz") as tf:
         tf.addfile(tarfile.TarInfo("kit/scripts/kit.py"))
-    long = store / ("w" * (259 - len(str(store)) - len("/kit/scripts/kit.py")))
+    long = store / ("w" * (259 - len(str(store.resolve())) - len("/kit/scripts/kit.py")))
     pm._refuse_too_long_paths(store, long.with_name(long.name[:-1]), arc)
 
     def refused(*_a: Any, **_k: Any) -> Any:
         raise FileNotFoundError(2, "path too long")
 
-    monkeypatch.setattr(pm, "open", refused, raising=False)
+    monkeypatch.setattr(pm.os, "open", refused)
     pm._refuse_too_long_paths(store, long.with_name(long.name[:-1]), arc)
     with pytest.raises(RuntimeError, match="路径太长.*最长 260 个字符"):
         pm._refuse_too_long_paths(store, long, arc)

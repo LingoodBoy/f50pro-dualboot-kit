@@ -6,9 +6,11 @@ import hashlib
 import lzma
 import struct
 import os
+import re
 import sys
 import tempfile
 import time
+import traceback
 import zipfile
 from pathlib import Path
 
@@ -40,7 +42,7 @@ def _long_paths_off() -> bool:
         return False
     folder = tempfile.gettempdir()
     try:
-        with tempfile.NamedTemporaryFile(dir=folder, suffix="p" * min(240, max(1, 262 - len(folder)))):
+        with tempfile.NamedTemporaryFile(dir=folder, suffix="p" * min(244, max(1, 262 - len(folder)))):
             return False
     except OSError:
         return True
@@ -54,13 +56,27 @@ if _long_paths_off():
         return tmp_path_factory.mktemp("t")
 
 
+try:
+    import tkinter  # noqa: F401
+except ImportError:
+    NO_TKINTER = True
+else:
+    NO_TKINTER = False
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_call(item: pytest.Item) -> object:
-    """The window cannot be tested by a Python without Tcl/Tk. That is no fault of the kit, except on the build machines."""
+    """The window cannot be tested by a Python without Tcl/Tk. That is no fault of the kit, except on the build machines.
+
+    Only the window and the tests themselves may ask for it: anywhere else in the kit the import is a bug.
+    """
     try:
         return (yield)
     except ModuleNotFoundError as exc:
-        if str(exc.name).partition(".")[0] not in ("tkinter", "_tkinter") or os.environ.get("CI"):
+        codes = [f.f_code for f, _ in traceback.walk_tb(exc.__traceback__)]
+        where = [c for c in codes if not {"importlib", "tkinter"} & set(re.split(r"[\\/. ]", c.co_filename))][-1]
+        expected = where.co_name == "launch_gui" or Path(where.co_filename).parent.name == "tests"
+        if not NO_TKINTER or not expected or os.environ.get("CI") or "tkinter" not in str(exc.name):
             raise
         pytest.skip("这个 Python 没有 tkinter，跳过图形版测试 / this Python has no tkinter (Tcl/Tk)")
 

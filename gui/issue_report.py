@@ -82,7 +82,16 @@ _COMMON_NAMES = frozenset(
 )
 _PLACEHOLDER = r"(?-i:<(?:NAME|USER|PATH|HOST|EMAIL|SERIAL|REDACTED|[A-Z_]+_REDACTED)>)"
 _DOUBLE_QUOTED, _SINGLE_QUOTED = r'"(?:\\.|[^"\\\r\n])*"?', r"'(?:\\.|[^'\\\r\n])*'?"
+_QUOTED = rf"(?:{_DOUBLE_QUOTED}|{_SINGLE_QUOTED}|“[^”\r\n]*”?|”[^“”\r\n]*[“”]?)"  # some input methods open with ”
 _GAP = r"[^\S\r\n]*"  # never into the next line, which is the error itself
+_LABEL = rf"(?:(?<![A-Za-z0-9])SSID|Wi-?Fi{_GAP}名称|热点名称|密码|口令)"
+_SEPARATOR = rf"[\"'”]?{_GAP}[:：=]{_GAP}"  # {'ssid': 'x'} as well
+_LABELLED_QUOTED_RE = re.compile(
+    # In “热点名称：”不能为空 the second mark closes the label: it does not open a value.
+    rf"((?<!“){_LABEL}{_SEPARATOR}|{_LABEL}{_SEPARATOR}(?!”)|(?:pass(?:word|wd|phrase)|psk){_SEPARATOR}){_QUOTED}", re.I
+)
+_LABELLED_RE = re.compile(rf"({_LABEL}{_SEPARATOR})(?![\"'“”<\s])[^\r\n,;，；]+", re.I)
+_SSID_WORD_RE = re.compile(rf"(?<![A-Za-z0-9])(SSID[^\S\r\n]+)(?:{_QUOTED}|(?![<\"'“”])[^\s,;:=：]+)", re.I)
 
 
 def sanitize_public_text(
@@ -102,13 +111,8 @@ def sanitize_public_text(
         r"(https?://)(?:<USER>:<REDACTED>@|[^/\s@\"'<>]*@)?(\[[0-9a-f:.]+\]|[^/\s:\"'<>\[]+)", _mask_url_host, out, flags=re.I
     )
     # After a label the value runs to the end of the line: names and passwords may contain spaces.
-    out = re.sub(
-        rf"((?:(?<![A-Za-z0-9])SSID|Wi-?Fi{_GAP}名称|热点名称|密码|口令){_GAP}[:：=]{_GAP})"
-        rf"(?:{_DOUBLE_QUOTED}|{_SINGLE_QUOTED}|“[^”\r\n]*”?|”[^“”\r\n]*[“”]|(?![\"'“”<\s])[^\r\n,;，；]+)",
-        r"\1<REDACTED>",
-        out,
-        flags=re.I,
-    )
+    for pat in (_LABELLED_QUOTED_RE, _LABELLED_RE):
+        out = pat.sub(r"\1<REDACTED>", out)
     out = _diag.sanitize_diagnostic_text(out, secrets=secrets, extra_redact_paths=redact_paths)
 
     for var in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"):
@@ -121,12 +125,7 @@ def sanitize_public_text(
             found = rf"{_PLACEHOLDER}|((?<!{edge}){re.escape(name)}(?!{edge}))"
             out = re.sub(found, lambda m: "<NAME>" if m.group(1) else m.group(0), out, flags=re.I)
     out = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "<EMAIL>", out)
-    out = re.sub(
-        rf"(?<![A-Za-z0-9])(SSID)({_GAP}[:=]?{_GAP})(?:{_DOUBLE_QUOTED}|{_SINGLE_QUOTED}|(?![<\"'])[^\s,;:=]+)",
-        r"\1\2<REDACTED>",
-        out,
-        flags=re.I,
-    )
+    out = _SSID_WORD_RE.sub(r"\1<REDACTED>", out)
     out = re.sub(
         r"((?<![A-Za-z0-9])(?:serial(?:\s?(?:number|no))?|s/?n)(?![A-Za-z0-9])|序列号)(['\"]?\s*[:=#：]?\s*['\"]?)(?=[A-Za-z0-9._:-]*\d)[A-Za-z0-9._:-]{5,}",
         r"\1\2<SERIAL>",

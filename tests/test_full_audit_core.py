@@ -402,6 +402,89 @@ def test_a_result_file_that_is_in_use_stops_before_the_first_write(
     assert dev.writes == [] and [rec.read_bytes() for rec in records] == before
 
 
+def test_a_record_that_cannot_be_written_keeps_the_finished_flash(
+    monkeypatch: pytest.MonkeyPatch, synthetic_env: dict[str, Path], flashed: tuple[Path, str, list[str]]
+) -> None:
+    """agy review 7 P2-4: the old result was gone already, although nothing had been sent to the device."""
+    out = flashed[0] / "build"
+    records = [out / "flash-run" / n for n in ("flash_state.json", "flash_result.json")]
+    before, real = [rec.read_bytes() for rec in records], fi.write_json
+
+    def disk_full(path: Path, data: Any) -> None:
+        if data.get("status") == "FLASH_WRITING":
+            raise OSError(28, "No space left on device")
+        real(path, data)
+
+    monkeypatch.setattr(fi, "write_json", disk_full)
+    dev = Device(synthetic_env["backup_dir"])
+    with pytest.raises(OSError, match="No space left"):
+        _run_flash(out / "flash_plan.json", FlashSession(dev, out))
+    assert dev.writes == [] and [rec.read_bytes() for rec in records] == before
+
+
+def test_resume_without_the_backup_does_not_touch_the_device(
+    monkeypatch: pytest.MonkeyPatch, flashed: tuple[Path, str, list[str]]
+) -> None:
+    """agy review 7 P2-1: --resume was ignored without --reuse-backup, and everything was backed up and flashed again."""
+    _session, _sha, argv = flashed
+    _no_device(monkeypatch)
+    monkeypatch.setattr(kit, "run_brom_backup_session", lambda *_a, **_k: pytest.fail("device rebooted"))
+    with pytest.raises(ValueError, match="--resume requires --reuse-backup"):
+        kit.main([*(a for a in argv if a != "--reuse-backup"), "--resume", "--execute"])
+
+
+@pytest.mark.parametrize("execute", [False, True])
+@pytest.mark.parametrize("option", ["profile", "usb_mode"])
+def test_other_options_do_not_replace_a_plan_that_can_still_be_continued(
+    monkeypatch: pytest.MonkeyPatch, flashed: tuple[Path, str, list[str]], option: str, execute: bool
+) -> None:
+    """agy review 7 P2-3: a preview of another profile was enough to lose the finished flash for good."""
+    session, sha, argv = flashed
+    plan_path = session / "build" / "flash_plan.json"
+    other = [PROFILE_2 if a == PROFILE_3 else a for a in argv] if option == "profile" else [*argv, "--usb-mode", "rndis,adb"]
+    other += ["--execute"] if execute else []
+    done = _no_device(monkeypatch)
+    with pytest.raises(ValueError, match="请改回上次的选项"):
+        kit.main(other)
+    assert sha256_file(plan_path) == sha
+    flash: list[bool] = []
+    monkeypatch.setattr(kit, "execute_flash", lambda *_a, **k: flash.append(k["execute"]) or {"reset_sent": True})
+    assert kit.main([*argv, "--resume", "--execute"]) == 0 and done == ["openwrt", "android"] and not flash
+    assert kit.main(other) == 0  # that run went through to the end: nothing is left to continue
+    assert sha256_file(plan_path) != sha and flash == [execute]
+
+
+def test_a_new_backup_is_a_fresh_start(flashed: tuple[Path, str, list[str]], synthetic_env: dict[str, Path]) -> None:
+    session, sha, argv = flashed
+    backup = synthetic_env["backup_dir"]
+    (backup / "persist").write_bytes((backup / "persist").read_bytes()[::-1])
+    for name in ("SHA256SUMS.txt", "verification_report.json"):
+        (backup / name).unlink()
+    bb.verify_backup_dir(backup, require_complete_table=True)
+    assert kit.main([PROFILE_2 if a == PROFILE_3 else a for a in argv]) == 0
+    assert sha256_file(session / "build" / "flash_plan.json") != sha
+
+
+def test_an_option_left_out_does_not_replace_the_approved_plan(
+    monkeypatch: pytest.MonkeyPatch, synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """agy review 7 P2-2: the plan was built with the default first, and refused for its new digest after that."""
+    session = tmp_path / "s"
+    plan_path = session / "build" / "flash_plan.json"
+    argv = ["--profile", PROFILE_3, "--work-dir", str(session), "--backup-dir", str(synthetic_env["backup_dir"])]
+    argv += ["--tools-dir", str(synthetic_env["tools_dir"]), "--adb-pubkey", str(synthetic_env["adb_pubkey"])]
+    assert kit.main(["plan", *argv, "--usb-mode", "rndis,adb"]) == 0
+    sha = sha256_file(plan_path)
+    _no_device(monkeypatch)
+    ran: list[str] = []
+    monkeypatch.setattr(kit, "execute_flash", lambda *_a, **_k: ran.append("flash") or {"reset_sent": True})
+    run = ["auto", *argv, "--reuse-backup", "--expected-plan-sha256", sha, "--execute"]
+    with pytest.raises(ValueError, match="--usb-mode"):
+        kit.main(run)
+    assert sha256_file(plan_path) == sha and not ran
+    assert kit.main([*run, "--usb-mode", "rndis,adb"]) == 0 and ran == ["flash"] and sha256_file(plan_path) == sha
+
+
 @pytest.mark.parametrize("bad_token", [False, True])
 def test_profile_1_can_continue_too(
     monkeypatch: pytest.MonkeyPatch, synthetic_env: dict[str, Path], tmp_path: Path, bad_token: bool
