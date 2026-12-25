@@ -43,7 +43,7 @@ def _fake_misc_probe_output(openwrt_slot: str = "b") -> str:
         f"MISC_HEAD={'0' * 64}\nMISC_BCAB={bcab.hex()}\nMISC_TAIL={'f' * 64}\n"
     )
 from fetch_assets import _safe_extract_tar, fetch_and_extract
-from flash_images import execute_flash, validate_plan_safety
+from flash_images import _finished_flash_on_record, execute_flash, validate_plan_safety
 from host_network import (
     _ps_quote,
     _save_initial_snapshot,
@@ -1443,7 +1443,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
     assert not any("mu300-next-boot" in c for c in ow_cmds)
 
     # 6. Round-6 regressions:
-    # (a) Real execute_flash() unlinks stale flash_result.json even on early backup/plan validation failure
+    # (a) An early backup/plan validation failure wrote nothing: flash_result.json stays, but proves nothing on its own
     stale_out = tmp_path / "stale_unlink"
     plan_st = build_profile(
         backup_dir=synthetic_env["backup_dir"],
@@ -1459,7 +1459,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
     (stale_out / "flash_plan.json").write_text(json.dumps(plan_st), encoding="utf-8")
     with pytest.raises(ValueError, match="changed after flash_plan.json was built"):
         execute_flash(stale_out / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
-    assert not stale_res_f.exists()
+    assert stale_res_f.exists() and not _finished_flash_on_record(stale_res_f.parent)
 
     # (b) Stale --target-iface on Windows audit_default_routes still catches active F50 Pro USB default-route leak
     with (
@@ -1604,7 +1604,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
     )
     assert p_dis2["android_a_stage"]["rollback_token"] != tok1
 
-    # (b) Malformed flash_plan.json still unlinks stale sibling flash_result.json before raising JSONDecodeError
+    # (b) A malformed flash_plan.json is refused before anything is touched
     bad_plan_dir = tmp_path / "malformed_plan"
     bad_plan_f = bad_plan_dir / "flash_plan.json"
     bad_res_f = bad_plan_dir / "flash-run" / "flash_result.json"
@@ -1613,7 +1613,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
     bad_res_f.write_text('{"status":"FLASH_AND_READBACK_VERIFIED"}', encoding="utf-8")
     with pytest.raises(json.JSONDecodeError):
         execute_flash(bad_plan_f, tools_dir=synthetic_env["tools_dir"], execute=True)
-    assert not bad_res_f.exists()
+    assert bad_res_f.exists()
 
     # (c) Failed password rotation preserves existing working openwrt-credentials.json intact (only stages .pending.json)
     keep_cred_dir = tmp_path / "keep_cred_fail"

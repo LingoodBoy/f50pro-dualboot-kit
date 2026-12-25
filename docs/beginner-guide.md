@@ -351,6 +351,10 @@ $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25
   - `build\my-f50pro\build\flash-run\flash_state.json`
   - `build\my-f50pro\build\flash-run\flash_failure_report.json`
 - 绝大多数情况下原本的系统分区（`_a` 槽）丝毫未损！只要确认是连接线松动或读回校验失败，排除线材/USB 口后重新执行带 `--reuse-backup` 的命令或写回原槽引导块即可。
+- **分区已经写完，只是后面的 OpenWrt 设置或安卓部分失败**：不用重新刷。先让设备开机进入 OpenWrt，再接着做：
+  - 图形版：再点一次「③ 开始正式刷入」，在「分区上次已经写好」的提示里选「是」。
+  - 命令行版：在原来的 `kit.py auto … --execute` 命令后面加 `--reuse-backup --resume`。
+- **提示「拒绝开始：上次刷机写到一半中断了」**：用原来的方案重新刷完；想换方案，先到「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」核查并解锁。
 
 ### Q2：装驱动报 `No matching device found`，或 F50 Pro 插电脑完全识别不到 / 卡在 `Waiting for boot_diag`？
 1. **运行驱动脚本提示 `No matching device found`**：

@@ -1448,7 +1448,7 @@ def reconcile_workspace_state(
     if not clear_locks or not build_found:
         return _reconcile(build_dir, build_found, clear_locks, expected_report_sha256, acknowledge_partial_write)
     # Lock first, then compare the digest: another process must not write between the check and the unlock.
-    ws_locks = _acquire_workspace_locks([build_dir, *([session_dir] if _runs_outside_build(build_dir) else [])])
+    ws_locks = _acquire_workspace_locks([build_dir, *([build_dir.parent] if _runs_outside_build(build_dir) else [])])
     try:
         return _reconcile(build_dir, build_found, clear_locks, expected_report_sha256, acknowledge_partial_write)
     finally:

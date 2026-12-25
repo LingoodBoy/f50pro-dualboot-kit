@@ -102,7 +102,7 @@ python3 scripts/kit.py fetch-assets --packs host_tools_macos host_tools_linux_x6
 5. **macOS 实测注意事项（来自 #14 用户实机反馈）**：
    - **备份和刷写都要整条命令用 `sudo`**：只给 `spd_dump` 提权（`--spd-mode sudo`）时，读回校验文件 `*_rb.bin` 归 `root` 所有，普通用户的 Python 随后读取会报 `Errno 13: Permission denied`。请用 `sudo .venv/bin/python scripts/kit.py ...`，不要加 `--spd-mode sudo`。
    - **备份和刷机前要先读到型号**：工具启动 `spd_dump` 前必须通过 USB 线从原厂安卓后台读到型号是 `MU3356`（`MU3353` / `MU5353` 焕新版一进刷机模式就变砖）。原厂安卓的 USB 网卡是 RNDIS，Mac 没有这个驱动，只插 USB 线读不到，会停在 `the device model is unverified`（#23）。请看机身标签，确认是 `MU3356` 后加 `--confirm-mu3356` 重新运行。让 Mac 连上设备的 Wi-Fi 不能代替这一步：Wi-Fi 上的设备不一定就是 USB 线上的那一台。
-   - **首次连接 OpenWrt 的 USB 网络**：macOS 没有 RNDIS 驱动。如果 OpenWrt 首次启动后 USB 是 RNDIS，先连设备的 Wi-Fi，执行 `provision-openwrt` 时加 `--usb-net-mode ncm --usb-net-persist`，冷重启一次后即可用 USB 直连。
+   - **首次连接 OpenWrt 的 USB 网络**：macOS 没有 RNDIS 驱动。如果 OpenWrt 首次启动后 USB 是 RNDIS，先连设备的 Wi-Fi，再在原来的 `kit.py auto … --execute` 命令后面加 `--reuse-backup --resume --usb-net-mode ncm --usb-net-persist` 接着完成设置，冷重启一次后即可用 USB 直连。
    - **数据线**：用 USB-A 扩展坞加 A-to-C 线比较稳定，可避开 C-to-C 线重新枚举时的协商延迟。
 
 ---

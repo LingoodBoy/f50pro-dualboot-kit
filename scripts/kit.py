@@ -7,7 +7,6 @@ import importlib
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import traceback
@@ -56,8 +55,25 @@ from verify_e2e import verify_environment
 KIT_PROTOCOL_VERSION = 2
 
 # Filled by main() so that a later failure report names the command and never prints these secrets.
-_FAILURE_CONTEXT: dict[str, Any] = {"command": "", "profile": "", "secrets": []}
+_FAILURE_CONTEXT: dict[str, Any] = {"command": "", "profile": "", "args": None}
 _SECRET_ARGS = ("webui_password", "wifi_password", "root_password", "wifi_ssid", "adb_serial")
+
+
+def _failure_secrets(args: argparse.Namespace | None) -> list[str]:
+    """What a public report must not show: the values typed in, and the passwords generated or saved for this device."""
+    found = [getattr(args, name, None) for name in _SECRET_ARGS]
+    files = [getattr(args, "credentials_file", None)]
+    for arg, sub in (("work_dir", "build"), ("work_dir", "."), ("out_dir", "."), ("plan", "..")):
+        if base := getattr(args, arg, None):
+            for name in ("openwrt-credentials.json", "openwrt-credentials.pending.json", "android-ttyd-credentials.json"):
+                files.append(Path(os.path.normpath(Path(base) / sub / name)))
+    for path in files:
+        try:
+            rec = read_json(_rel(path)) if path else {}
+            found += [rec.get(key) for key in ("password", "wifi_password", "wifi_ssid")]
+        except (OSError, ValueError, AttributeError):
+            continue
+    return list(dict.fromkeys(str(v) for v in found if v and v != "F50Pro-OpenWrt"))
 
 
 def _rel(p: Path) -> Path:
@@ -398,7 +414,7 @@ def _flashed_plan(args: argparse.Namespace, out_dir: Path, backup_dir: Path) -> 
             rec = read_json(run_dir / name)
             if rec["status"] != "FLASH_AND_READBACK_VERIFIED" or rec["plan_sha256"] != plan_sha:
                 return None
-        stage = plan.get("android_a_stage") or {}
+        stage = plan.get("android_a_stage") or plan.get("magisk_runtime") or {}
         usb_mode, pubkey = getattr(args, "usb_mode", None), getattr(args, "adb_pubkey", None)
         if usb_mode and usb_mode != stage.get("usb_mode"):
             return None
@@ -408,6 +424,23 @@ def _flashed_plan(args: argparse.Namespace, out_dir: Path, backup_dir: Path) -> 
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return plan
+
+
+def _finished_flash(run_dir: Path) -> dict[str, Any]:
+    """The record of the flash that --resume continues. From here on the partitions are never written again.
+
+    Without a confirmed reset the device may still sit in download mode. The next step then waits for it in vain and
+    nothing is lost. It is not probed here: the PC may have no address on its USB network before that next step.
+    """
+    rec = read_json(run_dir / "flash_result.json")
+    if rec.get("reset_sent") is not True:
+        print(
+            "[INFO] 分区上次已经写好，但没有确认设备已经重启。如果设备还没有开机，请先拔掉 USB 线，断电 5 秒以上再插回 / "
+            "The partitions are written, but the reset was not confirmed: power-cycle the device if it has not started yet.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return {**rec, "resumed_from_verified_flash": True}
 
 
 def _saved_openwrt_auth(args: argparse.Namespace, *dirs: Path) -> AuthContext:
@@ -517,6 +550,8 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         steps["inspect"] = inspect_backup_dir(backup_dir, out_dir / "hardware_facts.json")
         plan_path = out_dir / "flash_plan.json"
         approved_rollback_token: str | None = None
+        token_used_up = False
+        resume = bool(getattr(args, "resume", False))
         if expected_plan_sha:
             from common import sha256_file as _sha256_plan_pre
 
@@ -540,12 +575,21 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                     if disarmed_p.is_file()
                     else set()
                 )
-                if cand_tok and cand_tok not in disarmed_set:
+                token_used_up = bool(cand_tok) and cand_tok in disarmed_set
+                if cand_tok and not token_used_up:
                     approved_rollback_token = cand_tok
             except Exception:
                 approved_rollback_token = None
         with _workspace_locked(out_dir):
-            flashed = _flashed_plan(args, out_dir, backup_dir) if getattr(args, "resume", False) else None
+            # An approved plan that was flashed before is used as it is: building it again would replace the plan on disk,
+            # and with it the record that everything is written.
+            flashed = _flashed_plan(args, out_dir, backup_dir) if resume or expected_plan_sha else None
+            if flashed and token_used_up and not resume:
+                raise ValueError(
+                    "这份计划已经完整用过一次，不能再拿来重新写入全部分区。要接着完成后面的步骤，请选择接着做（命令行加 --resume）；"
+                    "要全部重刷，请换一个新的空目录，重新备份并生成预览 / this plan was already used up: continue with --resume, "
+                    "or take a fresh backup into a new directory to flash everything again."
+                )
             plan = flashed or build_profile(
                 backup_dir=backup_dir,
                 profile_id=args.profile,
@@ -569,48 +613,9 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             "total_brom_write_bytes": plan["total_brom_write_bytes"],
             "flash_plan": str(plan_path),
         }
-        prev_flash_path = out_dir / "flash-run" / "flash_result.json"
-        prev_state_path = out_dir / "flash-run" / "flash_state.json"
-        resumed_flash: dict[str, Any] | None = None
-        if flashed is not None:
-            try:
-                prev_res = read_json(prev_flash_path)
-                prev_state = read_json(prev_state_path)
-                if (
-                    prev_res.get("profile") == plan["profile"]
-                    and prev_state.get("profile") == plan["profile"]
-                    and prev_res.get("backup_sha256sums_sha256") == plan.get("backup_sha256sums_sha256")
-                    and prev_state.get("backup_sha256sums_sha256") == plan.get("backup_sha256sums_sha256")
-                ):
-                    reset_confirmed = prev_res.get("reset_sent") is True and prev_state.get("reset_sent") is True
-                    pending_live_booted = False
-                    if (
-                        not reset_confirmed
-                        and prev_res.get("reset_stage") == "pending_reset"
-                        and prev_state.get("reset_stage") == "pending_reset"
-                        and not prev_res.get("close_warning")
-                        and not prev_state.get("close_warning")
-                        and PROFILES[args.profile]["openwrt"]
-                    ):
-                        try:
-                            with socket.create_connection((args.openwrt_host, 22), timeout=1.5):
-                                pending_live_booted = True
-                        except OSError:
-                            pending_live_booted = False
-                    if reset_confirmed:
-                        resumed_flash = {**prev_res, "resumed_from_verified_flash": True}
-                    elif pending_live_booted:
-                        booted = {"reset_sent": True, "reset_stage": "confirmed_live_boot"}
-                        # On disk too: a later --resume may find the device in Android, where OpenWrt cannot answer.
-                        write_json(prev_state_path, {**prev_state, **booted})
-                        write_json(prev_flash_path, {**prev_res, **booted})
-                        resumed_flash = {**prev_res, **booted, "resumed_from_verified_flash": True}
-            except Exception:
-                resumed_flash = None
-
-        if resumed_flash is not None:
+        if flashed is not None and resume:
             steps["brom_session_mode"] = "resumed_after_verified_flash"
-            steps["flash"] = resumed_flash
+            steps["flash"] = _finished_flash(out_dir / "flash-run")
         else:
             steps["flash"] = execute_flash(
                 plan_path,
@@ -692,7 +697,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
     reset_sent = bool(steps["flash"].get("reset_sent", True))
     steps["device_rebooted"] = reset_sent
     steps["device_mutations"].append("brom_flash_and_reset" if reset_sent else "brom_flash_without_confirmed_reset")
-    if not reset_sent:
+    if not reset_sent and not steps["flash"].get("resumed_from_verified_flash"):
         raise RuntimeError(
             "Flash writes and readback succeeded, but BROM reset was not confirmed sent "
             f"(close_warning={steps['flash'].get('close_warning')!r}); power-cycle/reset the device before provisioning."
@@ -1084,7 +1089,7 @@ def main(argv: list[str] | None = None) -> int:
     _FAILURE_CONTEXT.update(
         command=cmd,
         profile=getattr(args, "profile", None) or "",
-        secrets=[str(v) for v in (getattr(args, name, None) for name in _SECRET_ARGS) if v],
+        args=args,
     )
     if cmd in _LONG_DEVICE_COMMANDS:
         _keep_computer_awake()
@@ -1375,7 +1380,7 @@ def _print_failure_report(exc: Exception) -> None:
             message=str(exc),
             where=failure_location(exc),
             profile=_FAILURE_CONTEXT["profile"],
-            secrets=_FAILURE_CONTEXT["secrets"],
+            secrets=_failure_secrets(_FAILURE_CONTEXT["args"]),
             redact_paths=[REPO_ROOT, Path.cwd()],
         )
         version = str(read_json(MANIFEST_PATH).get("release_tag") or "")

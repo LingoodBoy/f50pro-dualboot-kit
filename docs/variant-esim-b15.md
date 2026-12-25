@@ -36,12 +36,19 @@
 与插卡版完全共用一套脚本（仅内核层面通过 `board_id=1` 走内置双 eSIM 通道，无需特殊参数）：
 
 ```powershell
-# 推荐：Profile 3 双系统全功能（Android Root + UFI-TOOLS <-> OpenWrt 25.12.6 双向 5s 切换）
+# 1. 先做只读全量备份
+.\.venv\Scripts\python.exe scripts\kit.py backup `
+  --output-dir build\b15-session\backup `
+  --authorize-device-reboot `
+  --webui-password "<WEBUI_PASSWORD>"
+
+# 2. 生成预览，不写设备。推荐：Profile 3 双系统全功能（Android Root + UFI-TOOLS <-> OpenWrt 25.12.6 双向 5s 切换）
 .\.venv\Scripts\python.exe scripts\kit.py auto `
   --profile 3-dual-full `
   --work-dir build\b15-session `
+  --reuse-backup `
   --webui-password "<WEBUI_PASSWORD>" `
   --generate-password
 ```
 
-确认干跑计划 `flash_plan.json` 后附加 `--execute` 完成刷入与配置。
+确认干跑计划 `build\b15-session\build\flash_plan.json` 后，在第 2 条命令后面加 `--execute` 完成刷入与配置。从源码运行时要先设置更新公钥，见[新手教程](beginner-guide.md)的步骤 A3。

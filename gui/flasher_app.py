@@ -355,22 +355,22 @@ class _WriteLock:
         self.path.unlink(missing_ok=True)
 
     def settle_failure(self, **details: Any) -> bool:
-        """After a failed operation the lock stays, unless this attempt sent no write to the device.
+        """After a failed operation the lock stays, unless this attempt left no unfinished write on the device.
 
         The worker puts ``device_mutated: true`` on disk before its first write, so no record from this attempt means it
-        stopped earlier (preflight, plan check). What an earlier attempt left behind goes back: this one did not repair
-        it. Returns True when no lock is left.
+        stopped earlier (preflight, plan check). A write that was completed and read back needs no lock either. What an
+        earlier attempt left behind goes back: this one did not repair it. Returns True when no lock is left.
         """
-
-        def written_now(path: Path) -> bool:
-            """This attempt got as far as a finished write and failed after it."""
-            if _file_version(path) in (None, self._before[path]):
-                return False
-            return json.loads(path.read_text(encoding="utf-8")).get("device_mutated") is not False
 
         touched = any(_file_version(p) != old for p, old in self._before.items())
         # An unfinished write counts whoever left it: it is unresolved either way.
-        wrote_nothing = not any(_unfinished_write(p) or written_now(p) for p in self._before)
+        unfinished = any(_unfinished_write(p) for p in self._before)
+        written: list[str] = []  # what this attempt completed before it failed at a later step
+        for path, old in self._before.items():
+            if not unfinished and _file_version(path) not in (None, old):
+                rec = json.loads(path.read_text(encoding="utf-8"))
+                written += [str(rec.get("status"))] if rec.get("device_mutated") is not False else []
+        wrote_nothing = not unfinished and not written
         if self._previous is not None and (wrote_nothing or not touched):
             # Both files: next to the old lock, this attempt's "nothing written" would pass for evidence about the old one.
             self.state_path.unlink(missing_ok=True)
@@ -378,8 +378,8 @@ class _WriteLock:
                 path.write_bytes(data)
                 os.utime(path, (mtime, mtime))
             return False
-        if wrote_nothing:
-            self.release()
+        if not unfinished and all(status.endswith("_VERIFIED") for status in written):
+            self.release()  # nothing is half written: the next attempt may go on from there
             return True
         self._write("failed_reconcile_required", **details)
         return False
@@ -3041,9 +3041,12 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             per-command timeouts itself and persists its state safely.
             """
             try:
-                return self._run_subprocess_streaming(
-                    build_worker_command("--run-kit", cfg["kit_root"], args), cfg=cfg, stdin_secrets=secrets, timeout_sec=None
-                )
+                command = build_worker_command("--run-kit", cfg["kit_root"], args)
+            except Exception:
+                lock.settle_failure()
+                raise
+            try:
+                return self._run_subprocess_streaming(command, cfg=cfg, stdin_secrets=secrets, timeout_sec=None)
             except _WorkerNotStarted:
                 lock.settle_failure()
                 raise
@@ -3085,11 +3088,13 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     result = fn(cfg)
                     succeeded = True
                 except _DiagnosedTaskError as dexc:
+                    self._add_new_credentials(cfg)
                     self.log_from_worker(f"[ERR] {dexc}", "ERR", secrets=cfg["secrets"], extra_redact_paths=redact_paths)
                     diag = dexc.diag
                     self._record_failure(title, cfg, dexc, diag)
                     self._post_ui("call", lambda: self._show_diag_banner(diag))
                 except Exception as exc:
+                    self._add_new_credentials(cfg)
                     err_text = str(exc)
                     self.log_from_worker(f"[ERR] {err_text}", "ERR", secrets=cfg["secrets"], extra_redact_paths=redact_paths)
                     diag = diagnose_failure(err_text)
@@ -3106,6 +3111,13 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     self._post_ui("call", finish)
 
             threading.Thread(target=wrapper, daemon=True).start()
+
+        @staticmethod
+        def _add_new_credentials(cfg: dict[str, Any]) -> None:
+            """The failed task may have generated passwords after ``cfg`` was taken from the form."""
+            secrets, ssids = _saved_credentials(Path(cfg["session_dir"]))
+            cfg["secrets"] = list(dict.fromkeys([*cfg["secrets"], *secrets]))
+            cfg["saved_ssids"] = list(dict.fromkeys([*cfg["saved_ssids"], *ssids]))
 
         def _public_scrub_args(self, cfg: dict[str, Any]) -> dict[str, Any]:
             """Values from the form that must never reach a public report."""
@@ -4158,15 +4170,15 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             if self._refuse_while_busy():
                 return False
             pending: list[tuple[Path, str, dict[str, Any]]] = []
-            for sub in ("flash-run", "rollback-run", "rescue-run"):
-                ip = session_dir / "build" / sub / "active_write_intent.json"
+            bases = (session_dir / "build", session_dir)  # up to v1.4.1 the command line kept rescue-run next to build
+            for ip in (base / sub / "active_write_intent.json" for base in bases for sub in ("flash-run", "rollback-run", "rescue-run")):
                 if not ip.is_file():
                     continue
                 try:
                     rec = json.loads(ip.read_text(encoding="utf-8"))
                 except Exception:
                     rec = {"state": "unknown"}
-                pending.append((ip, sub, rec))
+                pending.append((ip, ip.parent.name, rec))
             # The command line leaves no lock, only its record.
             records = [
                 f"{sub}/{name}"
@@ -4177,7 +4189,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     ("rollback-run", "rollback_state.json"),
                     ("rescue-run", "rescue_state.json"),
                 )
-                if _unfinished_write(session_dir / "build" / sub / name)
+                if any(_unfinished_write(base / sub / name) for base in bases)
             ]
             if not pending and not records:
                 return True
@@ -4249,12 +4261,15 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             approved_sha = str(ap["plan_sha256"])
             resume = False
             if _partitions_already_written(Path(cur_session), approved_sha):
-                rest = "OpenWrt 的设置和安卓部分" if cur_prof == "3-dual-full" else "OpenWrt 的设置"
+                rest, system = {
+                    "1-android-ufi": ("安卓的 Root 和 UFI-TOOLS 设置", "安卓"),
+                    "3-dual-full": ("OpenWrt 的设置和安卓部分", " OpenWrt"),
+                }.get(cur_prof, ("OpenWrt 的设置", " OpenWrt"))
                 choice = messagebox.askyesnocancel(
                     "分区上次已经写好",
                     f"上次已经按这份计划写完全部分区并核对通过，只差后面的步骤（{rest}）。\n\n"
-                    "选「是」：接着完成后面的步骤，不重写分区（推荐）。设备要先开机进入 OpenWrt。\n"
-                    "选「否」：重新写入全部分区。设备启动过 OpenWrt 后，通常要先用新的空目录重新备份才能重写。\n\n"
+                    f"选「是」：接着完成后面的步骤，不重写分区（推荐）。设备要先开机进入{system}。\n"
+                    "选「否」：重新写入全部分区。设备开过机后，通常要先用新的空目录重新备份才能重写。\n\n"
                     "⚠️ 过程中不要拔掉 USB 线或断电。",
                 )
                 if choice is None:
@@ -4322,7 +4337,13 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if rc != 0:
                     fail_rep = lock.failure_report()
                     if lock.settle_failure(rc=rc, has_failure_report=fail_rep is not None):
-                        self.log_from_worker("[INFO] 这次没有写入分区，写入锁已自动解除。", "INFO")
+                        done = _partitions_already_written(cfg["session_dir"], approved_sha)
+                        self.log_from_worker(
+                            "[INFO] 分区已经写好并核对通过。解决下面的问题后再点「③ 开始正式刷入」，可以接着做后面的步骤。"
+                            if done
+                            else "[INFO] 没有写到一半的分区，写入锁已自动解除。",
+                            "INFO",
+                        )
                     diag = diagnose_failure(out, failure_report=fail_rep)
                     raise _DiagnosedTaskError(f"刷机流程中断（exit={rc}）：{diag['title']}", diag)
 
@@ -4557,7 +4578,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if rc != 0 or parsed.get("status") != "ROLLBACK_A_VERIFIED" or parsed.get("reset_sent") is not True:
                     fail_rep = lock.failure_report()
                     if lock.settle_failure(rc=rc, status=parsed.get("status"), reset_sent=parsed.get("reset_sent")):
-                        self.log_from_worker("[INFO] 这次没有写入分区，写入锁已自动解除。", "INFO")
+                        self.log_from_worker("[INFO] 没有写到一半的分区，写入锁已自动解除。", "INFO")
                     diag = diagnose_failure(out, failure_report=fail_rep)
                     raise _DiagnosedTaskError(
                         f"受控回退未完成或重启指令未确认（exit={rc}, status={parsed.get('status')}, reset_sent={parsed.get('reset_sent')}）：{diag['title']}",
@@ -4775,7 +4796,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if rc != 0 or parsed.get("status") != "RESCUE_SLOT_VERIFIED" or parsed.get("reset_sent") is not True:
                     fail_rep = lock.failure_report()
                     if lock.settle_failure(rc=rc, status=parsed.get("status"), reset_sent=parsed.get("reset_sent")):
-                        self.log_from_worker("[INFO] 这次没有写入分区，写入锁已自动解除。", "INFO")
+                        self.log_from_worker("[INFO] 没有写到一半的分区，写入锁已自动解除。", "INFO")
                     diag = diagnose_failure(out, failure_report=fail_rep)
                     raise _DiagnosedTaskError(
                         f"启动槽位修复未完成或重启指令未确认（exit={rc}, status={parsed.get('status')}, reset_sent={parsed.get('reset_sent')}）：{diag['title']}",
@@ -4908,7 +4929,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                         kit_version=cfg["kit_version"],
                         workspace_dir=cfg["session_dir"],
                         log_tail=log_snapshot,
-                        secrets=cfg["secrets"],
+                        secrets=self._public_scrub_args(cfg)["secrets"],
                         last_diag=diag_snap,
                         failure=failure_snap,
                     )

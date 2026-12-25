@@ -542,13 +542,13 @@ def test_an_unfinished_write_keeps_the_lock_whatever_the_clock_says(tmp_path: Pa
     assert attempt()
     assert not attempt(flash_state=("FLASH_WRITING", True))
     assert not attempt(), "still unfinished, whoever left it"
-    assert not attempt(flash_state=("FLASH_AND_READBACK_VERIFIED", True)), "written by this attempt, which failed later"
+    assert attempt(flash_state=("FLASH_AND_READBACK_VERIFIED", True)), "nothing is half written: the set-up can go on"
     assert attempt(), "an earlier attempt finished that write"
-    assert not attempt(flash_state=("FLASH_AND_READBACK_VERIFIED", True)), "the same record again is a new write"
+    assert not attempt(flash_state=("ROLLBACK_WRITTEN_RESET_UNCONFIRMED", True)), "not known to have been read back"
     assert attempt(flash_state=("FLASH_FAILED", False))
     for status in ("ANDROID_STAGE_WRITING", "ANDROID_BOOT_FLAG_WRITING"):
         assert not attempt(android_stage_state=(status, True))
-    assert not attempt(android_stage_state=("ANDROID_STAGE_VERIFIED", True))
+    assert attempt(android_stage_state=("ANDROID_STAGE_VERIFIED", True))
     assert attempt(flash_state=("FLASH_FAILED", False))
     assert not attempt(openwrt_boot_flag_state=("OPENWRT_BOOT_FLAG_WRITING", True))
     (run / "openwrt_boot_flag_state.json").unlink()

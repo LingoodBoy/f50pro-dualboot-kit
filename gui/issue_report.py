@@ -93,13 +93,23 @@ def sanitize_public_text(
         r"(https?://)(?:<USER>:<REDACTED>@|[^/\s@\"'<>]*@)?(\[[0-9a-f:.]+\]|[^/\s:\"'<>\[]+)", _mask_url_host, out, flags=re.I
     )
     # After a label the value runs to the end of the line: names and passwords may contain spaces.
-    out = re.sub(r"(\bSSID\s*[:：]\s*|(?:Wi-?Fi\s*名称|热点名称|密码|口令)\s*[:：]\s*)(?![\"'<\s])[^\r\n,;，；]+", r"\1<REDACTED>", out, flags=re.I)
+    out = re.sub(
+        r"(\bSSID\s*[:：]\s*|(?:Wi-?Fi\s*名称|热点名称|密码|口令)\s*[:：=]\s*)"
+        r"(?:\"[^\"\r\n]*\"?|'[^'\r\n]*'?|[“”][^“”\r\n]*[“”]?|(?![\"'“”<\s])[^\r\n,;，；]+)",
+        r"\1<REDACTED>",
+        out,
+        flags=re.I,
+    )
     out = _diag.sanitize_diagnostic_text(out, secrets=secrets, extra_redact_paths=redact_paths)
 
     for var in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"):
         name = os.environ.get(var, "").strip()
+        if name in ("管理员", "用户"):  # nobody's name, and part of many of our own messages
+            continue
         if len(name) >= 3 or (len(name) == 2 and not name.isascii()):  # two Chinese characters are a full name
-            out = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", "<NAME>", out, flags=re.I)
+            # Chinese text has no spaces: only a Latin letter or digit next to a Latin name makes it another word.
+            edge = r"[A-Za-z0-9_]" if name.isascii() else r"(?!)"
+            out = re.sub(rf"(?<!{edge}){re.escape(name)}(?!{edge})", "<NAME>", out, flags=re.I)
     out = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "<EMAIL>", out)
     out = re.sub(r"\b(SSID)(\s*[:=]?\s*)(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|(?!<)[^\s,;:=]+)", r"\1\2<REDACTED>", out, flags=re.I)
     out = re.sub(

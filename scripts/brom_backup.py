@@ -6,6 +6,8 @@ recovery when U-Boot fails to load requires external signed UMS9632 FDL1/FDL2 no
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import hashlib
 import http.client
 import http.cookiejar
@@ -1601,8 +1603,19 @@ def _signed_image_cut_short(path: Path) -> bool:
         return True
     if trailer + 0x60 > len(data):
         return True
-    cert_size, cert_offset = struct.unpack_from("<QQ", data, trailer + 0x20)
-    return cert_offset + cert_size > len(data)
+    # The certificate and the two optional segments that dhtb_data_size() knows as well.
+    segments = (struct.unpack_from("<QQ", data, trailer + at) for at in (0x20, 0x30, 0x50))
+    return any(size and offset + size > len(data) for size, offset in segments)
+
+
+def _refuse_unencodable_path(path: Path) -> None:
+    try:
+        str(path).encode(SPD_PIPE_ENCODING)
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"工作目录的名字里有当前系统不支持的字符，刷机工具打不开：{path}。请换成纯英文的短路径，例如 D:\\F50Pro / "
+            "work directory name cannot be passed to spd_dump"
+        ) from exc
 
 
 def parse_partition_xml(xml_path: Path) -> dict[str, int]:
@@ -2098,13 +2111,7 @@ class SpdSession:
         else:
             refuse_unsupported_model_before_spd_dump(webui_host)
         self.work_dir = work_dir
-        try:
-            str(work_dir).encode(SPD_PIPE_ENCODING)
-        except UnicodeEncodeError as exc:
-            raise ValueError(
-                f"工作目录的名字里有当前系统不支持的字符，刷机工具打不开：{work_dir}。请换成纯英文的短路径，例如 D:\\F50Pro / "
-                "work directory name cannot be passed to spd_dump"
-            ) from exc
+        _refuse_unencodable_path(work_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         run_cwd = cwd or self.work_dir
         run_cwd.mkdir(parents=True, exist_ok=True)
@@ -2313,6 +2320,7 @@ class SpdSession:
         return hit
 
     def switch_dir(self, new_dir: Path) -> None:
+        _refuse_unencodable_path(new_dir)
         new_dir.mkdir(parents=True, exist_ok=True)
         self.cmd(["path", str(new_dir)], "save dir is", timeout=30)
         self.work_dir = new_dir
@@ -2422,13 +2430,20 @@ class SpdSession:
         if size <= 0 or offset < 0:
             raise ValueError(f"Invalid read_part_to_file range for {part}: offset={offset} size={size}")
         fname = f".{part}_{offset}_{size}.rtf.bin"
-        p = self._read_part_into(part, offset, size, fname, timeout=timeout)
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        dest_path.unlink(missing_ok=True)
         try:
-            os.replace(p, dest_path)
-        except OSError:
-            shutil.move(str(p), str(dest_path))
+            p = self._read_part_into(part, offset, size, fname, timeout=timeout)
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.unlink(missing_ok=True)
+            try:
+                replace_retrying(p, dest_path)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise  # copying up to 2 GiB on the same disk would need the space twice
+                shutil.move(str(p), str(dest_path))
+        except BaseException:
+            with contextlib.suppress(OSError):
+                self.safe_unlink(fname)
+            raise
         return dest_path
 
     def safe_unlink(self, fname: str) -> None:
@@ -2667,6 +2682,7 @@ def run_brom_backup(
             "Live BROM backup enters SPRD4:AutoD (optional WebUI REBOOT_DEVICE) and issues 'reset'; "
             "pass authorize_device_reboot=True / --authorize-device-reboot (or --verify-only for offline check)."
         )
+    _refuse_unencodable_path(output_dir)
     refuse_unsupported_model_before_spd_dump(webui_host)
     _ensure_clean_backup_dir(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)

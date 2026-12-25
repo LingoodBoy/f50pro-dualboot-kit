@@ -1278,7 +1278,7 @@ def test_v124_round3_reconcile_ext4_dirty_atomic_staging_and_resume(
         execute_flash(out_t / "flash_plan.json", tools_dir=tools_t, execute=True)
     sess_fail_pre.close.assert_called_once_with(reboot=False)
 
-    # 5. kit.run_auto --resume accepts pending_reset checkpoint when OpenWrt TCP:22 is alive
+    # 5. kit.run_auto --resume accepts a pending_reset checkpoint
     work_res = tmp_path / "r3_resume_ws"
     res_dir = work_res / "build"
     res_bdir = tmp_path / "r3_resume_bdir"
@@ -1295,12 +1295,9 @@ def test_v124_round3_reconcile_ext4_dirty_atomic_staging_and_resume(
     }
     common.write_json(res_dir / "flash-run" / "flash_result.json", ckpt)
     common.write_json(res_dir / "flash-run" / "flash_state.json", ckpt)
-    fake_sock = MagicMock()
-    fake_sock.__enter__.return_value = fake_sock
     with (
         patch("kit.fetch_and_extract", return_value={"status": "ok"}),
         patch("kit.run_preflight", return_value={"ready": True, "blocking_reasons": [], "host_routes": {"usb_default_route_leak": False}}),
-        patch("kit.socket.create_connection", return_value=fake_sock),
         patch("kit.execute_flash", side_effect=AssertionError("Must not re-flash on valid pending_reset resume")),
         patch("kit.provision_openwrt", return_value={"status": "OPENWRT_PROVISIONED"}),
         patch("kit.verify_environment", return_value={"overall_status": "PASS"}),
@@ -1321,8 +1318,7 @@ def test_v124_round3_reconcile_ext4_dirty_atomic_staging_and_resume(
             ])
         )
     assert r_resumed["flash"]["resumed_from_verified_flash"] is True
-    assert r_resumed["flash"]["reset_sent"] is True
-    assert r_resumed["flash"]["reset_stage"] == "confirmed_live_boot"
+    assert r_resumed["flash"]["reset_sent"] is False and r_resumed["device_rebooted"] is False
 
     # 6. Staging disk-space & link/reparse ancestry preflight
     with (

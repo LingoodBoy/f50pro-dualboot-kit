@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -205,6 +206,20 @@ def test_a_finished_flash_settles_an_older_boot_flag_record(synthetic_env: dict[
         assert json.loads((out / name).read_text(encoding="utf-8")) == {"password": "kept"}, "the new system has a new key"
 
 
+def test_an_unsafe_boot_flag_is_refused_before_the_first_write(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """agy review 5 P2-5: with --allow-dirty-target it was refused only after every partition had been replaced."""
+    out = tmp_path / "s" / "build"
+    plan_path, _done = _flash(synthetic_env, out, PROFILE_2)
+    dev = Device(synthetic_env["backup_dir"])
+    misc, at = bytearray(dev.parts["misc"]), common.MISC_BC_OFFSET
+    misc[at + 12] &= 0x0F  # slot a: no tries left and never marked successful
+    struct.pack_into("<I", misc, at + 28, zlib.crc32(bytes(misc[at : at + 28])))
+    dev.parts["misc"] = bytes(misc)
+    with pytest.raises(RuntimeError, match="missing bootable Android fallback"):
+        _run_flash(plan_path, FlashSession(dev, out), allow_dirty_target=True)
+    assert dev.writes == [] and _state(out, "flash-run", "flash_state.json")["device_mutated"] is False
+
+
 # ---------------------------------------------------------------- picking up where a run stopped
 
 
@@ -260,18 +275,94 @@ def test_a_new_preview_keeps_the_plan_that_was_flashed(
     assert report["already_flashed"] is False and report["build"]["plan_sha256"] != sha
 
 
-def test_a_device_seen_running_openwrt_stays_confirmed(
-    monkeypatch: pytest.MonkeyPatch, flashed: tuple[Path, str, list[str]]
+@pytest.mark.parametrize("stage", ["pending_reset", "failed"])
+def test_resume_goes_on_when_the_reset_was_not_confirmed(
+    monkeypatch: pytest.MonkeyPatch, flashed: tuple[Path, str, list[str]], capsys: pytest.CaptureFixture[str], stage: str
 ) -> None:
+    """agy review 5 P1-1: it silently flashed again, which deleted the record of the finished flash and then failed."""
     session, _sha, argv = flashed
     records = [session / "build" / "flash-run" / n for n in ("flash_state.json", "flash_result.json")]
     for rec in records:
-        write_json(rec, {**json.loads(rec.read_text(encoding="utf-8")), "reset_sent": False, "reset_stage": "pending_reset"})
-    _no_device(monkeypatch)
+        unsure = {"reset_sent": False, "reset_stage": stage, "close_warning": "spd_dump went away"}
+        write_json(rec, {**json.loads(rec.read_text(encoding="utf-8")), **unsure})
+    before = [rec.read_bytes() for rec in records]
+    done = _no_device(monkeypatch)
     monkeypatch.setattr(kit, "execute_flash", lambda *_a, **_k: pytest.fail("flashed again"))
-    monkeypatch.setattr(kit.socket, "create_connection", lambda *_a, **_k: open(os.devnull, "rb"))
     assert kit.main([*argv, "--resume", "--execute"]) == 0
-    assert all(json.loads(rec.read_text(encoding="utf-8"))["reset_sent"] is True for rec in records)
+    assert done == ["openwrt", "android"] and [rec.read_bytes() for rec in records] == before
+    assert "断电 5 秒以上" in capsys.readouterr().err
+
+
+def test_an_attempt_that_writes_nothing_keeps_the_record_of_the_finished_flash(
+    monkeypatch: pytest.MonkeyPatch, synthetic_env: dict[str, Path], flashed: tuple[Path, str, list[str]]
+) -> None:
+    """agy review 5 P1-2: a refused attempt had already deleted flash_result.json, and --resume was gone."""
+    session, sha, argv = flashed
+    out = session / "build"
+    records = [out / "flash-run" / n for n in ("flash_state.json", "flash_result.json")]
+    before = [rec.read_bytes() for rec in records]
+
+    dev = Device(synthetic_env["backup_dir"])  # as if it had been changed by hand
+    dev.parts["uboot_b"] = b"?" * len(dev.parts["uboot_b"])
+    with pytest.raises(RuntimeError, match="uboot_b differs"):
+        _run_flash(out / "flash_plan.json", FlashSession(dev, out))
+    report = json.loads((out / "flash-run" / "flash_failure_report.json").read_text(encoding="utf-8"))
+    assert report["device_mutated"] is False and [rec.read_bytes() for rec in records] == before
+
+    monkeypatch.setattr(fi, "resolve_tool", lambda *_a, **_k: Path("spd_dump"))
+    monkeypatch.setattr(fi, "open_sprd4_session", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("no device")))
+    with pytest.raises(RuntimeError, match="no device"):
+        fi.execute_flash(out / "flash_plan.json", execute=True)
+    assert dev.writes == [] and [rec.read_bytes() for rec in records] == before
+    assert reconcile_workspace_state(session)["status"] == "clean"
+
+    done = _no_device(monkeypatch)
+    assert kit.main([*argv, "--resume", "--expected-plan-sha256", sha, "--execute"]) == 0
+    assert done == ["openwrt", "android"]
+
+
+@pytest.mark.parametrize("used_up", [False, True])
+def test_writing_everything_again_does_not_replace_the_approved_plan(
+    monkeypatch: pytest.MonkeyPatch, flashed: tuple[Path, str, list[str]], used_up: bool
+) -> None:
+    """agy review 5 P2-2: the plan was built anew first and then refused for its new digest; "continue" was lost as well."""
+    session, sha, argv = flashed
+    out = session / "build"
+    token = json.loads((out / "flash_plan.json").read_text(encoding="utf-8"))["android_a_stage"]["rollback_token"]
+    if used_up:
+        (out / ".rollback_token_disarmed").write_text(token + "\n", encoding="utf-8")
+    _no_device(monkeypatch)
+    ran: list[str] = []
+    monkeypatch.setattr(kit, "build_profile", lambda **_k: pytest.fail("plan built again"))
+    monkeypatch.setattr(kit, "execute_flash", lambda *_a, **_k: ran.append("flash") or {"reset_sent": True})
+    if used_up:
+        with pytest.raises(ValueError, match="已经完整用过一次"):
+            kit.main([*argv, "--expected-plan-sha256", sha, "--execute"])
+    else:
+        assert kit.main([*argv, "--expected-plan-sha256", sha, "--execute"]) == 0
+    assert ran == ([] if used_up else ["flash"]) and sha256_file(out / "flash_plan.json") == sha
+
+
+@pytest.mark.parametrize("bad_token", [False, True])
+def test_profile_1_can_continue_too(
+    monkeypatch: pytest.MonkeyPatch, synthetic_env: dict[str, Path], tmp_path: Path, bad_token: bool
+) -> None:
+    """agy review 5 P2-1 and P2-3: its plan keeps the USB mode elsewhere; and it settles a half-written Android slot."""
+    session = tmp_path / "s"
+    plan_path, _done = _flash(synthetic_env, session / "build", PROFILE_1)
+    stage = session / "build" / "flash-run" / ANDROID_STAGE_STATE
+    stage.parent.mkdir(exist_ok=True)
+    stage.write_text("null" if bad_token else '{"status": "ANDROID_STAGE_WRITING", "device_mutated": true}', encoding="utf-8")
+    _run_flash(plan_path, FlashSession(Device(synthetic_env["backup_dir"]), session / "build"))
+    assert json.loads(stage.read_text(encoding="utf-8"))["status"] == "ANDROID_STAGE_VERIFIED"
+    assert reconcile_workspace_state(session)["status"] == "clean"
+    done = _no_device(monkeypatch)
+    monkeypatch.setattr(kit, "execute_flash", lambda *_a, **_k: pytest.fail("flashed again"))
+    usb_mode = json.loads(plan_path.read_text(encoding="utf-8"))["magisk_runtime"]["usb_mode"]
+    argv = ["auto", "--profile", PROFILE_1, "--work-dir", str(session), "--backup-dir", str(synthetic_env["backup_dir"])]
+    argv += ["--tools-dir", str(synthetic_env["tools_dir"]), "--adb-pubkey", str(synthetic_env["adb_pubkey"])]
+    assert kit.main([*argv, "--usb-mode", usb_mode, "--reuse-backup", "--resume", "--execute"]) == 0
+    assert done == ["android"]
 
 
 @pytest.mark.parametrize("answer, sent", [(True, True), (False, False), (None, None)])
