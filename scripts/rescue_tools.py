@@ -52,6 +52,7 @@ from common import (
     keep_unfinished_partitions,
     parse_boot_control,
     read_json,
+    recorded_android_slot,
     refuse_unfinished_slot,
     resolve_tool,
     settle_boot_flag_records,
@@ -260,7 +261,16 @@ def classify_slot(
     vb_ok = bool(vendor_boot.get("valid_v4"))
 
     if boot_ok and int(boot.get("ramdisk_size") or 0) > 0 and vb_ok and vendor_boot.get("openwrt_marker"):
-        if fulldumpdb_ext4_valid:
+        if bool(init_boot.get("valid_v4")) and int(init_boot.get("ramdisk_size") or 0) >= MIN_ANDROID_INIT_BOOT_RAMDISK:
+            # The flash writes init_boot last: it was cut off before that, and perhaps on another computer.
+            rec.update(
+                detected_role="openwrt_init_boot_android",
+                reason=(
+                    f"_{slot} 有 OpenWrt 启动镜像，但 init_boot_{slot} 里还是安卓的启动文件，说明 OpenWrt 没有刷完，"
+                    "切入后无法开机，已禁止切入！请用原来的方案重新刷一次。"
+                ),
+            )
+        elif fulldumpdb_ext4_valid:
             rec.update(
                 os="openwrt",
                 bootable=True,
@@ -993,6 +1003,16 @@ def _rescue_execute_phase(
             f"Approved BCAB digest {exp_bcab[:16]}... is not a previewed rescue option for slot _{target_slot}; "
             "re-run the read-only preview."
         )
+    try:
+        same_mode = compute_rescue_bcab(target_slot, prev_slots, mode=mode)[1]["bcab_sha256"] == exp_bcab
+    except ValueError:
+        same_mode = False
+    if not same_mode:  # checked again on the device; found out here, it does not have to restart for nothing
+        want = approved[0].get("mode")
+        raise ValueError(
+            f"选中的修复方式和 --mode 不一致，这次没有操作设备。请加上 --mode {want} 再执行 / "
+            f"The approved rescue option needs --mode {want}, not --mode {mode}; the device was not touched."
+        )
     prev_identity = preview.get("unit_identity")
     if not isinstance(prev_identity, dict) or not prev_identity:
         raise RuntimeError(
@@ -1379,6 +1399,10 @@ def _assess_run(build_dir: Path, spec: tuple[str, str, str, str, frozenset[str]]
         evidence: dict[str, Any] | None = None
         if state is not None and not state.get("_unreadable") and _fresh(state_mtime):
             evidence, source = state, "state"
+        elif started is None and unresolved_write(run_dir / state_name) is not None:
+            # A damaged lock does not say when it began, and a report from an earlier attempt proves nothing here.
+            if not (state or {}).get("_unreadable"):
+                evidence, source = state, "state"
         elif fail is not None and not fail.get("_unreadable") and (_fresh(fail_mtime) or started is None):
             # Failure reports are archived by the GUI before every new attempt, so a present one belongs to this attempt.
             evidence, source = fail, "failure_report"
@@ -1495,10 +1519,7 @@ def _reconcile(
     locks_found = [f"{r['run']}/active_write_intent.json" for r in runs if r["lock_present"]]
     partial_runs = [r for r in runs if r["assessment"] == "partial_write_detected"]
     unfinished = sorted(set().union(*(unfinished_partitions(build_dir / spec[0]) for spec in specs if spec[1] == "flash")))
-    try:
-        android_slot = str(read_json(build_dir / "flash_plan.json").get("android_slot") or "a")
-    except (OSError, ValueError, AttributeError):
-        android_slot = "a"
+    android_slot = recorded_android_slot(build_dir)
     android_cut = bool(unfinished_in_slot(unfinished, android_slot, "android"))
     openwrt_cut = bool(unfinished_in_slot(unfinished, opposite_slot(android_slot), "openwrt"))
     if partial_runs:

@@ -19,6 +19,7 @@ from common import (
     build_slot_bcab_block,
     build_trial_bcab,
     decompress_lz4_legacy,
+    dhtb_data_size,
     encode_lz4_legacy_stored,
     encode_newc_cpio,
     parse_boot_control,
@@ -1339,8 +1340,9 @@ def test_v124_round3_reconcile_ext4_dirty_atomic_staging_and_resume(
         assert common.has_link_or_reparse_in_ancestry(Path("/tmp/work/file.bin"), check_fn=lambda p: p == Path("/tmp")) is False
 
 
+@pytest.mark.parametrize("trimmed", [False, True])
 def test_v124_round4_same_version_active_openwrt_reflash_no_skip(
-    synthetic_env: dict[str, Path], tmp_path: Path
+    synthetic_env: dict[str, Path], tmp_path: Path, trimmed: bool
 ) -> None:
     """Round-4 P1 fix: untouched same-version active OpenWrt (backup boot_b already holds MU300-PERSIST-BEGIN & fulldumpdb same UUID) MUST NOT false-reconcile on tries=2->2 or 2->1."""
     import json
@@ -1386,6 +1388,15 @@ def test_v124_round4_same_version_active_openwrt_reflash_no_skip(
     fdb_base[0x434:0x436] = struct.pack("<H", 0)
     fdb_base[0x468:0x478] = b"\x33" * 16
     (bdir_sv / "fulldumpdb").write_bytes(bytes(fdb_base))
+    full_tos = (bdir_sv / "trustos_b").read_bytes()
+    if trimmed:  # and everything else in _b is what this version writes, too
+        for op in pre_plan["operations"]:
+            if op["op"] != "wof" and op["partition"] not in ("boot_b", "fulldumpdb"):
+                (bdir_sv / op["partition"]).write_bytes(Path(op["file"]).read_bytes())
+        full_tos = (bdir_sv / "trustos_b").read_bytes()
+        kept = full_tos[: dhtb_data_size(full_tos)]
+        assert len(kept) < len(full_tos)
+        (bdir_sv / "trustos_b").write_bytes(kept)
     _rehash_backup(bdir_sv)
 
     out_sv = tmp_path / "r4_sv_out"
@@ -1417,6 +1428,8 @@ def test_v124_round4_same_version_active_openwrt_reflash_no_skip(
                 return bytes(cm[:sz])
             if p == "fulldumpdb":
                 return bytes(live_fdb_mounted[:sz])
+            if p == "trustos_b":
+                return full_tos[:sz]
             return (bdir_sv / p).read_bytes()[:sz]
 
         def _sv_cmd(args: list, _ok: str, cm=cur_misc, wmap=written, **_kw) -> str:

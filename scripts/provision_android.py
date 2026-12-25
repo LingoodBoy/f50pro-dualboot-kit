@@ -28,6 +28,7 @@ from common import (
     build_slot_bcab_block,
     compute_unit_identity_digest,
     is_interrupted_write,
+    normalize_sha256,
     opposite_slot,
     parse_boot_control,
     read_json,
@@ -946,6 +947,7 @@ def provision_android(
 ) -> dict[str, Any]:
     """Provision Magisk runtime, UFI-TOOLS, 5s return daemon (Profile 3), and verify cold reboot."""
     plan_raw = plan_path.read_bytes()
+    expected_plan_sha256 = normalize_sha256(expected_plan_sha256)
     if expected_plan_sha256 and sha256_bytes(plan_raw) != expected_plan_sha256:
         raise ValueError(
             f"Approved flash_plan.json SHA-256 mismatch in provision_android: {sha256_bytes(plan_raw)} != {expected_plan_sha256}"

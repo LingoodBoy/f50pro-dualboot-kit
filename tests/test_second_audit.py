@@ -45,8 +45,9 @@ from gui.diagnostics import diagnose_failure, sanitize_diagnostic_text
 from test_full_audit import _gui
 from test_full_audit_core import _no_device, flashed  # noqa: F401
 from test_full_audit_writes import PROFILE_1, PROFILE_2, FlashSession, _run_flash, android_stage  # noqa: F401
+from test_non_fresh_and_slots import _install_openwrt_slot_and_retarget_tools
 from test_interrupted_writes import PowerCut, _state
-from test_rescue_tools import _dual_boot_device, _execute, _factory_device, _pick, _preview
+from test_rescue_tools import FakeSess, _dual_boot_device, _execute, _factory_device, _pick, _preview
 from test_rollback_old_plan import PROFILE_3, Device, _flash
 
 
@@ -716,6 +717,236 @@ def test_the_tool_log_does_not_name_the_user(name: str) -> None:
 def test_a_folder_in_onedrive_is_explained(msg: str, code: str) -> None:
     """P2-4: OneDrive marks its folders the way Windows marks links, and the desktop may be one of them."""
     assert diagnose_failure(f"ValueError: {msg}")["code"] == code
+
+
+# ---------------------------------------------------------------- review 10: writing, rescue and the command line
+
+
+def _openwrt_active(env: dict[str, Path], out: Path) -> tuple[Path, Device]:
+    """A device that runs OpenWrt from _b, its backup, and the plan to write OpenWrt again."""
+    shutil.copy2(env["adb_pubkey"], env["tools_dir"].parent / "id_test_adb.pub")
+    _install_openwrt_slot_and_retarget_tools(env["backup_dir"], env["tools_dir"], android_slot="a", openwrt_slot="b")
+    bi.build_profile(backup_dir=env["backup_dir"], profile_id=PROFILE_2, out_dir=out, tools_dir=env["tools_dir"])
+    return out / "flash_plan.json", Device(env["backup_dir"])
+
+
+def test_a_half_written_openwrt_that_started_in_between_is_written_again(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """agy review 10 P2-5: after the power cut U-Boot starts OpenWrt, which changes the file system. The retry was refused."""
+    out = tmp_path / "s" / "build"
+    plan_path, dev = _openwrt_active(synthetic_env, out)
+    _cut(plan_path, dev, out, "fulldumpdb")
+    img = bytearray(dev.parts["fulldumpdb"])
+    end = next(o["size_bytes"] for o in json.loads(plan_path.read_text(encoding="utf-8"))["operations"] if o["partition"] == "fulldumpdb")
+    img[end - 512 : end] = b"written by OpenWrt".ljust(512, b"!")
+    dev.parts["fulldumpdb"] = bytes(img)
+
+    record = out / "flash-run" / "flash_state.json"
+    saved = record.read_bytes()
+    record.unlink()
+    with pytest.raises(RuntimeError, match="fulldumpdb differs from verified backup baseline"):
+        _run_flash(plan_path, FlashSession(dev, out))
+    assert dev.writes == [], "without a record of our own nobody knows whose data this is"
+
+    record.write_bytes(saved)
+    res = _run_flash(plan_path, FlashSession(dev, out))
+    assert res["status"] == "FLASH_AND_READBACK_VERIFIED" and unfinished_partitions(out / "flash-run") == set()
+    assert Path(res["pre_overwrite_snapshots"]["fulldumpdb"]["file"]).read_bytes() == bytes(img)
+
+
+def test_an_empty_dsp_partition_does_not_stay_unfinished(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """A plan leaves l_agdsp_b out when it is empty already. Its old record then blocked OpenWrt for good."""
+    out = tmp_path / "s" / "build"
+    plan_path, _done = _flash(synthetic_env, out, PROFILE_2)
+    write_json(out / "flash-run" / "unfinished_partitions.json", {"partitions": ["l_agdsp_b", "trustos_b"]})
+    _run_flash(plan_path, FlashSession(Device(synthetic_env["backup_dir"]), out))
+    assert unfinished_partitions(out / "flash-run") == set()
+
+
+@pytest.mark.parametrize("lock", ['{"operation": "auto_flash", "state": "interrupted"}', '{"operation": "au'])
+@pytest.mark.parametrize("state", ['{"status": "FLASH_WRITING", "device_mutated": true}', '{"status": "FLASH_WR'])
+def test_an_old_report_does_not_outweigh_the_record_of_a_write(tmp_path: Path, lock: str, state: str) -> None:
+    """agy review 10 P1-2: the lock did not say when it began, and a report from before that write was believed."""
+    run = tmp_path / "build" / "flash-run"
+    run.mkdir(parents=True)
+    write_json(run / "flash_failure_report.json", {"status": "FLASH_FAILED", "device_mutated": False})
+    (run / "active_write_intent.json").write_text(lock, encoding="utf-8")
+    (run / "flash_state.json").write_text(state, encoding="utf-8")
+    assert rt.reconcile_workspace_state(tmp_path)["status"] == "partial_write_detected"
+    (run / "flash_state.json").unlink()
+    assert rt.reconcile_workspace_state(tmp_path)["status"] == "safe_to_clear"
+
+
+def _build(env: dict[str, Path], out: Path, profile: str) -> None:
+    argv = ["build", "--backup-dir", str(env["backup_dir"]), "--out-dir", str(out), "--profile", profile]
+    assert kit.main([*argv, "--tools-dir", str(env["tools_dir"]), "--adb-pubkey", str(env["adb_pubkey"])]) == 0
+
+
+def test_a_new_plan_does_not_hide_what_the_old_one_was_writing(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """agy review 10 P1-3: with a damaged record only the plan said that the Android slot was being written."""
+    out = tmp_path / "s" / "build"
+    _flash(synthetic_env, out, PROFILE_1)
+    (out / "flash-run").mkdir(exist_ok=True)
+    (out / "flash-run" / "flash_state.json").write_text('{"status": "FLASH_WR', encoding="utf-8")
+    before = unfinished_partitions(out / "flash-run")
+    assert "init_boot_a" in before
+    _build(synthetic_env, out, PROFILE_2)
+    assert before <= unfinished_partitions(out / "flash-run")
+    _unlock(tmp_path / "s")
+    with pytest.raises(ValueError, match="Refusing to switch to Android"):
+        refuse_unfinished_slot(out, "a", "android")
+
+
+def _single_session(env: dict[str, Path], session: Path, profile: str) -> list[str]:
+    argv = ["auto", "--profile", profile, "--work-dir", str(session), "--backup-dir", str(env["backup_dir"]), "--execute"]
+    return [*argv, "--tools-dir", str(env["tools_dir"]), "--adb-pubkey", str(env["adb_pubkey"])]
+
+
+def test_another_profile_is_refused_before_the_device_is_touched(
+    monkeypatch: pytest.MonkeyPatch, synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """agy review 10 P1-3: backup, new plan, refusal, restart into the half-written slot - in that order."""
+    out = tmp_path / "s" / "build"
+    plan_path, _done = _flash(synthetic_env, out, PROFILE_1)
+    _cut(plan_path, Device(synthetic_env["backup_dir"]), out, "init_boot_a")
+    sha = sha256_file(plan_path)
+    _no_device(monkeypatch)
+    monkeypatch.setattr(kit, "run_brom_backup_session", lambda *_a, **_k: pytest.fail("device touched"))
+    with pytest.raises(ValueError, match="this profile does not repair it"):
+        kit.main(_single_session(synthetic_env, tmp_path / "s", PROFILE_2))
+    assert sha256_file(plan_path) == sha
+
+
+@pytest.mark.parametrize("half_written", [False, True])
+@pytest.mark.parametrize("fails_in", ["build_profile", "execute_flash"])
+def test_a_refusal_after_the_backup_does_not_start_a_half_written_system(
+    monkeypatch: pytest.MonkeyPatch, synthetic_env: dict[str, Path], tmp_path: Path, fails_in: str, half_written: bool
+) -> None:
+    out = tmp_path / "s" / "build"
+    if half_written:
+        write_json(out / "flash-run" / "unfinished_partitions.json", {"partitions": ["init_boot_a"]})
+    dev = Device(synthetic_env["backup_dir"])
+    sess = FlashSession(dev, out)
+    sess.proc = type("P", (), {"poll": lambda self: None})()  # type: ignore[attr-defined]
+    sess._closed = False  # type: ignore[attr-defined]
+    _no_device(monkeypatch)
+    monkeypatch.setattr(kit, "run_brom_backup_session", lambda *_a, **_k: ({}, sess))
+
+    def refuse(*_a: Any, **_k: Any) -> None:
+        raise ValueError("refused")
+
+    monkeypatch.setattr(kit, fails_in, refuse)
+    with pytest.raises(ValueError, match="refused"):
+        kit.main(_single_session(synthetic_env, tmp_path / "s", PROFILE_1))
+    assert sess.closed_reboot is not half_written
+
+
+def test_a_damaged_boot_flag_can_be_replaced_by_the_android_one(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """agy review 10 P2-4: --allow-unexpected-misc never got its turn."""
+    out = tmp_path / "s" / "build"
+    plan_path, dev = _flash(synthetic_env, out, PROFILE_2)
+    misc = bytearray(dev.parts["misc"])
+    misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = b"\xa5" * 32
+    dev.parts["misc"] = bytes(misc)
+
+    class Files(FlashSession):
+        def read_part(self, part: str, size: int, name: str) -> bytes:
+            data = super().read_part(part, size, name)
+            (self.work_dir / name).write_bytes(data)
+            return data
+
+        def safe_unlink(self, name: str) -> None:
+            (self.work_dir / name).unlink(missing_ok=True)
+
+    with pytest.raises(RuntimeError, match="--allow-unexpected-misc"):
+        fi.execute_rollback_a(plan_path, execute=True, active_session=Files(dev, out))
+    assert dev.writes == []
+    res = fi.execute_rollback_a(plan_path, execute=True, active_session=Files(dev, out), allow_unexpected_misc=True)
+    assert res["status"] == "ROLLBACK_A_VERIFIED" and res["live_misc_state"] == "unexpected"
+    assert Path(res["pre_overwrite_snapshots"]["misc"]["file"]).read_bytes() == bytes(misc)
+    assert parse_boot_control(dev.parts["misc"])["suffix"] == "_a"
+    assert not list((out / "rollback-run").glob("*.bin")), "nothing that was read stays behind"
+
+
+def test_identity_data_does_not_stay_on_disk_after_a_failed_read(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """agy review 10 P3-7: ztecfg holds numbers of the SIM and the device."""
+    out = tmp_path / "s" / "build"
+    plan_path, dev = _flash(synthetic_env, out, PROFILE_2)
+
+    class Broken(FlashSession):
+        def read_part(self, part: str, size: int, name: str) -> bytes:
+            (self.work_dir / name).write_bytes(b"x")
+            raise RuntimeError("short read")
+
+        def safe_unlink(self, name: str) -> None:
+            (self.work_dir / name).unlink(missing_ok=True)
+
+    with pytest.raises(RuntimeError, match="short read"):
+        _run_flash(plan_path, Broken(dev, out))
+    assert not list((out / "flash-run").glob("*probe*"))
+
+
+def test_an_openwrt_slot_with_the_android_ramdisk_is_not_offered(tmp_path: Path) -> None:
+    """agy review 10 P2-6: init_boot_b is written last, so a flash that was cut off on another PC leaves Android's there."""
+    dev = _dual_boot_device()
+    assert _preview(dev, tmp_path / "1")[0]["targets"][0]["slot"] == "b"
+    dev.images["init_boot_b"] = dev.images["init_boot_a"]
+    seen = _preview(dev, tmp_path / "2")[0]
+    assert {t["slot"] for t in seen["targets"]} == {"a"} and "init_boot_b" in seen["slots"]["b"]["reason"]
+    dev.images["init_boot_b"] = bytes(4096)
+    assert "b" in {t["slot"] for t in _preview(dev, tmp_path / "3")[0]["targets"]}, "other tools may leave it empty"
+
+
+def test_the_wrong_rescue_mode_is_noticed_before_the_device_restarts(tmp_path: Path) -> None:
+    """agy review 10 P3-8."""
+    dev = _dual_boot_device()
+    seen = _preview(dev, tmp_path)[0]
+    want = _pick(seen, "a", "trial")
+    dev.reads.clear()
+    with pytest.raises(ValueError, match="--mode trial"):
+        rt.execute_rescue_slot(
+            tmp_path, target="a", mode="auto", execute=True, expected_preview_sha256=seen["preview_sha256"],
+            expected_bcab_sha256=want["bcab_sha256"], active_session=FakeSess(dev),
+        )  # fmt: skip
+    assert dev.reads == [] and not (tmp_path / "rescue-run" / "rescue_state.json").exists()
+
+
+def test_a_digest_may_be_pasted_as_windows_prints_it(
+    monkeypatch: pytest.MonkeyPatch, flashed: tuple[Path, str, list[str]]  # noqa: F811
+) -> None:
+    """agy review 10 P3-9: Get-FileHash prints capital letters."""
+    session, sha, argv = flashed
+    plan_path = session / "build" / "flash_plan.json"
+    pasted = f" {sha.upper()} "
+    done = _no_device(monkeypatch)
+    assert kit.main([*argv, "--resume", "--expected-plan-sha256", pasted, "--execute"]) == 0
+    assert done == ["openwrt", "android"]
+    assert fi.execute_flash(plan_path, expected_plan_sha256=pasted)["dry_run"] is True
+    assert kit.main(["flash", "--plan", str(plan_path), "--expected-plan-sha256", pasted]) == 0
+    with pytest.raises(ValueError, match="mismatch"):
+        fi.execute_flash(plan_path, expected_plan_sha256="0" * 64)
+
+
+@pytest.mark.parametrize("cmd", [["backup", "--output-dir", "b"], ["flash", "--plan", "p"], ["rollback-a", "--plan", "p"]])
+def test_every_command_that_restarts_openwrt_takes_its_password(cmd: list[str], tmp_path: Path) -> None:
+    """agy review 10 P3-10: in a new directory there is no saved password, and it could not be given either."""
+    saved = tmp_path / "openwrt-credentials.json"
+    write_json(saved, {"host": "192.168.77.1", "password": "from-the-file"})
+    args = kit.build_parser().parse_args([*cmd, "--root-password", "typed"])
+    assert kit._saved_openwrt_auth(args, tmp_path / "none").password == "typed"
+    args = kit.build_parser().parse_args([*cmd, "--credentials-file", str(saved), "--ssh-host-key-sha256", "ab" * 32])
+    auth = kit._saved_openwrt_auth(args, tmp_path / "none")
+    assert auth.password == "from-the-file" and auth.ssh_host_key_sha256 == "ab" * 32
+
+
+def test_the_advice_knows_the_android_slot_without_the_plan(tmp_path: Path) -> None:
+    """agy review 10 P3-11."""
+    build = tmp_path / "build"
+    write_json(build / "hardware_facts.json", {"android_slot": "b"})
+    write_json(
+        build / "flash-run" / "flash_state.json",
+        {"status": "FLASH_WRITING", "device_mutated": True, "pending_partitions": ["trustos_b", "init_boot_b"]},
+    )
+    assert rt.reconcile_workspace_state(tmp_path)["alternative_fault_scenarios"] == [], "Android in _b is the half-written one"
 
 
 # ---------------------------------------------------------------- the window

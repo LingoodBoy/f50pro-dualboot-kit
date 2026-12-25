@@ -916,6 +916,11 @@ def read_verified_asset_bytes(path: Path, *, allow_unauthenticated_external: boo
     return path.read_bytes()
 
 
+def normalize_sha256(digest: str | None) -> str | None:
+    """As it was pasted: Get-FileHash and certutil print capital letters."""
+    return str(digest or "").strip().lower() or None
+
+
 def read_verified_json(path: Path) -> Any:
     return json.loads(read_verified_asset_bytes(path, allow_unauthenticated_external=False).decode("utf-8"))
 
@@ -984,6 +989,18 @@ def unfinished_in_slot(names: Iterable[str], slot: str, os_name: str) -> list[st
     return sorted(n for n in names if n.endswith(f"_{slot}") or n == shared)
 
 
+def recorded_android_slot(out_dir: Path) -> str:
+    """Which slot holds Android, from the plan or else from the check of the backup it is made from."""
+    for name in ("flash_plan.json", "hardware_facts.json"):
+        try:
+            slot = read_json(out_dir / name)["android_slot"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if slot in ("a", "b"):
+            return str(slot)
+    return "a"
+
+
 def settle_unfinished_partitions(run_dir: Path, done: Iterable[str]) -> None:
     """These partitions were just read back and hold what was planned."""
     kept = _kept_unfinished_partitions(run_dir)
@@ -993,7 +1010,7 @@ def settle_unfinished_partitions(run_dir: Path, done: Iterable[str]) -> None:
 
 
 def keep_unfinished_partitions(run_dir: Path) -> None:
-    """Call before the records of a cut-off write are archived."""
+    """Call before the records of a cut-off write are archived, or the plan that says what was being written is replaced."""
     names = unfinished_partitions(run_dir)
     if names:
         write_json(run_dir / UNFINISHED_PARTITIONS, {"partitions": sorted(names)})

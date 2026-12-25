@@ -63,6 +63,7 @@ from common import (
     hash_identity_partition_bytes,
     is_interrupted_write,
     is_link_or_reparse,
+    normalize_sha256,
     opposite_slot,
     parse_avb_footer,
     parse_boot_control,
@@ -70,6 +71,7 @@ from common import (
     refuse_unfinished_slot,
     parse_newc_cpio,
     read_json,
+    recorded_android_slot,
     repack_boot_v4_with_avb,
     repack_vendor_boot_v4,
     resolve_tool,
@@ -1142,8 +1144,10 @@ def _verify_live_target_identity(
     for pname, spec in sorted(unit_specs.items()):
         sz = int(spec["size_bytes"])
         probe_name = f"_{pname}_id_probe.bin"
-        raw = sess.read_part(pname, sz, probe_name)
-        sess.safe_unlink(probe_name)
+        try:
+            raw = sess.read_part(pname, sz, probe_name)
+        finally:
+            sess.safe_unlink(probe_name)  # numbers of the SIM and the device: not even a failed read leaves them behind
         digest, _ = hash_identity_partition_bytes(
             pname, raw, volatile_mask=spec.get("volatile_mask"), auto_detect=False
         )
@@ -1171,8 +1175,10 @@ def _verify_live_target_identity(
         raise RuntimeError(f"Flash plan missing mandatory firmware_build.{vb_part}_sha256 verification digest")
     vb_sz = (Path(plan["backup_dir"]) / vb_part).stat().st_size
     probe_fn = f"_{vb_part}_id_probe.bin"
-    vb_raw = sess.read_part(vb_part, vb_sz, probe_fn)
-    sess.safe_unlink(probe_fn)
+    try:
+        vb_raw = sess.read_part(vb_part, vb_sz, probe_fn)
+    finally:
+        sess.safe_unlink(probe_fn)
     if sha256_bytes(vb_raw) != expected_vb_sha:
         raise RuntimeError(f"Target {vb_part} firmware build digest mismatch against backup/plan")
 
@@ -1217,6 +1223,7 @@ def execute_flash(
         raise ValueError(f"Refusing symlink/reparse flash_plan.json: {plan_path}")
     plan_raw = plan_path.read_bytes()
     plan_sha256 = sha256_bytes(plan_raw)
+    expected_plan_sha256 = normalize_sha256(expected_plan_sha256)
     plan: Any = None
     parse_exc: Exception | None = None
     try:
@@ -1612,7 +1619,10 @@ def execute_flash(
                         pre_read_cache[_op_key(op_probe)] = raw_probe
                         probe_sha = sha256_bytes(raw_probe)
                         if probe_sha == op_probe["sha256"]:
-                            if op_probe.get("expected_before_sha256") and probe_sha != op_probe["expected_before_sha256"]:
+                            # Only as much as the backup holds: spd_dump saves signed images without their padding.
+                            before_len = int(op_probe.get("expected_before_size_bytes") or sz_probe)
+                            before_sha = sha256_bytes(raw_probe[:before_len])
+                            if op_probe.get("expected_before_sha256") and before_sha != op_probe["expected_before_sha256"]:
                                 any_target_proven = True
                             continue
                         if p_probe == f"boot_{openwrt_slot}":
@@ -1821,6 +1831,15 @@ def execute_flash(
                             # Power or cable lost in the middle of this very write: finish it.
                             with (backup_dir / part).open("rb") as bfh:
                                 resumed_write = is_interrupted_write(existing, fpath.read_bytes(), bfh.read(len(existing)))
+                            if not resumed_write and is_ow_active_plan and part in half_written:
+                                # Our own record says that it was never finished, and the half-written OpenWrt may have
+                                # started since and changed it. Nobody can use what is there; it is saved all the same.
+                                resumed_write = True
+                                failed_stage = f"snapshot_pre_overwrite:{part}"
+                                if part == "fulldumpdb":
+                                    need_fulldump_snapshot = True
+                                else:
+                                    pre_overwrite_snapshots[part] = _capture_exclusive_pre_overwrite_snapshot(run_dir, part, existing)
                         if not rw_ext4_expected and not boot_log_expected and not resumed_write:
                             raise RuntimeError(
                                 f"Live partition {part} differs from verified backup baseline before write "
@@ -1989,7 +2008,9 @@ def execute_flash(
             failed_stage = "completed"
             if any(o["partition"] == "misc" and int(o.get("offset", 0)) == MISC_BC_OFFSET for o in wof_ops):
                 settle_boot_flag_records(run_dir)
-            settle_unfinished_partitions(run_dir, [o["partition"] for o in w_ops])
+            # l_agdsp of the OpenWrt slot is left out of a plan when it is empty already, which was checked above.
+            dsp_done = [f"l_agdsp_{openwrt_slot}"] if prof_cfg["openwrt"] else []
+            settle_unfinished_partitions(run_dir, [*(o["partition"] for o in w_ops), *dsp_done])
             if not prof_cfg["openwrt"]:  # profile 1 has just rewritten the whole Android slot
                 _settle_android_stage(run_dir, sorted(o["partition"] for o in w_ops))
         except Exception as exc:
@@ -2153,6 +2174,20 @@ def _plan_unit(plan: dict[str, Any]) -> str | None:
     return (plan.get("device_identity") or {}).get("unit_identity_sha256")
 
 
+def refuse_profile_over_interrupted_write(out_dir: Path, profile: str, *, allow_dirty_target: bool = False) -> None:
+    """The same refusal as in execute_flash, before a run without a plan reboots the device to make a new backup."""
+    run_dir = out_dir / "flash-run"
+    earlier = unresolved_write(run_dir / "flash_state.json")
+    if earlier:
+        earlier.pop("unit_identity_sha256", None)  # which device it is shows only once there is a backup
+    _refuse_plan_that_hides_an_interrupted_write(
+        {"profile": profile, "android_slot": recorded_android_slot(out_dir)},
+        earlier,
+        unfinished_partitions(run_dir),
+        allow_dirty_target=allow_dirty_target,
+    )
+
+
 def _refuse_plan_that_hides_an_interrupted_write(
     plan: dict[str, Any], earlier: dict[str, Any] | None, half_written: set[str], *, allow_dirty_target: bool = False
 ) -> None:
@@ -2253,6 +2288,8 @@ def execute_rollback_a(
         raise ValueError(f"Refusing symlink/reparse flash_plan.json: {plan_path}")
     plan_raw = plan_path.read_bytes()
     plan_sha256 = sha256_bytes(plan_raw)
+    expected_plan_sha256 = normalize_sha256(expected_plan_sha256)
+    expected_rollback_sha256 = normalize_sha256(expected_rollback_sha256)
     if expected_plan_sha256 and plan_sha256 != expected_plan_sha256:
         raise ValueError(
             f"Approved rollback flash_plan.json SHA-256 mismatch: {plan_sha256} != {expected_plan_sha256}"
@@ -2437,7 +2474,11 @@ def execute_rollback_a(
 
             failed_stage = "pre_read:misc"
             before_full = sess.read_part("misc", len(stock_misc), "misc_before.bin")
-            live_bcab = parse_boot_control(before_full)
+            sess.safe_unlink("misc_before.bin")
+            try:
+                live_bcab = parse_boot_control(before_full)
+            except ValueError as exc:  # damaged: like every other unexpected state, --allow-unexpected-misc replaces it
+                live_bcab = {"suffix": f"damaged: {exc}"}
             live_slice = before_full[2048:2080]
             live_misc_state = "unexpected"
             if live_slice == rb_data:
@@ -2613,7 +2654,7 @@ def main() -> int:
     args = parser.parse_args()
     apply_model_confirmation(args.confirm_mu3356)
     p = args.plan if args.plan.is_absolute() else (REPO_ROOT / args.plan)
-    exp_fl_sha = str(args.expected_plan_sha256 or "").strip()
+    exp_fl_sha = normalize_sha256(args.expected_plan_sha256)
     if args.execute and not exp_fl_sha:
         raise ValueError("Live `flash_images.py --execute` requires `--expected-plan-sha256` from an approved dry-run preview.")
     res = execute_flash(
@@ -2629,7 +2670,7 @@ def main() -> int:
         confirm_weak_identity=args.confirm_weak_identity,
         allow_dirty_target=args.allow_dirty_target,
         board_id=args.board_id,
-        expected_plan_sha256=exp_fl_sha or None,
+        expected_plan_sha256=exp_fl_sha,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 1 if args.execute and res.get("reset_sent") is not True else 0

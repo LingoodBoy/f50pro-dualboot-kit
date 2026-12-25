@@ -30,11 +30,16 @@ from common import (
     AuthContext,
     detect_host_platform,
     heartbeat_scope,
+    normalize_sha256,
+    parse_boot_control,
     read_json,
     read_verified_json,
+    recorded_android_slot,
     resolve_auth_context,
     resolve_tool,
     session_heartbeat,
+    unfinished_in_slot,
+    unfinished_partitions,
     write_json,
 )
 from fetch_assets import (
@@ -47,6 +52,7 @@ from flash_images import (
     _acquire_workspace_locks,
     execute_flash,
     execute_rollback_a,
+    refuse_profile_over_interrupted_write,
     restore_flash_result,
     validate_plan_safety,
 )
@@ -541,6 +547,19 @@ def _finished_flash(run_dir: Path) -> dict[str, Any]:
     return {**rec, "resumed_from_verified_flash": True}
 
 
+def _would_start_half_written(out_dir: Path, backup_dir: Path) -> bool:
+    """Would the device boot a slot that an earlier write left incomplete? Judged from the backup that was just made."""
+    unfinished = unfinished_partitions(out_dir / "flash-run")
+    if not unfinished:
+        return False
+    try:
+        active = str(parse_boot_control((backup_dir / "misc").read_bytes())["suffix"]).lstrip("_")
+    except (OSError, ValueError):
+        return True  # cannot tell: then the user decides when it is powered on again
+    os_name = "android" if active == recorded_android_slot(out_dir) else "openwrt"
+    return bool(unfinished_in_slot(unfinished, active, os_name))
+
+
 def _saved_openwrt_auth(args: argparse.Namespace, *dirs: Path) -> AuthContext:
     """The password this kit set on the device: without it, a set-up OpenWrt cannot be rebooted into download mode."""
     cred = _rel(args.credentials_file) if getattr(args, "credentials_file", None) else None
@@ -645,7 +664,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         host=args.openwrt_host,
         ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None) or _saved_host_key(hk_file),
     )
-    expected_plan_sha = getattr(args, "expected_plan_sha256", None)
+    expected_plan_sha = normalize_sha256(getattr(args, "expected_plan_sha256", None))
 
     if args.reuse_backup:
         steps["brom_session_mode"] = "reused_backup"
@@ -726,6 +745,9 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                 expected_plan_sha256=plan_sha,
             )
     else:
+        refuse_profile_over_interrupted_write(
+            out_dir, args.profile, allow_dirty_target=bool(getattr(args, "allow_dirty_target", False))
+        )
         steps["brom_session_mode"] = "single_session_no_mid_reboot"
         backup_rep, brom_sess = run_brom_backup_session(
             backup_dir,
@@ -780,13 +802,22 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                 expected_plan_sha256=plan_sha,
             )
         except BaseException:  # Ctrl+C as well: do not leave the device in download mode
-            if not entered_flash:
-                brom_sess.close(reboot=True)
-            else:
+            restart = True
+            if entered_flash:
                 poll_fn = getattr(getattr(brom_sess, "proc", None), "poll", None)
-                if callable(poll_fn) and poll_fn() is None:
-                    # execute_flash closes the session itself once it has used it; still open means it refused before.
-                    brom_sess.close(reboot=not getattr(brom_sess, "_closed", True))
+                if not callable(poll_fn) or poll_fn() is not None:
+                    raise
+                # execute_flash closes the session itself once it has used it; still open means it refused before.
+                restart = not getattr(brom_sess, "_closed", True)
+            if restart and _would_start_half_written(out_dir, backup_dir):
+                restart = False
+                print(
+                    "[WARN] 没有让设备重启：它要启动的系统上次没有写完整。请先解决上面的错误，再用原来的方案重新刷完 / "
+                    "Not restarted: the system it would boot is still half written.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            brom_sess.close(reboot=restart)
             raise
 
     steps["device_mutated"] = bool(steps["flash"].get("device_mutated", True))
@@ -888,6 +919,13 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
     return steps
 
 
+def _add_openwrt_login(p: argparse.ArgumentParser) -> None:
+    """To restart a device that runs OpenWrt into download mode; in a new directory there is no saved password."""
+    p.add_argument("--root-password")
+    p.add_argument("--credentials-file", type=Path, help="openwrt-credentials.json of the session that set up this OpenWrt")
+    p.add_argument("--ssh-host-key-sha256", help="Pinned SSH server host key SHA-256 hex digest")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kit.py", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -919,6 +957,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bak.add_argument("--webui-password")
     p_bak.add_argument("--webui-host", default="auto")
     p_bak.add_argument("--openwrt-host", default="192.168.77.1")
+    _add_openwrt_login(p_bak)
     p_bak.add_argument("--adb-serial")
     p_bak.add_argument("--spd-mode", default="auto", choices=["auto", "direct", "sudo", "su", "termux-usb"])
     p_bak.add_argument("--usb-dev")
@@ -969,6 +1008,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl.add_argument("--webui-password")
     p_fl.add_argument("--webui-host", default="auto")
     p_fl.add_argument("--openwrt-host", default="192.168.77.1")
+    _add_openwrt_login(p_fl)
     p_fl.add_argument("--adb-serial")
     p_fl.add_argument("--spd-mode", default="auto", choices=["auto", "direct", "sudo", "su", "termux-usb"])
     p_fl.add_argument("--usb-dev")
@@ -983,6 +1023,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--webui-password")
     p_rb.add_argument("--webui-host", default="auto")
     p_rb.add_argument("--openwrt-host", default="192.168.77.1")
+    _add_openwrt_login(p_rb)
     p_rb.add_argument("--adb-serial")
     p_rb.add_argument("--spd-mode", default="auto", choices=["auto", "direct", "sudo", "su", "termux-usb"])
     p_rb.add_argument("--usb-dev")
@@ -1261,7 +1302,7 @@ def main(argv: list[str] | None = None) -> int:
             )
     elif cmd == "flash":
         plan_p = _rel(args.plan)
-        exp_fl_sha = str(getattr(args, "expected_plan_sha256", None) or "").strip()
+        exp_fl_sha = normalize_sha256(getattr(args, "expected_plan_sha256", None))
         if args.execute and not exp_fl_sha:
             raise ValueError(
                 "`kit.py flash --execute` requires `--expected-plan-sha256` from an approved offline dry-run preview."
@@ -1288,7 +1329,7 @@ def main(argv: list[str] | None = None) -> int:
             spd_mode=args.spd_mode,
             usb_dev=args.usb_dev,
             allow_dirty_target=bool(getattr(args, "allow_dirty_target", False)),
-            expected_plan_sha256=exp_fl_sha or None,
+            expected_plan_sha256=exp_fl_sha,
         )
         if args.execute and out.get("reset_sent") is not True:
             exit_code = 1
@@ -1396,7 +1437,7 @@ def main(argv: list[str] | None = None) -> int:
             ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None),
         )
     elif cmd == "provision-android":
-        exp_pa_sha = str(getattr(args, "expected_plan_sha256", None) or "").strip()
+        exp_pa_sha = normalize_sha256(getattr(args, "expected_plan_sha256", None))
         if not exp_pa_sha:
             raise ValueError(
                 "`kit.py provision-android` requires `--expected-plan-sha256` from an approved offline dry-run preview."

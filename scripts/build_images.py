@@ -37,6 +37,7 @@ from common import (
     encode_newc_cpio,
     file_is_all_zero,
     is_link_or_reparse,
+    keep_unfinished_partitions,
     opposite_slot,
     parse_avb_footer,
     parse_boot_control,
@@ -1999,6 +2000,7 @@ def build_profile(
         "android_a_stage": android_stage,
         "magisk_runtime": magisk_runtime,
     }
+    keep_unfinished_partitions(out_dir / "flash-run")  # with a damaged record, only the old plan says what was being written
     write_json(out_dir / "flash_plan.json", plan)
     return plan
 
