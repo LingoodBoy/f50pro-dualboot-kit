@@ -19,7 +19,7 @@ import tempfile
 import time
 import zlib
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 def _match_verified_root_rel_lexical(path: Path, root: Path) -> str:
     """Match path strictly inside root lexically (immune to post-auth symlink redirection), preserving suffix case."""
@@ -90,6 +90,9 @@ ANDROID_STAGE_STATE = "android_stage_state.json"
 ANDROID_SLOT_WRITTEN = ("ANDROID_STAGE_VERIFIED", "ANDROID_BOOT_FLAG_WRITING")
 # The running OpenWrt rewrites its own 32 bytes at misc+2048 while it is being set up.
 OPENWRT_BOOT_FLAG_STATE = "openwrt_boot_flag_state.json"
+# What a cut-off write left half done. Unlocking archives the records about it but repairs nothing, so this list stays
+# until a later write has finished those partitions.
+UNFINISHED_PARTITIONS = "unfinished_partitions.json"
 
 BSP_SYNC_BASE_PARTITIONS: tuple[str, ...] = (
     "uboot",
@@ -918,19 +921,89 @@ def read_json(path: Path) -> Any:
     return json.loads(read_verified_asset_bytes(path, allow_unauthenticated_external=True).decode("utf-8"))
 
 
-def refuse_interrupted_android_stage(out_dir: Path) -> None:
-    """Switching to an Android slot that was only partly written leaves a device that cannot boot."""
-    for base in (out_dir, out_dir / "build"):  # rescue-slot --work-dir takes the session directory as well
+def _kept_unfinished_partitions(run_dir: Path) -> set[str]:
+    try:
+        return {str(p) for p in read_json(run_dir / UNFINISHED_PARTITIONS)["partitions"]}
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"fulldumpdb", "android"}  # damaged: either slot may be the one
+
+
+def unfinished_partitions(run_dir: Path) -> set[str]:
+    """Partitions that a cut-off write may have left half done and that nothing has finished since.
+
+    ``fulldumpdb`` belongs to the slot that holds OpenWrt. ``android`` stands for the Android slot when a damaged record
+    does not say which of its partitions were being written.
+    """
+    names = _kept_unfinished_partitions(run_dir)
+    earlier = unresolved_write(run_dir / "flash_state.json")
+    if earlier is None and not any((run_dir / n).exists() for n in ("flash_state.json", "flash_result.json")):
+        # v1.4.0 left nothing but the lock of the GUI behind when the power went in the middle of a write.
         try:
-            record = read_json(base / "flash-run" / ANDROID_STAGE_STATE)
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
-            record = None
+            earlier = {} if read_json(run_dir / "active_write_intent.json").get("state") == "in_progress" else None
+        except (OSError, ValueError, AttributeError):
+            pass
+    if earlier is not None:
+        pending = earlier.get("pending_operations", earlier.get("pending_partitions"))
+        if pending is None:
+            try:
+                pending = read_json(run_dir.parent / "flash_plan.json")["operations"]
+            except (OSError, ValueError, KeyError, TypeError):
+                pending = ["fulldumpdb", "android"]
+        names |= {str(p.get("partition") if isinstance(p, dict) else p) for p in pending}
+    try:
+        record = read_json(run_dir / ANDROID_STAGE_STATE)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        names.add("android")
+    else:
         if not isinstance(record, dict) or record.get("status") not in ANDROID_SLOT_WRITTEN:
+            names |= set((record.get("pending_partitions") if isinstance(record, dict) else None) or ["android"])
+    return {n for n in names if n.split("+")[0] != "misc"}  # the boot flag is not part of either system
+
+
+def unfinished_in_slot(names: Iterable[str], slot: str, os_name: str) -> list[str]:
+    shared = {"openwrt": "fulldumpdb", "android": "android"}.get(os_name)
+    return sorted(n for n in names if n.endswith(f"_{slot}") or n == shared)
+
+
+def settle_unfinished_partitions(run_dir: Path, done: Iterable[str]) -> None:
+    """These partitions were just read back and hold what was planned."""
+    kept = _kept_unfinished_partitions(run_dir)
+    left = kept - set(done)
+    if left != kept:
+        write_json(run_dir / UNFINISHED_PARTITIONS, {"partitions": sorted(left)})
+
+
+def keep_unfinished_partitions(run_dir: Path) -> None:
+    """Call before the records of a cut-off write are archived."""
+    names = unfinished_partitions(run_dir)
+    if names:
+        write_json(run_dir / UNFINISHED_PARTITIONS, {"partitions": sorted(names)})
+
+
+def unfinished_slot_reason(names: Iterable[str], slot: str, os_name: str) -> str | None:
+    parts = unfinished_in_slot(names, slot, os_name)
+    if not parts:
+        return None
+    listed = "、".join(p for p in parts if p != "android")
+    return (
+        f"上次写入 _{slot} 槽的{'安卓' if os_name == 'android' else ' OpenWrt '}时中断，没有写完整"
+        f"{f'（{listed}）' if listed else ''}，启动它可能再也开不了机。用原来的方案重新刷一次，补写完整后会自动解除"
+    )
+
+
+def refuse_unfinished_slot(out_dir: Path, slot: str, os_name: str) -> None:
+    """A slot that was only partly written must not be booted, nor be what U-Boot falls back to."""
+    for base in (out_dir, out_dir / "build"):  # rescue-slot --work-dir takes the session directory as well
+        reason = unfinished_slot_reason(unfinished_partitions(base / "flash-run"), slot, os_name)
+        if reason:
+            name = "Android" if os_name == "android" else "OpenWrt"
             raise ValueError(
-                "拒绝切换到安卓：上次写入安卓槽时中断，安卓槽可能只写了一部分，切换后会无法开机。请先到「4. 刷到一半断电或断线」查看处理方法 / "
-                "Refusing to switch to Android: the last Android slot write was interrupted; run `kit.py reconcile-state` for the next step."
+                f"拒绝切换到{'安卓' if os_name == 'android' else ' OpenWrt'}：{reason}。具体做法请看「4. 刷到一半断电或断线」 / "
+                f"Refusing to switch to {name}: the last {name} slot write was interrupted; run `kit.py reconcile-state` for the next step."
             )
 
 
@@ -956,7 +1029,7 @@ def unresolved_write(state_path: Path) -> dict[str, Any] | None:
     if isinstance(state.get("earlier_interruption"), dict):
         return state["earlier_interruption"]
     keep = (
-        "status", "profile", "failed_stage", "error", "target_slot",
+        "status", "profile", "failed_stage", "error", "target_slot", "plan_sha256", "unit_identity_sha256",
         "completed_partitions", "verified_partitions", "pending_partitions", "pending_operations",
     )  # fmt: skip
     return {k: state[k] for k in keep if k in state}

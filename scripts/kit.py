@@ -13,7 +13,13 @@ import traceback
 from pathlib import Path
 from typing import Any, Iterator
 
-from brom_backup import run_brom_backup, run_brom_backup_session, verify_backup_dir
+from brom_backup import (
+    CONFIRM_MU3356_HELP,
+    apply_model_confirmation,
+    run_brom_backup,
+    run_brom_backup_session,
+    verify_backup_dir,
+)
 from build_images import build_profile
 from common import (
     DEFAULT_CACHE_DIR,
@@ -37,7 +43,13 @@ from fetch_assets import (
     interactive_select,
     list_available_packs,
 )
-from flash_images import _acquire_workspace_locks, execute_flash, execute_rollback_a, validate_plan_safety
+from flash_images import (
+    _acquire_workspace_locks,
+    execute_flash,
+    execute_rollback_a,
+    restore_flash_result,
+    validate_plan_safety,
+)
 from host_network import audit_default_routes
 from inspect_backup import inspect_backup_dir
 from provision_android import _detect_completed_slot_stage, provision_android
@@ -399,6 +411,13 @@ def _workspace_locked(out_dir: Path) -> Iterator[None]:
             lk.release()
 
 
+def _plan_digest(plan_path: Path) -> str:
+    """Take it under the lock that the plan was built or checked under: every later step has to use that very plan."""
+    from common import sha256_file
+
+    return sha256_file(plan_path)
+
+
 def _refuse_other_request(
     args: argparse.Namespace, plan: dict[str, Any], backup_dir: Path, *, fill_defaults: bool = False
 ) -> None:
@@ -427,6 +446,7 @@ def _refuse_other_request(
 
 
 def _check_flash_on_record(run_dir: Path, plan_sha: str) -> None:
+    restore_flash_result(run_dir)
     for name in ("flash_result.json", "flash_state.json"):
         rec = read_json(run_dir / name)
         if rec["status"] != "FLASH_AND_READBACK_VERIFIED" or rec["plan_sha256"] != plan_sha:
@@ -449,16 +469,18 @@ def _keep_unfinished_plan(args: argparse.Namespace, out_dir: Path, backup_dir: P
     except (OSError, ValueError, KeyError, TypeError):
         return
     try:
-        if read_json(out_dir.parent / "auto_execution_report.json")["flash"]["plan_sha256"] == plan_sha:
+        finished = read_json(out_dir.parent / "auto_execution_report.json")
+        if finished["flash"]["plan_sha256"] == plan_sha and finished["verify"]["overall_status"] == "PASS":
             return
     except (OSError, ValueError, KeyError, TypeError):
         pass
     try:
         _refuse_other_request(args, plan, backup_dir)
-    except (OSError, ValueError) as exc:
+        validate_plan_safety(plan)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ValueError(
-            "这个工作目录里的分区上次已经写好，但后面的步骤还没有做完。现在换选项就没法接着做了，所以原来的计划没有改动，"
-            f"也没有写入设备。原因：{exc}。要接着做，请改回上次的选项；要换方案，请换一个新的空目录，重新备份并生成预览 / "
+            "这个工作目录里的分区上次已经写好，但后面的步骤还没有做完。重新生成计划就没法接着做了，所以原来的计划没有改动，"
+            f"也没有写入设备。原因：{exc}。要接着做，请改回上次的选项、放回缺少的文件；要换方案，请换一个新的空目录，重新备份并生成预览 / "
             "the flashed plan was kept: use the options of the finished flash, or take a fresh backup into a new directory."
         ) from exc
 
@@ -674,15 +696,12 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                 usb_mode=args.usb_mode,
                 rollback_token=approved_rollback_token,
             )
-        if expected_plan_sha:
-            from common import sha256_file as _sha256_plan
-
-            actual_plan_sha = _sha256_plan(plan_path)
-            if actual_plan_sha != expected_plan_sha:
-                raise ValueError(
-                    f"Approved dry-run flash_plan.json SHA-256 mismatch: {actual_plan_sha} != {expected_plan_sha}. "
-                    "Re-run offline plan preview before executing."
-                )
+            plan_sha = _plan_digest(plan_path)
+        if expected_plan_sha and plan_sha != expected_plan_sha:
+            raise ValueError(
+                f"Approved dry-run flash_plan.json SHA-256 mismatch: {plan_sha} != {expected_plan_sha}. "
+                "Re-run offline plan preview before executing."
+            )
         steps["build"] = {
             "profile": plan["profile"],
             "total_brom_write_bytes": plan["total_brom_write_bytes"],
@@ -704,7 +723,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                 spd_mode=args.spd_mode,
                 usb_dev=args.usb_dev,
                 allow_dirty_target=allow_dirty,
-                expected_plan_sha256=expected_plan_sha,
+                expected_plan_sha256=plan_sha,
             )
     else:
         steps["brom_session_mode"] = "single_session_no_mid_reboot"
@@ -738,6 +757,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                     adb_pubkey_path=args.adb_pubkey,
                     usb_mode=args.usb_mode,
                 )
+                plan_sha = _plan_digest(out_dir / "flash_plan.json")
             steps["build"] = {
                 "profile": plan["profile"],
                 "total_brom_write_bytes": plan["total_brom_write_bytes"],
@@ -757,6 +777,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                 usb_dev=args.usb_dev,
                 active_session=brom_sess,
                 allow_dirty_target=bool(getattr(args, "allow_dirty_target", False)),
+                expected_plan_sha256=plan_sha,
             )
         except Exception:
             if not entered_flash:
@@ -837,7 +858,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             serial=args.adb_serial,
             target_iface=getattr(args, "target_iface", None),
             ssh_host_key_sha256=auth_ctx.ssh_host_key_sha256,
-            expected_plan_sha256=expected_plan_sha,
+            expected_plan_sha256=plan_sha,
             allow_dirty_target=bool(getattr(args, "allow_dirty_target", False)),
         )
         steps["device_mutations"].append("provision_android_adb")
@@ -1103,23 +1124,13 @@ def build_parser() -> argparse.ArgumentParser:
         p_spd.add_argument(
             "--confirm-mu3356",
             action="store_true",
-            help="The label says MU3356: allow spd_dump when the model cannot be read over the USB cable",
+            help=CONFIRM_MU3356_HELP,
         )
     return parser
 
 
 def _apply_model_confirmation(args: argparse.Namespace) -> None:
-    """--confirm-mu3356: the user read MU3356 on the label, so spd_dump may start when the WebUI cannot tell.
-
-    Each command needs its own confirmation: a variable left in the shell may be about another device. Only the GUI
-    passes it through the environment, for the one operation it just asked about.
-    """
-    from brom_backup import CONFIRMED_MODEL_ENV
-
-    if getattr(args, "confirm_mu3356", False):
-        os.environ[CONFIRMED_MODEL_ENV] = "MU3356"
-    elif os.environ.get("F50PRO_GUI_WORKER") != "1":
-        os.environ.pop(CONFIRMED_MODEL_ENV, None)
+    apply_model_confirmation(bool(getattr(args, "confirm_mu3356", False)))
 
 
 def _merge_stdin_secrets(args: argparse.Namespace) -> None:
@@ -1235,11 +1246,15 @@ def main(argv: list[str] | None = None) -> int:
     elif cmd == "inspect":
         out = inspect_backup_dir(_rel(args.backup_dir), _rel(args.out) if args.out else None)
     elif cmd == "build":
-        with _workspace_locked(_rel(args.out_dir)):
-            out = build_profile(
-                backup_dir=_rel(args.backup_dir),
+        bld_out, bld_backup = _rel(args.out_dir), _rel(args.backup_dir)
+        with _workspace_locked(bld_out):
+            out = _flashed_plan(args, bld_out, bld_backup)
+            if out is None:
+                _keep_unfinished_plan(args, bld_out, bld_backup)
+            out = out or build_profile(
+                backup_dir=bld_backup,
                 profile_id=args.profile,
-                out_dir=_rel(args.out_dir),
+                out_dir=bld_out,
                 tools_dir=args.tools_dir,
                 adb_pubkey_path=args.adb_pubkey,
                 usb_mode=args.usb_mode,

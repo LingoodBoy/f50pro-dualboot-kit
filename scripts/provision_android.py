@@ -35,6 +35,7 @@ from common import (
     resolve_auth_context,
     resolve_tool,
     settle_boot_flag_records,
+    settle_unfinished_partitions,
     sha256_bytes,
     sha256_file,
     win_no_window_kwargs,
@@ -151,15 +152,18 @@ def _adb(adb_exe: Path, args: list[str], *, serial: str | None = None, check: bo
     attempts = 8 if allow_transport_retry else 1
     last_res: subprocess.CompletedProcess[str] | None = None
     for attempt in range(attempts):
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            **win_no_window_kwargs(),
-        )
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                **win_no_window_kwargs(),
+            )
+        except subprocess.TimeoutExpired:  # its text quotes the whole command, with the serial number in it
+            raise RuntimeError(f"adb {' '.join(args)} timed out after {timeout:g} s") from None
         last_res = res
         if res.returncode == 0:
             return res.stdout.strip()
@@ -592,6 +596,7 @@ def _record_android_stage(plan: dict[str, Any], status: str, done: list[str], pe
 
 def _settle_android_slot_record(plan: dict[str, Any], done: list[str]) -> None:
     """The slot was just verified. A boot flag write that was cut off stays on record until that write succeeds."""
+    settle_unfinished_partitions(_android_run_dir(plan), [*done, "android"])
     record = _android_run_dir(plan) / ANDROID_STAGE_STATE
     try:
         if read_json(record).get("status") == "ANDROID_BOOT_FLAG_WRITING":

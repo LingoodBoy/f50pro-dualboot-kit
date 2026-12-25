@@ -49,11 +49,16 @@ from common import (
     hash_identity_partition_bytes,
     is_link_or_reparse,
     opposite_slot,
+    keep_unfinished_partitions,
     parse_boot_control,
-    refuse_interrupted_android_stage,
+    read_json,
+    refuse_unfinished_slot,
     resolve_tool,
     settle_boot_flag_records,
     sha256_bytes,
+    unfinished_in_slot,
+    unfinished_partitions,
+    unfinished_slot_reason,
     unresolved_write,
     write_json,
     write_left_unresolved,
@@ -418,7 +423,7 @@ def _classify_with_session(
             f"missing rescue partitions={missing_req}, missing f50pro markers={missing_core}"
         )
     misc_cap = int(table.get("misc") or 0)
-    if 0 < misc_cap < MISC_BC_OFFSET + 32:
+    if misc_cap < MISC_BC_OFFSET + 32:  # also when the size is unknown: misc could not be checked as a whole then
         raise RuntimeError(f"Live misc partition too small for BCAB: {misc_cap} B")
 
     heads: dict[str, bytes] = {}
@@ -464,18 +469,17 @@ def _classify_with_session(
     return report, misc
 
 
-def _block_unfinished_android_slot(report: dict[str, Any], build_dir: Path) -> None:
-    """Partition heads cannot show that trustos is half written, but the record of that write can.
+def _block_unfinished_slots(report: dict[str, Any], build_dir: Path) -> None:
+    """Partition heads cannot show that uboot or trustos is half written, but the record of that write can.
 
-    Such a slot must not be booted, and must not be what U-Boot falls back to when OpenWrt fails to start.
+    Such a slot must not be booted, and must not be what U-Boot falls back to when the other one fails to start.
     """
-    try:
-        refuse_interrupted_android_stage(build_dir)
-    except ValueError as exc:
-        for rec in report["slots"].values():
-            if rec["os"] == "android":
-                rec.update(bootable=False, detected_role="android_write_unfinished", reason=str(exc).split(" / ")[0])
-        report["bootable_slots"] = [s for s in ("a", "b") if report["slots"][s]["bootable"]]
+    names = unfinished_partitions(build_dir / "flash-run") | unfinished_partitions(build_dir / "build" / "flash-run")
+    for slot, rec in report["slots"].items():
+        reason = unfinished_slot_reason(names, slot, rec["os"]) if rec["bootable"] else None
+        if reason:
+            rec.update(bootable=False, detected_role=f"{rec['os']}_write_unfinished", reason=f"{reason}。")
+    report["bootable_slots"] = [s for s in ("a", "b") if report["slots"][s]["bootable"]]
 
 
 def _close_session(sess: Any, *, reboot: bool) -> tuple[bool, str | None]:
@@ -906,7 +910,7 @@ def _rescue_preview_phase(
         active_session=active_session,
         reset_after=reset_after_preview,
     )
-    _block_unfinished_android_slot(live, run_dir.parent)
+    _block_unfinished_slots(live, run_dir.parent)
     reset_sent = bool(live.get("reset_sent"))
     slots_info = live["slots"]
     newest = str(live["misc"].get("active_suffix") or "").lstrip("_") if live["super_slots"].get("slots_overlap") else ""
@@ -995,9 +999,10 @@ def _rescue_execute_phase(
             "只读检测没有读到这台设备的身份信息，无法确认写入的是同一台设备，已拒绝写入 / Rescue preview has no unit identity; "
             "re-run the read-only preview with this version."
         )
-    if any(rec.get("os") == "android" and rec.get("bootable") for rec in prev_slots.values()):
-        # Cut off after this preview: the approved bytes would boot, or fall back to, a half-written Android slot.
-        refuse_interrupted_android_stage(run_dir.parent)
+    for slot, rec in prev_slots.items():
+        if rec.get("bootable"):
+            # Cut off after this preview: the approved bytes would boot, or fall back to, a half-written slot.
+            refuse_unfinished_slot(run_dir.parent, slot, str(rec.get("os")))
 
     earlier = unresolved_write(run_dir / "rescue_state.json")
     write_json(
@@ -1036,7 +1041,7 @@ def _rescue_execute_phase(
         try:
             masks = {part: rec.get("volatile_mask") for part, rec in prev_identity.items()}
             live, before_misc = _classify_with_session(sess, run_dir, identity_masks=masks)
-            _block_unfinished_android_slot(live, run_dir.parent)
+            _block_unfinished_slots(live, run_dir.parent)
 
             failed_stage = "verify_identity"
             if _json_roundtrip(live["unit_identity"]) != prev_identity:
@@ -1230,6 +1235,14 @@ _RUN_SPECS: tuple[tuple[str, str, str, str, frozenset[str]], ...] = (
     ),
 )
 _FRESHNESS_SLACK_SEC = 2.0
+_FLASH_AGAIN_ZH = (
+    "用原来的方案重新刷一次，把没写完的分区补写完整（图形版重新生成干跑预览，再点「③ 开始正式刷入」；"
+    "命令行版用 kit.py auto 加 --reuse-backup），不要换方案。"
+)
+_FINISH_ANDROID_ZH = (
+    "设备还能进 OpenWrt 时，重新运行一次刚才的刷机就会把安卓槽补写完整（图形版点「③ 开始正式刷入」并选「是」；"
+    "命令行版用 kit.py auto 加 --reuse-backup --resume，或单独运行 provision-android），成功后再核查一次。上次用的是方案 1，就用方案 1 重新刷完。"
+)
 
 
 def _resolve_build_dir(session_dir: Path) -> tuple[Path, bool]:
@@ -1304,28 +1317,29 @@ def _assess_run(build_dir: Path, spec: tuple[str, str, str, str, frozenset[str]]
     rec["files"] = {"active_write_intent.json": intent_sha, state_name: state_sha, fail_name: fail_sha}
     # Only finishing the Android-slot stage, or acknowledging it here, settles this record: reflashing the OpenWrt slot
     # does not repair a half-written Android slot, so the age of the record says nothing.
-    stage2, stage2_sha, _ = _read_json_record(run_dir / ANDROID_STAGE_STATE)
-    if stage2 is not None:
-        rec["files"][ANDROID_STAGE_STATE] = stage2_sha
+    stage2, stage2_sha, stage2_mtime = _read_json_record(run_dir / ANDROID_STAGE_STATE)
+    ow_flag, ow_flag_sha, ow_flag_mtime = _read_json_record(run_dir / OPENWRT_BOOT_FLAG_STATE)
+    for name, sha in ((ANDROID_STAGE_STATE, stage2_sha), (OPENWRT_BOOT_FLAG_STATE, ow_flag_sha)):
+        if sha is not None:
+            rec["files"][name] = sha
     slot_interrupted = stage2 is not None and stage2.get("status") not in ANDROID_SLOT_WRITTEN
     flag_interrupted = stage2 is not None and stage2.get("status") == "ANDROID_BOOT_FLAG_WRITING"
-    if not slot_interrupted and not flag_interrupted:
-        ow_flag, ow_flag_sha, _ = _read_json_record(run_dir / OPENWRT_BOOT_FLAG_STATE)
-        if ow_flag is not None:
-            rec["files"][OPENWRT_BOOT_FLAG_STATE] = ow_flag_sha
-            if ow_flag.get("status") != "OPENWRT_BOOT_FLAG_VERIFIED":
-                stage2, flag_interrupted = ow_flag, True
+    if ow_flag is not None and ow_flag.get("status") != "OPENWRT_BOOT_FLAG_VERIFIED":
+        flag_interrupted = True
+        if not slot_interrupted:
+            stage2 = ow_flag
     stage2_interrupted = slot_interrupted or flag_interrupted
     rec["android_stage_interrupted"], rec["boot_flag_interrupted"] = slot_interrupted, flag_interrupted
 
     def _android_stage_partial() -> dict[str, Any]:
-        _fill(stage2 or {}, "boot_flag" if flag_interrupted else "android_stage")
+        _fill(stage2 or {}, "android_stage" if slot_interrupted else "boot_flag")
         rec["assessment"] = "partial_write_detected"
-        rec["detail_zh"] = (
-            f"{run_name} 写入启动标记（misc 分区里的 32 字节）时中断，两个系统本身都已写完，但设备可能不能正常开机。"
-            if flag_interrupted
-            else f"{run_name} 写入安卓槽时中断，安卓槽可能只写了一部分，现在切换到安卓会无法开机。"
-        )
+        if slot_interrupted:
+            rec["detail_zh"] = f"{run_name} 写入安卓槽时中断，安卓槽可能只写了一部分，现在切换到安卓会无法开机。" + (
+                "启动标记（misc 分区里的 32 字节）也没有写完。" if flag_interrupted else ""
+            )
+        else:
+            rec["detail_zh"] = f"{run_name} 写入启动标记（misc 分区里的 32 字节）时中断，两个系统本身都已写完，但设备可能不能正常开机。"
         return rec
 
     def _fill(evidence: dict[str, Any], source: str) -> None:
@@ -1368,6 +1382,15 @@ def _assess_run(build_dir: Path, spec: tuple[str, str, str, str, frozenset[str]]
         elif fail is not None and not fail.get("_unreadable") and (_fresh(fail_mtime) or started is None):
             # Failure reports are archived by the GUI before every new attempt, so a present one belongs to this attempt.
             evidence, source = fail, "failure_report"
+        if evidence is None and stage2_interrupted:
+            return _android_stage_partial()
+        if (
+            evidence is None
+            and (state or {}).get("status") in success_statuses
+            and (_fresh(stage2_mtime) or _fresh(ow_flag_mtime))
+        ):
+            # A resumed run does not write the OpenWrt slot again: what it wrote is on these two records, and complete.
+            evidence, source = state, "state"
         if evidence is None:
             rec["assessment"] = "partial_write_detected"
             rec["detail_zh"] = (
@@ -1471,6 +1494,13 @@ def _reconcile(
     runs = [_assess_run(build_dir, spec) for spec in specs] if build_found else []
     locks_found = [f"{r['run']}/active_write_intent.json" for r in runs if r["lock_present"]]
     partial_runs = [r for r in runs if r["assessment"] == "partial_write_detected"]
+    unfinished = sorted(set().union(*(unfinished_partitions(build_dir / spec[0]) for spec in specs if spec[1] == "flash")))
+    try:
+        android_slot = str(read_json(build_dir / "flash_plan.json").get("android_slot") or "a")
+    except (OSError, ValueError, AttributeError):
+        android_slot = "a"
+    android_cut = bool(unfinished_in_slot(unfinished, android_slot, "android"))
+    openwrt_cut = bool(unfinished_in_slot(unfinished, opposite_slot(android_slot), "openwrt"))
     if partial_runs:
         status = "partial_write_detected"
     elif locks_found:
@@ -1482,6 +1512,12 @@ def _reconcile(
     if status == "clean":
         summary_zh = "未发现未闭环写入锁或未解决的写入失败，工作目录状态干净。"
         action = "无需处理。"
+        if unfinished:
+            summary_zh = (
+                f"没有需要解锁的记录。但上次中断的写入还没有补写完整（{'、'.join(p for p in unfinished if p != 'android') or '安卓槽'}），"
+                "在补写完整之前，程序不会启动或切换到那个系统。"
+            )
+            action = _FINISH_ANDROID_ZH if android_cut and not openwrt_cut else _FLASH_AGAIN_ZH
         scenario: str | None = None
     elif status == "safe_to_clear":
         summary_zh = (
@@ -1499,15 +1535,24 @@ def _reconcile(
             for r in partial_runs
         )
         summary_zh = f"检测到中断的写入会话，设备可能处于部分写入状态：{details}"
-        boot_slot = any(r["evidence_source"] != "android_stage" for r in partial_runs)
-        scenario = "usb_bootloop" if boot_slot else None
-        if any(r["android_stage_interrupted"] for r in partial_runs):
+        boot_slot = any(r["evidence_source"] != "android_stage" or r["boot_flag_interrupted"] for r in partial_runs)
+        scenario = "usb_bootloop" if boot_slot and not (openwrt_cut and android_cut) else None
+        unlock = "图形版先点「② 按核查结果安全解锁」。"
+        not_repaired = "解锁只是清除记录，不会修好没写完的系统，所以在它补写完整之前，程序不会启动它。"
+        if any(r["android_stage_interrupted"] for r in partial_runs) and not openwrt_cut:
             action = (
-                "先不要切换到安卓，也不要用「故障 5：受控切回原厂安卓」。设备还能进 OpenWrt 时，重新运行一次刚才的刷机就会把安卓槽补写完整"
-                "（图形版先解锁，再点「③ 开始正式刷入」；命令行版用 kit.py auto 加 --reuse-backup --resume，或单独运行 provision-android），"
-                "成功后再核查一次。解锁只是清除记录，不会修好安卓槽。"
+                f"先不要切换到安卓，也不要用「故障 5：受控切回原厂安卓」。{unlock}{_FINISH_ANDROID_ZH}{not_repaired}"
                 + ("设备不能开机时，用「故障 1：疯狂跳 USB 连接」只读检测，只选 OpenWrt 槽修复。" if boot_slot else "")
             )
+        elif openwrt_cut or android_cut:
+            action = f"{unlock}{_FLASH_AGAIN_ZH}{not_repaired}" + (
+                "安卓槽和 OpenWrt 槽都没有写完整，现在没有能安全启动的系统，不要用「故障 1」和「故障 5」。OpenWrt 补写完并能开机后，再接着做一次"
+                "（图形版选「是」，命令行版加 --resume）把安卓补写完整。"
+                if openwrt_cut and android_cut
+                else "想先用另一个系统，可以用「故障 1：疯狂跳 USB 连接」只读检测，它只让你选写完整的系统。"
+            )
+            if not android_cut:
+                alternatives = ["controlled_rollback"]
         else:
             alternatives = ["controlled_rollback"]
             action = (
@@ -1522,6 +1567,7 @@ def _reconcile(
         "build_dir_found": build_found,
         "runs": runs,
         "locks_found": locks_found,
+        "unfinished_partitions": unfinished,
         "recommended_fault_scenario": scenario,
         "alternative_fault_scenarios": alternatives,
         "summary_zh": summary_zh,
@@ -1559,6 +1605,9 @@ def _reconcile(
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     for r in runs:
         run_dir = build_dir / r["run"]
+        if r["assessment"] == "partial_write_detected" and r["kind"] == "flash":
+            # Unlocking repairs nothing. Before the lock goes: v1.4.0 may have left no other record.
+            keep_unfinished_partitions(run_dir)
         if r["lock_present"]:
             lock_p = run_dir / "active_write_intent.json"
             if is_link_or_reparse(lock_p) or is_link_or_reparse(run_dir):

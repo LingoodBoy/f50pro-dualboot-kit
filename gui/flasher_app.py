@@ -111,7 +111,7 @@ def _discard_interrupted_update(kit_store_dir: Path) -> None:
     # Not in patch_manager: a hot patch runs with the installed program's older copy of that module.
     active, journal = kit_store_dir / "active_patch.json", kit_store_dir / ".activation_tx.json"
     with _verifier_upd()._cross_process_store_lock(kit_store_dir):
-        if not journal.exists():  # another window was installing, and has finished
+        if not os.path.lexists(journal):  # another window was installing, and has finished
             return
         for p in (active, journal):  # the journal last: while it exists, no patch is started
             if _path_is_link_or_reparse(p):
@@ -273,7 +273,10 @@ def _format_rescue_slot_status(preview: dict[str, Any] | None) -> str:
         os_lbl = _RESCUE_OS_LABELS.get(str(info.get("os")), str(info.get("os")))
         lines.append(f"{mark} 槽位 _{s}：{os_lbl} —— {info.get('reason') or ''}")
     if not (preview.get("targets") or []):
-        lines.append("⛔ 没有任何可安全切入的槽位，已禁止修复；请导出脱敏诊断报告求助。")
+        if any(str((slots.get(s) or {}).get("detected_role")).endswith("_write_unfinished") for s in ("a", "b")):
+            lines.append("⛔ 没有任何可安全切入的槽位，已禁止修复；请先用原来的方案重新刷一次，把没写完的系统补写完整。")
+        else:
+            lines.append("⛔ 没有任何可安全切入的槽位，已禁止修复；请导出脱敏诊断报告求助。")
     return "\n".join(lines)
 
 
@@ -285,6 +288,8 @@ def _format_reconcile_summary(report: dict[str, Any] | None) -> str:
         "safe_to_clear": "🟡 可安全解锁",
         "partial_write_detected": "⛔ 检测到部分写入",
     }.get(str(report.get("status")), str(report.get("status")))
+    if report.get("status") == "clean" and report.get("unfinished_partitions"):
+        verdict = "🟡 有系统还没有补写完整"
     sha = str(report.get("report_sha256") or "")
     return f"{verdict}：{report.get('summary_zh') or ''}\n建议：{report.get('recommended_action') or ''}\n核查摘要：{sha[:16]}..."
 
@@ -378,7 +383,7 @@ class _WriteLock:
                 path.write_bytes(data)
                 os.utime(path, (mtime, mtime))
             return False
-        if not unfinished and all(status.endswith("_VERIFIED") for status in written):
+        if not unfinished and all(status.endswith(("_VERIFIED", "_UNCONFIRMED")) for status in written):
             self.release()  # nothing is half written: the next attempt may go on from there
             return True
         self._write("failed_reconcile_required", **details)
@@ -387,9 +392,11 @@ class _WriteLock:
 
 def _partitions_already_written(session_dir: Path, plan_sha256: str) -> bool:
     """This very plan was written and read back; what is left is the set-up over the network (and the Android slot)."""
+    run = session_dir / "build" / "flash-run"
     try:
-        for name in ("flash_result.json", "flash_state.json"):
-            rec = json.loads((session_dir / "build" / "flash-run" / name).read_text(encoding="utf-8"))
+        # flash_state.json is written first. The power may have gone before the other one; the worker restores it.
+        for path in (run / "flash_state.json", *([run / "flash_result.json"] if (run / "flash_result.json").exists() else [])):
+            rec = json.loads(path.read_text(encoding="utf-8"))
             if rec["status"] != "FLASH_AND_READBACK_VERIFIED" or rec["plan_sha256"] != plan_sha256:
                 return False
     except (OSError, ValueError, KeyError, TypeError):
@@ -1554,11 +1561,13 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             try:
                 self.cache_dir.mkdir(parents=True, exist_ok=True)  # below workspace_dir
             except OSError as exc:
-                messagebox.showerror(
-                    "不能在这里运行",
-                    f"没法在程序所在的位置建立工作文件夹：\n{self.workspace_dir}\n{exc}\n\n"
-                    "请把整个程序文件夹移到有写入权限、剩余空间足够的磁盘（例如 D:\\F50Pro-Flasher），再重新打开。",
-                )
+                if not getattr(sys, "_f50_no_workspace_shown", False):  # the built-in version is started next, and fails the same way
+                    sys._f50_no_workspace_shown = True  # type: ignore[attr-defined]
+                    messagebox.showerror(
+                        "不能在这里运行",
+                        f"没法在程序所在的位置建立工作文件夹：\n{self.workspace_dir}\n{exc}\n\n"
+                        "请把整个程序文件夹移到有写入权限、剩余空间足够的磁盘（例如 D:\\F50Pro-Flasher），再重新打开。",
+                    )
                 raise
 
             # Security rule (P0-1): anchor to bundled root unless verified patch was activated via bootstrap/cache.
@@ -2062,14 +2071,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 style="Card.TCheckbutton",
                 command=self._persist_gui_prefs,
             ).pack(side="left")
-            is_patched_now = self.active_kit_root.resolve() != bundled_kit_root().resolve()
-            update_stuck = self.kit_store_dir is not None and (self.kit_store_dir / ".activation_tx.json").exists()
-            self.btn_revert_patch = ttk.Button(
-                row1c,
-                text="回退内置基线",
-                command=self._action_revert_patch,
-                state="normal" if is_patched_now or update_stuck else "disabled",
-            )
+            self.btn_revert_patch = ttk.Button(row1c, text="回退内置基线", command=self._action_revert_patch)
+            self._refresh_revert_button()
             self.btn_revert_patch.pack(side="right")
             ttk.Button(
                 row1c,
@@ -3113,6 +3116,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                         self._op_model_confirmed = False
                         self._set_busy(False, "就绪")
                         self._refresh_env_cards_async()
+                        if not succeeded and hasattr(self, "btn_revert_patch"):
+                            self._refresh_revert_button()
                         if succeeded and on_success is not None:
                             on_success(result)
 
@@ -3465,14 +3470,19 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
 
             self._launch_bg_task("正在拉取校验并完成全部环境体检...", task)
 
+        def _refresh_revert_button(self) -> None:
+            """It also clears an update that was cut off and blocks every later one."""
+            patched = Path(self.active_kit_root).resolve() != bundled_kit_root().resolve()
+            stuck = self.kit_store_dir is not None and os.path.lexists(self.kit_store_dir / ".activation_tx.json")
+            self.btn_revert_patch.configure(state="normal" if patched or stuck else "disabled")
+
         def _set_active_kit(self, kit_root: Path, kit_ver: str) -> None:
             changed = Path(kit_root) != Path(self.active_kit_root)
             self.active_kit_root = kit_root
             self.active_kit_version = kit_ver
             self.kit_ver_badge.configure(text=f"工具脚本: {kit_ver}")
             if hasattr(self, "btn_revert_patch"):
-                is_patched_now = Path(kit_root).resolve() != bundled_kit_root().resolve()
-                self.btn_revert_patch.configure(state="normal" if is_patched_now else "disabled")
+                self._refresh_revert_button()
             self._invalidate_approved_plan()
             if changed:
                 self._update_check_seq += 1
@@ -3723,7 +3733,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 messagebox.showerror("受保护存储区不可用", f"安全存储区 ACL 校验未通过（{self._trusted_runtime_error}）。")
                 return
             pm = _verifier_pm()
-            if (self.kit_store_dir / ".activation_tx.json").exists():
+            if os.path.lexists(self.kit_store_dir / ".activation_tx.json"):
                 if not messagebox.askyesno(
                     "上次更新没有完成",
                     f"上次安装补丁时中断了，留下的记录会挡住以后的更新。\n\n要清除它，并恢复使用软件内置版本 ({self.bundled_kit_version}) 吗？之后可以重新检查更新。",
@@ -4880,10 +4890,11 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             partial = rep.get("status") == "partial_write_detected"
             if partial:
                 boot_slot = rep.get("recommended_fault_scenario") == "usb_bootloop"
+                flash_again = bool(rep.get("unfinished_partitions"))  # unlocking comes first then, and flashing repairs it
                 ok = messagebox.askyesno(
-                    "⚠️ 检测到部分写入，请先修复再解锁",
+                    "⚠️ 检测到部分写入" if flash_again else "⚠️ 检测到部分写入，请先修复再解锁",
                     f"{rep.get('summary_zh')}\n\n{rep.get('recommended_action')}\n\n"
-                    "仍要确认「我已知晓设备可能被部分写入」并立即解锁吗？"
+                    + ("现在解锁，并在解锁后马上按上面的建议补写完整吗？" if flash_again else "仍要确认「我已知晓设备可能被部分写入」并立即解锁吗？")
                     + ("（选「否」将打开启动槽位急救）" if boot_slot else ""),
                     icon="warning",
                     default="no",

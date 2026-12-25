@@ -900,13 +900,15 @@ def test_an_unfinished_android_slot_is_never_offered_as_the_way_out(tmp_path: Pa
     assert res["status"] == "RESCUE_SLOT_VERIFIED", "going back to OpenWrt stays possible"
     assert res["mode"] == "openwrt_permanent_no_empty_fallback"
 
-    # The OpenWrt slot itself was cut off as well: the boot slot repair is offered, still without Android.
+    # The OpenWrt slot itself was cut off as well: there is no system left that could be started.
     fail = {"status": "FLASH_FAILED", "device_mutated": True, "failed_stage": "write:boot_b"}
     write_json(build / "flash-run" / "flash_state.json", fail)
     write_json(build / "flash-run" / "flash_failure_report.json", fail)
     both = rt.reconcile_workspace_state(tmp_path)
-    assert both["recommended_fault_scenario"] == "usb_bootloop" and both["alternative_fault_scenarios"] == []
-    assert "安卓槽也没有写完" in both["summary_zh"] and "只选 OpenWrt 槽" in both["recommended_action"]
+    assert both["recommended_fault_scenario"] is None and both["alternative_fault_scenarios"] == []
+    assert "安卓槽也没有写完" in both["summary_zh"] and "没有能安全启动的系统" in both["recommended_action"]
+    dead, _ = _preview(dev, tmp_path)
+    assert dead["targets"] == [] and dead["slots"]["b"]["detected_role"] == "openwrt_write_unfinished"
 
 
 def test_rescue_needs_a_unit_identity_before_it_touches_the_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

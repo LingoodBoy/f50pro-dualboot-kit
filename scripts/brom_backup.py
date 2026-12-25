@@ -1390,6 +1390,19 @@ class UnsupportedDeviceModel(RuntimeError):
 
 # Set to "MU3356" by `kit.py --confirm-mu3356` or the GUI once the user has read the model off the label.
 CONFIRMED_MODEL_ENV = "F50PRO_CONFIRMED_MODEL"
+CONFIRM_MU3356_HELP = "The label says MU3356: allow spd_dump when the model cannot be read over the USB cable"
+
+
+def apply_model_confirmation(confirmed: bool) -> None:
+    """--confirm-mu3356: the user read MU3356 on the label, so spd_dump may start when the WebUI cannot tell.
+
+    Each command needs its own confirmation: a variable left in the shell may be about another device. Only the GUI
+    passes it through the environment, for the one operation it just asked about.
+    """
+    if confirmed:
+        os.environ[CONFIRMED_MODEL_ENV] = "MU3356"
+    elif os.environ.get("F50PRO_GUI_WORKER") != "1":
+        os.environ.pop(CONFIRMED_MODEL_ENV, None)
 
 
 SEVERAL_USB_DEVICES_MSG = (
@@ -1534,8 +1547,11 @@ def refuse_unsupported_model_before_spd_dump(
     devices_now = spd_candidate_usb_devices()
     if max(len(devices or []), len(devices_now or [])) > 1:
         raise UnsupportedDeviceModel(SEVERAL_USB_DEVICES_MSG)
-    if not checked_before and devices_now is not None and devices and sorted(devices_now) != sorted(devices):
-        # Whatever answered may not be what hangs on the cable now (swapped, or still starting up).
+    confirmed = os.environ.get(CONFIRMED_MODEL_ENV, "").strip().upper() == "MU3356"
+    changed = devices_now is not None and devices and sorted(devices_now) != sorted(devices)
+    if not checked_before and changed and (via_usb or not confirmed):
+        # Whatever answered may not be what hangs on the cable now (swapped, or still starting up). With nothing read over
+        # the cable it is the label that counts, and a device that keeps restarting comes and goes all the time.
         if _tries > 1:
             time.sleep(2.0)
             return refuse_unsupported_model_before_spd_dump(webui_host, _tries=_tries - 1)
@@ -1554,7 +1570,7 @@ def refuse_unsupported_model_before_spd_dump(
     # A powered-off refresh unit plugged in while spd_dump waits is exactly how they brick, so an unknown model is
     # never assumed to be safe. Whatever answers elsewhere on the network (a ZTE home router at 192.168.0.1, another
     # F50 Pro on Wi-Fi) says nothing about the device on the cable.
-    if os.environ.get(CONFIRMED_MODEL_ENV, "").strip().upper() != "MU3356":
+    if not confirmed:
         seen = f"model_name={shown!r} answered, but not provably from the device on this USB cable" if model else "the stock WebUI did not report it"
         raise UnsupportedDeviceModel(
             f"Refusing to start spd_dump: the device model is unverified ({seen}). "
@@ -2848,7 +2864,9 @@ def main() -> int:
     parser.add_argument("--adb-serial")
     parser.add_argument("--spd-mode", default="auto", choices=["auto", "direct", "sudo", "su", "termux-usb"])
     parser.add_argument("--usb-dev", help="Explicit Termux OTG /dev/bus/usb/XXX/YYY path for --spd-mode termux-usb")
+    parser.add_argument("--confirm-mu3356", action="store_true", help=CONFIRM_MU3356_HELP)
     args = parser.parse_args()
+    apply_model_confirmation(args.confirm_mu3356)
 
     out_dir = args.output_dir if args.output_dir.is_absolute() else (REPO_ROOT / args.output_dir)
     if args.verify_only:

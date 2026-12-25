@@ -1,0 +1,495 @@
+"""Regression tests for the second audit after v1.4.1: a half-written slot stays blocked until it is really finished."""
+from __future__ import annotations
+
+import json
+import struct
+import subprocess
+import sys
+import time
+import zlib
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import brom_backup as bb
+import build_images as bi
+import flash_images as fi
+import kit
+import provision_android as pa
+import rescue_tools as rt
+from brom_backup import refuse_unsupported_model_before_spd_dump as real_guard  # bound before conftest stubs it
+from common import (
+    ANDROID_STAGE_STATE,
+    MISC_BC_OFFSET,
+    OPENWRT_BOOT_FLAG_STATE,
+    build_trial_bcab,
+    parse_boot_control,
+    settle_unfinished_partitions,
+    sha256_bytes,
+    sha256_file,
+    unfinished_partitions,
+    write_json,
+)
+from gui import issue_report as ir
+from gui.diagnostics import diagnose_failure, sanitize_diagnostic_text
+from test_full_audit import _gui
+from test_full_audit_core import _no_device, flashed  # noqa: F401
+from test_full_audit_writes import PROFILE_1, PROFILE_2, FlashSession, _run_flash, android_stage  # noqa: F401
+from test_interrupted_writes import PowerCut, _state
+from test_rescue_tools import _dual_boot_device, _execute, _factory_device, _pick, _preview
+from test_rollback_old_plan import PROFILE_3, Device, _flash
+
+
+def _unlock(session: Path) -> dict[str, Any]:
+    """Acknowledge the cut-off write; returns what the next check says."""
+    seen = rt.reconcile_workspace_state(session)
+    assert seen["status"] == "partial_write_detected"
+    rt.reconcile_workspace_state(session, clear_locks=True, expected_report_sha256=seen["report_sha256"], acknowledge_partial_write=True)
+    return rt.reconcile_workspace_state(session)
+
+
+def _cut(plan_path: Path, dev: Device, out: Path, part: str) -> None:
+    sess = FlashSession(dev, out)
+    sess.cut = part
+    with pytest.raises(PowerCut):
+        _run_flash(plan_path, sess)
+    dev.writes.clear()
+
+
+# ---------------------------------------------------------------- a half-written slot is never started
+
+
+@pytest.mark.parametrize("unlocked", [False, True])
+def test_rescue_never_starts_an_openwrt_slot_that_was_cut_off(tmp_path: Path, unlocked: bool) -> None:
+    """codex review 10 P0-02 and P0-03: boot_b looked fine, trustos_b was half written, and _b was the first choice."""
+    build, dev = tmp_path / "build", _dual_boot_device()
+    before, _ = _preview(dev, build)
+    assert before["targets"][0]["slot"] == "b"
+    cut = [{"op": "w", "partition": p} for p in ("trustos_b", "fulldumpdb")] + [{"op": "wof", "partition": "misc", "offset": 2048}]
+    write_json(build / "flash-run" / "flash_state.json", {"status": "FLASH_WRITING", "device_mutated": True, "pending_operations": cut})
+    rep = rt.reconcile_workspace_state(tmp_path)
+    assert rep["unfinished_partitions"] == ["fulldumpdb", "trustos_b"] and "重新刷一次" in rep["recommended_action"]
+    assert rep["recommended_fault_scenario"] == "usb_bootloop" and rep["alternative_fault_scenarios"] == ["controlled_rollback"]
+    if unlocked:
+        rep = _unlock(tmp_path)
+        assert rep["status"] == "clean" and "trustos_b" in rep["summary_zh"] and "重新刷一次" in rep["recommended_action"]
+
+    for slot in ("a", "b"):  # an Android trial would fall back to _b, too
+        with pytest.raises(ValueError, match="Refusing to switch to OpenWrt"):
+            _execute(dev, build, before, target=slot)
+    now, _ = _preview(dev, build)
+    assert {t["slot"] for t in now["targets"]} == {"a"} and now["slots"]["b"]["detected_role"] == "openwrt_write_unfinished"
+    assert {t["effective_mode"] for t in now["targets"]} == {"android_permanent"}
+    with pytest.raises(ValueError, match="未检测到可启动的 OpenWrt 槽位"):
+        _preview(dev, build, target="openwrt")
+    assert dev.writes == []
+    assert _execute(dev, build, now, target="a")[0]["status"] == "RESCUE_SLOT_VERIFIED"
+
+    settle_unfinished_partitions(build / "flash-run", ["trustos_b"])
+    assert unfinished_partitions(build / "flash-run") == (
+        {"fulldumpdb"} if unlocked else {"fulldumpdb", "trustos_b"}
+    ), "a record of a cut-off write is only answered by the flash that replaces it"
+
+
+def test_a_write_cut_off_at_the_boot_flag_blocks_nothing(tmp_path: Path) -> None:
+    build, dev = tmp_path / "build", _dual_boot_device()
+    cut = [{"op": "wof", "partition": "misc", "offset": 2048}]
+    write_json(build / "flash-run" / "flash_state.json", {"status": "FLASH_FAILED", "device_mutated": True, "pending_operations": cut})
+    assert {t["slot"] for t in _preview(dev, build)[0]["targets"]} == {"a", "b"}
+    assert _unlock(tmp_path)["summary_zh"].endswith("工作目录状态干净。")
+    assert not (build / "flash-run" / "unfinished_partitions.json").exists()
+
+
+@pytest.mark.parametrize("record", ["damaged", "lock_of_v140"])
+def test_without_a_readable_record_the_plan_says_what_was_being_written(tmp_path: Path, record: str) -> None:
+    build, dev = tmp_path / "build", _dual_boot_device()
+    run = build / "flash-run"
+    run.mkdir(parents=True)
+    if record == "damaged":
+        (run / "flash_state.json").write_text('{"status": "FLASH_WR', encoding="utf-8")
+    else:
+        write_json(run / "active_write_intent.json", {"state": "in_progress", "started_epoch": time.time() - 60})
+    assert unfinished_partitions(run) == {"fulldumpdb", "android"}
+    assert _preview(dev, build)[0]["targets"] == []
+    write_json(build / "flash_plan.json", {"operations": [{"partition": "uboot_b"}, {"partition": "misc", "offset": 2048}]})
+    assert {t["slot"] for t in _preview(dev, build)[0]["targets"]} == {"a"}
+    _unlock(tmp_path)
+    assert {t["slot"] for t in _preview(dev, build)[0]["targets"]} == {"a"}
+
+
+def test_only_finishing_the_flash_lifts_the_block(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    out = tmp_path / "s" / "build"
+    plan_path, _done = _flash(synthetic_env, out, PROFILE_2)
+    dev, run = Device(synthetic_env["backup_dir"]), out / "flash-run"
+    _cut(plan_path, dev, out, "boot_b")
+    assert "boot_b" in unfinished_partitions(run)
+    assert "boot_b" in _unlock(tmp_path / "s")["unfinished_partitions"]
+    assert fi.execute_rollback_a(plan_path)["dry_run"] is True, "the Android slot was not touched"
+
+    class Unplugged(FlashSession):
+        def table(self, _name: str) -> list[tuple[str, int]]:
+            raise RuntimeError("cable pulled")
+
+    with pytest.raises(RuntimeError, match="cable pulled"):
+        _run_flash(plan_path, Unplugged(dev, out))
+    assert "boot_b" in unfinished_partitions(run), "this attempt wrote nothing"
+    _run_flash(plan_path, FlashSession(dev, out))
+    assert unfinished_partitions(run) == set()
+    rep = rt.reconcile_workspace_state(tmp_path / "s")
+    assert rep["status"] == "clean" and rep["unfinished_partitions"] == [] and rep["recommended_action"] == "无需处理。"
+
+
+def test_unlocking_does_not_make_a_half_written_android_slot_bootable(android_stage: Any) -> None:  # noqa: F811
+    out, plan, dev, ow, stage = android_stage
+    plan_path = out / "flash_plan.json"
+    ow.cut_at = "init_boot_a"
+    with pytest.raises(PowerCut):
+        stage()
+    assert _unlock(out.parent)["unfinished_partitions"] == ["init_boot_a"]
+    with pytest.raises(ValueError, match="Refusing to switch to Android"):
+        fi.execute_rollback_a(plan_path)
+    ow.cut_at = ""
+    stage()
+    assert unfinished_partitions(out / "flash-run") == set()
+    assert fi.execute_rollback_a(plan_path)["dry_run"] is True
+
+
+# ---------------------------------------------------------------- flashing again
+
+
+def test_openwrt_is_not_rewritten_while_its_way_back_is_half_written(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """codex review 10 P0-04."""
+    out = tmp_path / "s" / "build"
+    plan_path, _done = _flash(synthetic_env, out, PROFILE_3)
+    dev, run = Device(synthetic_env["backup_dir"]), out / "flash-run"
+    run.mkdir(exist_ok=True)
+    write_json(run / ANDROID_STAGE_STATE, {"status": "ANDROID_STAGE_WRITING", "device_mutated": True, "pending_partitions": ["trustos_a"]})
+    for _ in range(2):
+        with pytest.raises(ValueError, match="--resume") as err:
+            _run_flash(plan_path, FlashSession(dev, out))
+        assert dev.writes == []
+        if (run / ANDROID_STAGE_STATE).exists():
+            _unlock(tmp_path / "s")
+    assert diagnose_failure(str(err.value))["code"] == "ANDROID_STAGE_INTERRUPTED"
+    # Neither slot is complete: nothing is lost by writing OpenWrt, and there is no other way to go on.
+    write_json(run / "unfinished_partitions.json", {"partitions": ["trustos_a", "boot_b"]})
+    assert _run_flash(plan_path, FlashSession(dev, out))["status"] == "FLASH_AND_READBACK_VERIFIED"
+    assert unfinished_partitions(run) == {"trustos_a"}
+    # The user knows that OpenWrt does not start either.
+    assert _run_flash(plan_path, FlashSession(dev, out), allow_dirty_target=True)["status"] == "FLASH_AND_READBACK_VERIFIED"
+
+
+def test_the_record_of_another_device_is_not_replaced(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """codex review 10 P1-02."""
+    out = tmp_path / "s" / "build"
+    plan_path, _done = _flash(synthetic_env, out, PROFILE_2)
+    dev = Device(synthetic_env["backup_dir"])
+    _cut(plan_path, dev, out, "boot_b")
+    state = _state(out, "flash-run", "flash_state.json")
+    assert state["plan_sha256"] == sha256_file(plan_path) and len(state["unit_identity_sha256"]) == 64
+    write_json(out / "flash-run" / "flash_state.json", {**state, "unit_identity_sha256": "c" * 64})
+    with pytest.raises(ValueError, match="another device"):
+        _run_flash(plan_path, FlashSession(dev, out))
+    assert dev.writes == []
+    _unlock(tmp_path / "s")
+    assert _run_flash(plan_path, FlashSession(dev, out))["status"] == "FLASH_AND_READBACK_VERIFIED"
+
+
+@pytest.mark.parametrize("cut_part, rebooted", [("boot_b", True), (None, True), ("active", False)])
+def test_a_refused_retry_does_not_start_a_half_written_system(
+    synthetic_env: dict[str, Path], tmp_path: Path, cut_part: str | None, rebooted: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """codex review 10 P2-01: with OpenWrt active the restart after a failed check went straight into the cut-off slot."""
+    out = tmp_path / "s" / "build"
+    plan_path, done = _flash(synthetic_env, out, PROFILE_2)
+    dev = Device(synthetic_env["backup_dir"])
+    if cut_part == "active":
+        dev = done
+        write_json(out / "flash-run" / "unfinished_partitions.json", {"partitions": ["trustos_b"]})
+    elif cut_part:
+        _cut(plan_path, dev, out, cut_part)
+
+    class Refuses(FlashSession):
+        def read_part(self, part: str, size: int, name: str) -> bytes:
+            if part == "vendor_boot_b":
+                raise RuntimeError("short read")
+            return super().read_part(part, size, name)
+
+    sess = Refuses(dev, out)
+    with pytest.raises(RuntimeError, match="short read"):
+        _run_flash(plan_path, sess)
+    assert sess.closed_reboot is rebooted and dev.writes == []
+    assert ("没有让设备重启" in capsys.readouterr().err) is not rebooted
+
+
+def test_an_openwrt_without_boot_tries_left_is_armed_again(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """codex review 10 P2-03: U-Boot had given up on the slot, and the flash was still reported as finished."""
+    out = tmp_path / "s" / "build"
+    plan_path, dev = _flash(synthetic_env, out, PROFILE_2)
+    planned = dev.parts["misc"]
+    for tries, writes in ((1, []), (0, ["misc"])):
+        misc, at = bytearray(planned), MISC_BC_OFFSET
+        misc[at + 14] = 15 | (tries << 4)
+        struct.pack_into("<I", misc, at + 28, zlib.crc32(bytes(misc[at : at + 28])))
+        dev.parts["misc"] = bytes(misc)
+        dev.writes.clear()
+        assert _run_flash(plan_path, FlashSession(dev, out))["status"] == "FLASH_AND_READBACK_VERIFIED"
+        assert dev.writes == writes
+    assert parse_boot_control(dev.parts["misc"])["slots"]["b"]["tries_remaining"] == 3
+
+
+def test_the_planned_header_in_front_of_old_data_is_a_cut_off_write() -> None:
+    """codex review 10 P1-01: only the start of the new root filesystem was written, and that passed for a booted system."""
+    target = bytearray(4096)
+    target[0x438:0x43A] = b"\x53\xef"
+    struct.pack_into("<IH", target, 0x430, 100, 0)
+    mounted = bytearray(target)
+    struct.pack_into("<IH", mounted, 0x430, 120, 1)
+    assert fi._is_mounted_since(bytes(mounted), bytes(target)) and not fi._is_mounted_since(bytes(target), bytes(target))
+
+
+def test_a_truncated_root_filesystem_is_refused(tmp_path: Path) -> None:
+    """codex review 10 P2-02."""
+    head = bytearray(0x800)
+    head[0x438:0x43A] = b"\x53\xef"
+    struct.pack_into("<I", head, 0x404, 16)  # blocks
+    struct.pack_into("<I", head, 0x418, 2)  # of 4 KiB
+    image = tmp_path / "rootfs.ext4"
+    for size, ok in ((65536, True), (65536 + 512, True), (65535, False), (0x800, False)):
+        image.write_bytes(bytes(head).ljust(size, b"\0"))
+        if ok:
+            bi._refuse_short_rootfs(image)
+        else:
+            with pytest.raises(ValueError, match="Truncated root filesystem"):
+                bi._refuse_short_rootfs(image)
+
+
+# ---------------------------------------------------------------- picking up where a run stopped
+
+
+def test_resume_survives_a_power_cut_between_the_two_records(
+    monkeypatch: pytest.MonkeyPatch, flashed: tuple[Path, str, list[str]]  # noqa: F811
+) -> None:
+    """codex review 10 P1-03."""
+    from gui.flasher_app import _partitions_already_written
+
+    session, sha, argv = flashed
+    run = session / "build" / "flash-run"
+    (run / "flash_result.json").unlink()
+    assert _partitions_already_written(session, sha)
+    done = _no_device(monkeypatch)
+    monkeypatch.setattr(kit, "execute_flash", lambda *_a, **_k: pytest.fail("flashed again"))
+    assert kit.main([*argv, "--resume", "--execute"]) == 0 and done == ["openwrt", "android"]
+    assert (run / "flash_result.json").read_bytes() == (run / "flash_state.json").read_bytes()
+    (run / "flash_result.json").unlink()
+    write_json(run / "flash_state.json", {"status": "FLASH_WRITING", "device_mutated": True})
+    fi.restore_flash_result(run)
+    assert not (run / "flash_result.json").exists() and not _partitions_already_written(session, sha)
+
+
+def test_a_missing_image_does_not_replace_the_flashed_plan(
+    monkeypatch: pytest.MonkeyPatch, flashed: tuple[Path, str, list[str]]  # noqa: F811
+) -> None:
+    """codex review 10 P2-05."""
+    session, sha, argv = flashed
+    plan_path = session / "build" / "flash_plan.json"
+    image = next(p for p in (session / "build" / "stage3").glob("*boot_b*"))
+    image.unlink()
+    _no_device(monkeypatch)
+    monkeypatch.setattr(kit, "execute_flash", lambda *_a, **_k: pytest.fail("flashed again"))
+    for extra in (["--execute"], []):
+        with pytest.raises(ValueError, match="flashed plan was kept"):
+            kit.main([*argv, *extra])
+        assert sha256_file(plan_path) == sha
+
+
+def test_build_keeps_the_flashed_plan_too(
+    monkeypatch: pytest.MonkeyPatch, flashed: tuple[Path, str, list[str]], synthetic_env: dict[str, Path]  # noqa: F811
+) -> None:
+    """codex review 10 P2-06."""
+    session, sha, _argv = flashed
+    build = ["build", "--backup-dir", str(synthetic_env["backup_dir"]), "--out-dir", str(session / "build")]
+    build += ["--tools-dir", str(synthetic_env["tools_dir"]), "--adb-pubkey", str(synthetic_env["adb_pubkey"])]
+    assert kit.main([*build, "--profile", PROFILE_3]) == 0
+    assert sha256_file(session / "build" / "flash_plan.json") == sha
+    with pytest.raises(ValueError, match="flashed plan was kept"):
+        kit.main([*build, "--profile", PROFILE_2])
+    assert sha256_file(session / "build" / "flash_plan.json") == sha
+
+
+@pytest.mark.parametrize("verdict", ["FAIL", "PASS"])
+def test_only_a_run_that_passed_its_check_is_finished(
+    flashed: tuple[Path, str, list[str]], verdict: str  # noqa: F811
+) -> None:
+    """codex review 10 P2-07: the report is written as well when the final check fails."""
+    session, sha, argv = flashed
+    write_json(session / "auto_execution_report.json", {"flash": {"plan_sha256": sha}, "verify": {"overall_status": verdict}})
+    other = [PROFILE_2 if a == PROFILE_3 else a for a in argv]
+    if verdict == "PASS":
+        assert kit.main(other) == 0 and sha256_file(session / "build" / "flash_plan.json") != sha
+        return
+    with pytest.raises(ValueError, match="flashed plan was kept"):
+        kit.main(other)
+
+
+def test_the_plan_that_was_built_is_the_plan_that_is_flashed(
+    monkeypatch: pytest.MonkeyPatch, synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """codex review 10 P2-08: without --expected-plan-sha256 nothing tied the flash to the plan that was just built."""
+    seen: list[Any] = []
+    _no_device(monkeypatch)
+    monkeypatch.setattr(kit, "execute_flash", lambda _p, **k: seen.append(k["expected_plan_sha256"]) or {"reset_sent": True})
+    monkeypatch.setattr(kit, "provision_android", lambda **k: seen.append(k["expected_plan_sha256"]) or {})
+    argv = ["auto", "--profile", PROFILE_3, "--work-dir", str(tmp_path / "s"), "--backup-dir", str(synthetic_env["backup_dir"])]
+    argv += ["--tools-dir", str(synthetic_env["tools_dir"]), "--adb-pubkey", str(synthetic_env["adb_pubkey"]), "--reuse-backup"]
+    assert kit.main([*argv, "--execute"]) == 0
+    assert seen == [sha256_file(tmp_path / "s" / "build" / "flash_plan.json")] * 2
+
+
+# ---------------------------------------------------------------- what the check of an interrupted write says
+
+
+def _resumed(session: Path) -> Path:
+    """The partitions were written an hour ago; the window has just started to continue from there."""
+    run = session / "build" / "flash-run"
+    write_json(run / "flash_state.json", {"status": "FLASH_AND_READBACK_VERIFIED", "device_mutated": True})
+    past = time.time() - 3600
+    import os
+
+    os.utime(run / "flash_state.json", (past, past))
+    write_json(run / "active_write_intent.json", {"state": "failed_reconcile_required", "started_epoch": time.time() - 60})
+    return run
+
+
+def test_a_resumed_run_that_was_cut_off_is_described_by_its_own_record(tmp_path: Path) -> None:
+    """agy review 8 P1-2: "no record of this session", and the advice for a device that keeps restarting."""
+    run = _resumed(tmp_path)
+    assert rt.reconcile_workspace_state(tmp_path)["status"] == "partial_write_detected"
+    write_json(run / ANDROID_STAGE_STATE, {"status": "ANDROID_STAGE_WRITING", "pending_partitions": ["init_boot_a"]})
+    rep = rt.reconcile_workspace_state(tmp_path)
+    assert rep["runs"][0]["pending_partitions"] == ["init_boot_a"] and rep["recommended_fault_scenario"] is None
+    write_json(run / ANDROID_STAGE_STATE, {"status": "ANDROID_STAGE_VERIFIED"})
+    assert rt.reconcile_workspace_state(tmp_path)["status"] == "safe_to_clear"
+    write_json(run / OPENWRT_BOOT_FLAG_STATE, {"status": "OPENWRT_BOOT_FLAG_WRITING", "pending_partitions": ["misc+2048"]})
+    rep = rt.reconcile_workspace_state(tmp_path)
+    assert rep["status"] == "partial_write_detected" and rep["recommended_fault_scenario"] == "usb_bootloop"
+
+
+def test_both_records_are_reported_and_acknowledged_at_once(tmp_path: Path) -> None:
+    """agy review 8 P2-3."""
+    run = tmp_path / "build" / "flash-run"
+    write_json(run / ANDROID_STAGE_STATE, {"status": "ANDROID_STAGE_WRITING", "pending_partitions": ["trustos_a"]})
+    write_json(run / OPENWRT_BOOT_FLAG_STATE, {"status": "OPENWRT_BOOT_FLAG_WRITING"})
+    rep = rt.reconcile_workspace_state(tmp_path)
+    assert rep["runs"][0]["boot_flag_interrupted"] and rep["runs"][0]["android_stage_interrupted"]
+    assert OPENWRT_BOOT_FLAG_STATE in rep["runs"][0]["files"] and "启动标记" in rep["summary_zh"]
+    rep = _unlock(tmp_path)
+    assert rep["status"] == "clean" and rep["unfinished_partitions"] == ["trustos_a"]
+
+
+# ---------------------------------------------------------------- the model on the label
+
+
+@pytest.mark.parametrize("module", ["flash_images", "brom_backup"])
+@pytest.mark.parametrize("flag", [False, True])
+def test_a_confirmation_left_in_the_shell_does_not_count(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, module: str, flag: bool
+) -> None:
+    """codex review 10 P0-01: the two scripts can also be started without kit.py."""
+    seen: list[str | None] = []
+    monkeypatch.setenv(bb.CONFIRMED_MODEL_ENV, "MU3356")
+    monkeypatch.delenv("F50PRO_GUI_WORKER", raising=False)
+    note = lambda *_a, **_k: seen.append(bb.os.environ.get(bb.CONFIRMED_MODEL_ENV)) or {}  # noqa: E731
+    monkeypatch.setattr(fi, "execute_flash", note)
+    monkeypatch.setattr(bb, "run_brom_backup", note)
+    argv = ["--plan", str(tmp_path / "p.json")] if module == "flash_images" else ["--output-dir", str(tmp_path)]
+    monkeypatch.setattr(sys, "argv", [module, *argv, *(["--confirm-mu3356"] if flag else [])])
+    assert {"flash_images": fi, "brom_backup": bb}[module].main() == 0
+    assert seen == ["MU3356" if flag else None]
+
+
+@pytest.mark.parametrize(
+    "confirmed, model, ok", [(True, ("", False), True), (True, ("MU3356", True), False), (False, ("", False), False), (True, ("ZTE1", False), True)]
+)
+def test_a_device_that_keeps_restarting_can_still_be_rescued(
+    monkeypatch: pytest.MonkeyPatch, confirmed: bool, model: tuple[str, bool], ok: bool
+) -> None:
+    """agy review 8 P1-1: it was in download mode for a second, gone at the next look, and refused although confirmed."""
+    looks: list[int] = []
+
+    def usb() -> list[tuple[int, int]]:
+        looks.append(1)
+        return [(0x1782, 0x4D00)] if len(looks) % 2 else []
+
+    monkeypatch.setattr(bb, "refuse_unsupported_model_before_spd_dump", real_guard)  # it calls itself for another look
+    monkeypatch.setattr(bb, "spd_candidate_usb_devices", usb)
+    monkeypatch.setattr(bb, "probe_connected_zte_model", lambda _host="auto": model)
+    monkeypatch.setattr(bb.time, "sleep", lambda _s: None)
+    monkeypatch.setenv(bb.CONFIRMED_MODEL_ENV, "MU3356" if confirmed else "")
+    if ok:
+        assert real_guard() == ""
+        monkeypatch.setattr(bb, "spd_candidate_usb_devices", lambda: [(0x1782, 0x4D00), (0x19D2, 0x0246)])
+    with pytest.raises(bb.UnsupportedDeviceModel, match="more than one device" if ok else "kept changing"):
+        real_guard()
+
+
+# ---------------------------------------------------------------- what a report shows
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "wifi_password=Secret123", "webui_password: Secret123", "root_password = Secret123", "wifi_ssid=Secret123",
+        "{'wifi_password': 'Secret123'}", "密码: <Secret123", "热点名称：<Secret123>", "SSID <Secret123>",
+        "Command '['C:/x/adb.exe', '-s', 'Secret123', 'install']' timed out", 'args ["-s", "Secret123", "shell"]',
+    ],
+)  # fmt: skip
+def test_no_spelling_of_a_secret_reaches_a_report(raw: str) -> None:
+    """agy review 8 P0-1 and P0-2."""
+    clean = ir.sanitize_public_text(raw)
+    assert "Secret123" not in clean and ir.sanitize_public_text(clean) == clean
+    if "password" in raw or "ssid" in raw:
+        assert "Secret123" not in sanitize_diagnostic_text(raw)
+
+
+def test_json_reports_stay_json() -> None:
+    raw = json.dumps({"wifi_password": 'a"b\\c', "ok": True, "root_password": "x"})
+    assert json.loads(sanitize_diagnostic_text(raw)) == {"wifi_password": "<REDACTED>", "ok": True, "root_password": "<REDACTED>"}
+
+
+def test_an_adb_timeout_does_not_name_the_device(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def hang(cmd: list[str], **k: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd, k["timeout"])
+
+    monkeypatch.setattr(pa.subprocess, "run", hang)
+    with pytest.raises(RuntimeError, match=r"adb install x\.apk timed out after 120 s") as err:
+        pa._adb(tmp_path / "adb", ["install", "x.apk"], serial="SER777", timeout=120.0)
+    assert "SER777" not in str(err.value) and err.value.__cause__ is None
+
+
+# ---------------------------------------------------------------- the window
+
+
+def test_a_failed_update_can_be_cleared_without_a_restart(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """agy review 8 P3-1."""
+
+    def hook(app: Any) -> None:
+        app.kit_store_dir = tmp_path / "store"
+        app.kit_store_dir.mkdir()
+        app._refresh_revert_button()
+        assert str(app.btn_revert_patch["state"]) == "disabled"
+        (app.kit_store_dir / ".activation_tx.json").write_text("{}", encoding="utf-8")
+        app._set_active_kit(app.active_kit_root, app.active_kit_version)
+        assert str(app.btn_revert_patch["state"]) == "normal"
+
+    _gui(monkeypatch, tmp_path, hook)
+
+
+def test_the_window_says_that_a_system_is_still_incomplete() -> None:
+    from gui.flasher_app import _format_reconcile_summary, _format_rescue_slot_status
+
+    rep = {"status": "clean", "unfinished_partitions": ["boot_b"], "summary_zh": "x", "recommended_action": "y"}
+    assert "状态干净" not in _format_reconcile_summary(rep) and "状态干净" in _format_reconcile_summary({**rep, "unfinished_partitions": []})
+    slots = {"a": {"detected_role": "empty_or_unbootable"}, "b": {"detected_role": "openwrt_write_unfinished"}}
+    assert "重新刷一次" in _format_rescue_slot_status({"slots": slots, "targets": []})

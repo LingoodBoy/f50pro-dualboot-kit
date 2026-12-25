@@ -186,9 +186,10 @@ def test_a_profile_that_does_not_repair_an_interrupted_write_cannot_hide_it(synt
             (run / ANDROID_STAGE_STATE).write_text("null", encoding="utf-8")
         with pytest.raises(ValueError, match="方案 3 重新刷完"):
             _run_flash(plan_path, FlashSession(dev, out))
+    _unlock(tmp_path / "s")  # repairs nothing
+    with pytest.raises(ValueError, match="方案 3 重新刷完"):
+        _run_flash(plan_path, FlashSession(dev, out))
     assert dev.writes == []
-    _unlock(tmp_path / "s")
-    assert _run_flash(plan_path, FlashSession(dev, out))["status"] == "FLASH_AND_READBACK_VERIFIED"
 
 
 def test_a_finished_flash_settles_an_older_boot_flag_record(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
@@ -573,7 +574,8 @@ def test_a_flash_refused_before_it_began_lets_the_device_boot_again(
     _no_device(monkeypatch)
     monkeypatch.setattr(kit, "run_brom_backup_session", lambda *_a, **_k: ({}, Sess()))
     monkeypatch.setattr(kit, "inspect_backup_dir", lambda *_a, **_k: {})
-    monkeypatch.setattr(kit, "build_profile", lambda **_k: {"profile": PROFILE_2, "total_brom_write_bytes": 1})
+    plan = {"profile": PROFILE_2, "total_brom_write_bytes": 1}
+    monkeypatch.setattr(kit, "build_profile", lambda **k: write_json(k["out_dir"] / "flash_plan.json", plan) or plan)
     monkeypatch.setattr(kit, "execute_flash", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("Insufficient free disk space")))
     with pytest.raises(RuntimeError, match="Insufficient"):
         kit.main(["auto", "--profile", PROFILE_2, "--work-dir", str(tmp_path / "s"), "--tools-dir", str(synthetic_env["tools_dir"]), "--execute"])

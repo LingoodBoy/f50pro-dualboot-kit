@@ -90,8 +90,8 @@ _LABELLED_QUOTED_RE = re.compile(
     # In “热点名称：”不能为空 the second mark closes the label: it does not open a value.
     rf"((?<!“){_LABEL}{_SEPARATOR}|{_LABEL}{_SEPARATOR}(?!”)|(?:pass(?:word|wd|phrase)|psk){_SEPARATOR}){_QUOTED}", re.I
 )
-_LABELLED_RE = re.compile(rf"({_LABEL}{_SEPARATOR})(?![\"'“”<\s])[^\r\n,;，；]+", re.I)
-_SSID_WORD_RE = re.compile(rf"(?<![A-Za-z0-9])(SSID[^\S\r\n]+)(?:{_QUOTED}|(?![<\"'“”])[^\s,;:=：]+)", re.I)
+_LABELLED_RE = re.compile(rf"({_LABEL}{_SEPARATOR})(?!{_PLACEHOLDER})(?![\"'“”\s])[^\r\n,;，；]+", re.I)
+_SSID_WORD_RE = re.compile(rf"(?<![A-Za-z0-9])(SSID[^\S\r\n]+)(?:{_QUOTED}|(?!{_PLACEHOLDER})(?![\"'“”])[^\s,;:=：]+)", re.I)
 
 
 def sanitize_public_text(
@@ -135,6 +135,7 @@ def sanitize_public_text(
     # adb prints the serial number as `device 'X' not found`, and our own messages echo `adb -s X ...`.
     out = re.sub(r"\b(device\s+)(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\")", r"\1'<SERIAL>'", out, flags=re.I)
     out = re.sub(r"(?<!\S)(-s\s+)(?![<-])\S+", r"\1<SERIAL>", out)
+    out = re.sub(r"(['\"]-s['\"],\s*)(['\"])(?!<)[^'\"\r\n]+\2", r"\1\2<SERIAL>\2", out)  # a whole command, printed as a list
     out = re.sub(r"(?<![\w:.])(?=[0-9a-f]*:[0-9a-f]*:)[0-9a-f:]+(?:(?:\.\d{1,3}){3})?(?![\w:])", _mask_ipv6, out, flags=re.I)
     out = re.sub(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.]*\d)", _mask_ipv4, out)
     # Serial numbers, phone/SIM numbers, digests and keys: none of them help to locate a bug.

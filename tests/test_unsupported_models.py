@@ -544,7 +544,7 @@ def test_an_unfinished_write_keeps_the_lock_whatever_the_clock_says(tmp_path: Pa
     assert not attempt(), "still unfinished, whoever left it"
     assert attempt(flash_state=("FLASH_AND_READBACK_VERIFIED", True)), "nothing is half written: the set-up can go on"
     assert attempt(), "an earlier attempt finished that write"
-    assert not attempt(flash_state=("ROLLBACK_WRITTEN_RESET_UNCONFIRMED", True)), "not known to have been read back"
+    assert attempt(flash_state=("ROLLBACK_WRITTEN_RESET_UNCONFIRMED", True)), "read back; only the restart is not confirmed"
     assert attempt(flash_state=("FLASH_FAILED", False))
     for status in ("ANDROID_STAGE_WRITING", "ANDROID_BOOT_FLAG_WRITING"):
         assert not attempt(android_stage_state=(status, True))

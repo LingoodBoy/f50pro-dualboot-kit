@@ -24,9 +24,11 @@ from typing import Any, Callable
 
 from brom_backup import (
     _IN_MEMORY_READBACK_MAX,
+    CONFIRM_MU3356_HELP,
     FATAL_SPD_RE,
     SpdSession,
     _explain_libusb_error,
+    apply_model_confirmation,
     erase_partition_fenced,
     open_sprd4_session,
     parse_partition_xml,
@@ -65,7 +67,7 @@ from common import (
     parse_avb_footer,
     parse_boot_control,
     plan_identity_matches_backup,
-    refuse_interrupted_android_stage,
+    refuse_unfinished_slot,
     parse_newc_cpio,
     read_json,
     repack_boot_v4_with_avb,
@@ -77,8 +79,11 @@ from common import (
     pulse_heartbeat,
     session_heartbeat,
     settle_boot_flag_records,
+    settle_unfinished_partitions,
     sha256_file,
     write_json,
+    unfinished_in_slot,
+    unfinished_partitions,
     unresolved_write,
 )
 
@@ -131,6 +136,12 @@ def _is_expected_openwrt_ext4_drift(live_buf: bytes, bak_hdr: bytes) -> bool:
     bak_mnt = struct.unpack_from("<H", bak_hdr, 0x434)[0]
     live_mnt = struct.unpack_from("<H", live_buf, 0x434)[0]
     return 0 <= (live_mnt - bak_mnt) <= 32
+
+
+def _is_mounted_since(live_hdr: bytes, target_hdr: bytes) -> bool:
+    """OpenWrt has mounted this image after it was written. Mounting changes the superblock: exactly the planned header
+    in front of other data means that the write itself was cut off."""
+    return live_hdr != target_hdr and _is_expected_openwrt_ext4_drift(live_hdr, target_hdr)
 
 
 def _is_expected_openwrt_boot_log_drift(live_boot: bytes, bak_boot: bytes) -> bool:
@@ -1295,8 +1306,9 @@ def execute_flash(
         if _has_unsafe_link(run_dir):
             raise ValueError(f"Refusing symlink/reparse flash-run directory: {run_dir}")
         run_dir.mkdir(parents=True, exist_ok=True)
-        earlier = unresolved_write(run_dir / "flash_state.json")
-        _refuse_plan_that_hides_an_interrupted_write(plan, earlier)
+        earlier, half_written = unresolved_write(run_dir / "flash_state.json"), unfinished_partitions(run_dir)
+        _refuse_plan_that_hides_an_interrupted_write(plan, earlier, half_written, allow_dirty_target=allow_dirty_target)
+        attempt_id = {"plan_sha256": plan_sha256, "unit_identity_sha256": _plan_unit(plan)}
         # The record of a finished flash stays true, and --resume needs it, until this attempt really writes something.
         finished_before = _finished_flash_on_record(run_dir)
         stage_dir = _make_private_stage_dir(run_dir, prefix=".stage-")
@@ -1368,6 +1380,7 @@ def execute_flash(
                 fail_state = {
                     "status": "FLASH_FAILED",
                     "profile": plan["profile"],
+                    **attempt_id,
                     "failed_stage": "connect_sprd4",
                     "error": str(exc) or "Failed to connect to F50 Pro SPRD4/BROM port",
                     "device_mutated": earlier is not None,
@@ -1406,6 +1419,7 @@ def execute_flash(
         accepted_live_bcab: bytes | None = None
         reconciling_committed_bcab = False
         any_write_attempted = False
+        active_slot = str(plan.get("expected_live_misc_suffix") or f"_{android_slot}")[1:]
         failed_stage = "precheck_gpt"
 
         def _op_key(o: dict[str, Any]) -> tuple[str, str, int]:
@@ -1422,6 +1436,7 @@ def execute_flash(
                 writing = {
                     "status": "FLASH_WRITING",
                     "profile": plan["profile"],
+                    **attempt_id,
                     "failed_stage": failed_stage,
                     "device_mutated": True,
                     "pending_operations": [
@@ -1453,12 +1468,16 @@ def execute_flash(
                 )
             is_bcab = part == "misc" and offset == MISC_BC_OFFSET
             live = before_full[offset : offset + sz]
-            if live == data or (
+            if live == data:
+                return data, True, False
+            if (
                 reconciling_committed_bcab
                 and is_bcab
                 and _is_expected_openwrt_bcab_drift(live, data, android_slot=android_slot, openwrt_slot=openwrt_slot)
             ):
-                return data, True, False
+                openwrt = parse_boot_control(before_full)["slots"][openwrt_slot]
+                # Without any tries left U-Boot does not start OpenWrt any more: write the block again.
+                return data, bool(openwrt["successful"] or openwrt["tries_remaining"]), False
             live_sha, exp_before = sha256_bytes(live), op.get("expected_before_sha256")
             if not allow_dirty_target:
                 if not exp_before:
@@ -1517,6 +1536,7 @@ def execute_flash(
             live_misc_pre = sess.read_part("misc", len(stock_misc_bytes), "misc_id_probe_slot.bin")
             sess.safe_unlink("misc_id_probe_slot.bin")
             live_bcab_pre = parse_boot_control(live_misc_pre)
+            active_slot = str(live_bcab_pre.get("suffix") or "")[1:]
             expected_misc_suffix = str(plan.get("expected_live_misc_suffix") or f"_{android_slot}")
             is_ow_active_plan = bool((plan.get("non_fresh_detected") or {}).get("openwrt_active_in_misc")) and (
                 expected_misc_suffix == f"_{openwrt_slot}"
@@ -1614,7 +1634,7 @@ def execute_flash(
                             all_exact_target = False
                             with f_probe.open("rb") as tfh:
                                 target_hdr_p = tfh.read(4096)
-                            if _is_expected_openwrt_ext4_drift(raw_probe[:4096], target_hdr_p):
+                            if _is_mounted_since(raw_probe[:4096], target_hdr_p):
                                 if (backup_dir / "fulldumpdb").is_file():
                                     with (backup_dir / "fulldumpdb").open("rb") as bfh:
                                         bak_hdr_p = bfh.read(4096)
@@ -1732,7 +1752,7 @@ def execute_flash(
                     elif part == "fulldumpdb":
                         with fpath.open("rb") as tfh:
                             target_hdr = tfh.read(4096)
-                        post_boot_drift_ok = _is_expected_openwrt_ext4_drift(existing[:4096], target_hdr)
+                        post_boot_drift_ok = _is_mounted_since(existing[:4096], target_hdr)
                         drift_scope = "ext4_superblock_header"
                     if post_boot_drift_ok:
                         rec = {
@@ -1915,7 +1935,7 @@ def execute_flash(
             # Offset writes (e.g. misc+2048 BCAB trial block) written LAST after all partitions verify
             for op in wof_ops:
                 part = op["partition"]
-                offset = op["offset"]
+                offset = int(op["offset"])
                 sz = op["size_bytes"]
                 exp_wof_sha = op["sha256"]
                 failed_stage = f"offset_pre_read:{part}+{offset}"
@@ -1969,13 +1989,18 @@ def execute_flash(
             failed_stage = "completed"
             if any(o["partition"] == "misc" and int(o.get("offset", 0)) == MISC_BC_OFFSET for o in wof_ops):
                 settle_boot_flag_records(run_dir)
+            settle_unfinished_partitions(run_dir, [o["partition"] for o in w_ops])
             if not prof_cfg["openwrt"]:  # profile 1 has just rewritten the whole Android slot
                 _settle_android_stage(run_dir, sorted(o["partition"] for o in w_ops))
         except Exception as exc:
             diag = _probe_failure_diag(sess, exc)
             session_closed = True
+            boots_half_written = bool(
+                unfinished_in_slot(half_written, active_slot, "android" if active_slot == android_slot else "openwrt")
+            )
             safe_abort_reboot = bool(
                 not any_write_attempted
+                and not boots_half_written
                 and diag.get("responsive") is True
                 and diag.get("transport_lost") is False
             )
@@ -1991,6 +2016,13 @@ def execute_flash(
                 diag["note"] = _abort_note(abort_reset_sent, earlier)
             else:
                 abort_reset_sent = False
+                if boots_half_written and not any_write_attempted:
+                    diag["note"] = (
+                        f"这次没有写入，也没有让设备重启：它要启动的 _{active_slot} 槽上次没有写完整。"
+                        "请先解决上面的错误，再用同一个方案重新刷完 / nothing written and not restarted: "
+                        f"slot _{active_slot}, which it would boot, is still half written."
+                    )
+                    print(f"[WARN] {diag['note']}", file=sys.stderr, flush=True)
             pending = [
                 {
                     "op": o["op"],
@@ -2004,6 +2036,7 @@ def execute_flash(
             fail_state = {
                 "status": "FLASH_FAILED",
                 "profile": plan["profile"],
+                **attempt_id,
                 "failed_stage": failed_stage,
                 "error": str(exc),
                 "device_mutated": bool(any_write_attempted or earlier),
@@ -2083,7 +2116,20 @@ def execute_flash(
             lk.release()
 
 
+def restore_flash_result(run_dir: Path) -> None:
+    """flash_state.json is written first: when the power goes between the two files, only the second one is missing."""
+    state, result = run_dir / "flash_state.json", run_dir / "flash_result.json"
+    try:
+        rec, written = read_json(state), state.stat()
+        if rec["status"] == "FLASH_AND_READBACK_VERIFIED" and not result.exists():
+            write_json(result, rec)
+            os.utime(result, ns=(written.st_atime_ns, written.st_mtime_ns))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
 def _finished_flash_on_record(run_dir: Path) -> bool:
+    restore_flash_result(run_dir)
     try:
         records = [read_json(run_dir / name) for name in ("flash_state.json", "flash_result.json")]
         return all(rec["status"] == "FLASH_AND_READBACK_VERIFIED" for rec in records)
@@ -2092,37 +2138,70 @@ def _finished_flash_on_record(run_dir: Path) -> bool:
 
 
 def _settle_android_stage(run_dir: Path, done: list[str]) -> None:
-    """The Android slot was just written and read back: that answers a record of an earlier write that was cut off."""
+    """The Android slot was just written and read back: that answers a record of an earlier write that was cut off.
+
+    Also one about the boot flag: profile 1 only starts writing when a valid misc+2048 points to the Android slot.
+    """
+    settle_unfinished_partitions(run_dir, [*done, "android"])
     record = run_dir / ANDROID_STAGE_STATE
     if record.is_file() and not is_link_or_reparse(record):
         settled = {"status": "ANDROID_STAGE_VERIFIED", "device_mutated": True, "failed_stage": None}
         write_json(record, {**settled, "completed_partitions": done, "pending_partitions": []})
 
 
-def _refuse_plan_that_hides_an_interrupted_write(plan: dict[str, Any], earlier: dict[str, Any] | None) -> None:
-    """Success replaces the record of an earlier write, so this plan has to rewrite everything that one left half done."""
+def _plan_unit(plan: dict[str, Any]) -> str | None:
+    return (plan.get("device_identity") or {}).get("unit_identity_sha256")
+
+
+def _refuse_plan_that_hides_an_interrupted_write(
+    plan: dict[str, Any], earlier: dict[str, Any] | None, half_written: set[str], *, allow_dirty_target: bool = False
+) -> None:
+    """Success replaces the record of an earlier write, so this plan has to rewrite everything that one left half done.
+
+    An OpenWrt that does not start falls back to Android: with a half-written Android slot that is no way back.
+    """
     android_only = plan["profile"] == "1-android-ufi"
-    way_out = (
-        "或者到「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」核查并解锁，再换方案 / "
-        "Refusing: an earlier write was cut off and this profile does not repair it; finish the earlier profile, or run "
-        "`kit.py reconcile-state` first."
-    )
     if earlier and earlier.get("status") == "UNREADABLE_RECORD":
         raise ValueError(
             "拒绝开始：上次的刷机记录文件已损坏，看不出写到了哪一步。请到「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」"
             "核查并解锁后再刷 / Refusing: flash_state.json is damaged; run `kit.py reconcile-state` first."
         )
+    unit = (earlier or {}).get("unit_identity_sha256")
+    if unit and unit != _plan_unit(plan):
+        raise ValueError(
+            "拒绝开始：这个工作目录里有另一台设备没有写完的记录，继续刷会把它盖掉。请给这台设备换一个新的空目录，重新备份后再刷；"
+            "确认就是同一台设备的话，先到「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」核查并解锁 / Refusing: this directory "
+            "records an unfinished write on another device; use a new directory for this one."
+        )
     if earlier and (earlier.get("profile") == "1-android-ufi") != android_only:
-        slot = "OpenWrt" if android_only else "安卓"
-        raise ValueError(f"拒绝开始：上次刷机写到一半中断了，{slot}可能只写了一部分，而现在选的方案不会修复它。请用原来的方案重新刷完，{way_out}")
+        if android_only:
+            way_out = (
+                "OpenWrt 可能只写了一部分，而方案 1 不会修复它。请用原来的方案重新刷完；不要 OpenWrt 了，就先到"
+                "「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」核查并解锁，再刷方案 1"
+            )
+        else:  # unlocking would not help: the Android slot stays incomplete
+            way_out = "安卓可能只写了一部分，而现在选的方案不会修复它。请先用方案 1 重新刷完，再换方案"
+        raise ValueError(
+            f"拒绝开始：上次刷机写到一半中断了，{way_out} / Refusing: an earlier write was cut off and this profile does not "
+            f"repair it; finish the earlier profile{', or run `kit.py reconcile-state`' if android_only else ''} first."
+        )
+    android = str(plan.get("android_slot") or "a")
+    if android_only or not unfinished_in_slot(half_written, android, "android"):
+        return
     if plan["profile"] == "2-dual-stock-openwrt":
-        try:
-            refuse_interrupted_android_stage(Path(plan["out_dir"]))
-        except ValueError as exc:
-            raise ValueError(
-                "拒绝开始：上次用方案 3 写安卓系统时中断了，安卓可能只写了一部分，而它是 OpenWrt 起不来时的退路。"
-                f"请用方案 3 重新刷完，{way_out}"
-            ) from exc
+        raise ValueError(
+            "拒绝开始：上次写安卓系统时中断了，安卓可能只写了一部分，而它是 OpenWrt 起不来时的退路，方案 2 不会修复它。"
+            "请用方案 3 重新刷完（上次用的是方案 1，就用方案 1），安卓写完整后再换方案 / Refusing: the Android slot is half "
+            "written and this profile does not repair it; finish the earlier profile first."
+        )
+    if not unfinished_in_slot(half_written, opposite_slot(android), "openwrt") and not allow_dirty_target:
+        raise ValueError(
+            "拒绝开始：安卓系统上次没有写完整，而它是 OpenWrt 起不来时的退路，现在重写 OpenWrt 不安全，这次没有写入设备。请先把安卓写完："
+            "上次用的是方案 3，就接着做（图形版选「是」，命令行版加 --resume）；上次用的是方案 1，就用方案 1 重新刷完。"
+            "OpenWrt 开不了机时，先用「故障 1」只读检测，选 OpenWrt 槽修复启动。两个系统都确定开不了机，才在命令行版加 "
+            "--allow-dirty-target 重写 / Refusing: the Android slot, which OpenWrt falls back to, is half written; finish it "
+            "first (--resume, or profile 1), or pass --allow-dirty-target if neither system starts any more."
+        )
 
 
 def _abort_note(reset_sent: bool, earlier: dict[str, Any] | None) -> str:
@@ -2190,7 +2269,7 @@ def execute_rollback_a(
         raise ValueError("Refusing symlink/reparse backup_dir or out_dir during rollback")
     if _has_unsafe_link(plan_path.parent):
         raise ValueError(f"Refusing symlink/reparse plan directory: {plan_path.parent}")
-    refuse_interrupted_android_stage(out_dir)
+    refuse_unfinished_slot(out_dir, str(plan.get("android_slot") or "a"), "android")
     ws_locks = _acquire_workspace_locks([plan_path.parent, out_dir]) if execute else []
     rb_stage_dir: Path | None = None
     sess: Any = None
@@ -2530,7 +2609,9 @@ def main() -> int:
     parser.add_argument("--board-id", help="Expected target board_id (0..6)")
     parser.add_argument("--expected-plan-sha256", help="Require flash_plan.json SHA-256 to match an approved dry-run digest")
     parser.add_argument("--execute", action="store_true", help="Actually flash device (default is dry-run)")
+    parser.add_argument("--confirm-mu3356", action="store_true", help=CONFIRM_MU3356_HELP)
     args = parser.parse_args()
+    apply_model_confirmation(args.confirm_mu3356)
     p = args.plan if args.plan.is_absolute() else (REPO_ROOT / args.plan)
     exp_fl_sha = str(args.expected_plan_sha256 or "").strip()
     if args.execute and not exp_fl_sha:

@@ -1532,6 +1532,22 @@ def _op(
     return item
 
 
+def _refuse_short_rootfs(path: Path) -> None:
+    """An ext4 image states its own size. A copy that broke off still starts with a perfectly good header."""
+    with path.open("rb") as fh:
+        head = fh.read(0x800)
+    if len(head) < 0x800 or head[0x438:0x43A] != b"\x53\xef":
+        return
+    low, log_size, high = (struct.unpack_from("<I", head, off)[0] for off in (0x404, 0x418, 0x550))
+    has_high = struct.unpack_from("<I", head, 0x460)[0] & 0x80
+    want = ((high << 32 if has_high else 0) | low) * (1024 << min(log_size, 6))
+    if path.stat().st_size < want:
+        raise ValueError(
+            f"OpenWrt 根文件系统镜像不完整（{path.stat().st_size} 字节，应为 {want} 字节），请删除它后重新下载 / "
+            f"Truncated root filesystem image: {path.name}; delete it and run `kit.py fetch-assets` again."
+        )
+
+
 def verify_magisk_runtime(plan: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
     """Check the exact runtime staged by the approved plan before any device writes."""
     runtime = plan.get("magisk_runtime") or {}
@@ -1700,6 +1716,7 @@ def build_profile(
         for req in (k_path, ram_path, rootfs_path):
             if is_link_or_reparse(req) or not req.is_file():
                 raise FileNotFoundError(f"Missing or unsafe OpenWrt base asset: {req}. Run fetch_assets.py first.")
+        _refuse_short_rootfs(rootfs_path)
 
         for src_p, dst_p in bsp_sync_pairs(effective_android_slot, effective_openwrt_slot):
             sf = backup_dir / src_p
@@ -1711,7 +1728,7 @@ def build_profile(
                 raise ValueError(
                     f"Source {src_p} ({sf.stat().st_size} B) exceeds target {dst_p} capacity ({dst_cap} B)"
                 )
-            if file_is_all_zero(sf):
+            if src_p.startswith(("uboot_", "sml_")) and file_is_all_zero(sf):  # an empty logo partition is normal
                 raise ValueError(
                     f"拒绝构建：备份里正在使用的 {src_p} 全是零，用它写 {dst_p} 会让设备无法开机，请重新备份 / "
                     f"Refusing to copy an all-zero {src_p}: a slot without it cannot boot"

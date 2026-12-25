@@ -1711,13 +1711,18 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "重新检测 USB 设备",
         }
 
-    if "the last android slot write was interrupted" in low:
+    if (
+        "the last android slot write was interrupted" in low
+        or "the last openwrt slot write was interrupted" in low
+        or "refusing: the android slot" in low
+    ):
+        cut, other = ("OpenWrt", "安卓") if "the last openwrt slot write" in low else ("安卓", "OpenWrt")
         return {
-            "code": "ANDROID_STAGE_INTERRUPTED",
-            "title": "安卓槽没有写完，已拒绝切换到安卓，设备没有被改动",
-            "cause": "上次写入安卓槽时中断，安卓槽可能只写了一部分，现在切换过去会无法开机。",
+            "code": "ANDROID_STAGE_INTERRUPTED" if cut == "安卓" else "OPENWRT_SLOT_INTERRUPTED",
+            "title": f"{cut}槽没有写完，已停止操作，设备没有被改动",
+            "cause": f"上次写入{cut}槽时中断，{cut}槽可能只写了一部分，启动它可能再也开不了机。",
             "steps": [
-                "先继续使用 OpenWrt，不要切换到安卓。",
+                f"{other}还能用的话先继续用{other}，不要切换到{cut}。",
                 "打开「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」做只读核查，按核查结果里的建议处理。",
             ],
             "fix_action": "open_fault_interrupted_lock",
@@ -1756,7 +1761,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "steps": [
                 "打开「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」，先点「① 只读核查中断锁与写入状态」。",
                 "核查结果为「可安全解锁」时直接点「② 按核查结果安全解锁」；",
-                "若提示「检测到部分写入」，请先按核查结果里的建议修复，再回来解锁。",
+                "若提示「检测到部分写入」，请按核查结果里写的步骤和先后顺序做。解锁不会修好没写完的系统，补写完整之前它不能启动。",
             ],
             "fix_action": "open_fault_interrupted_lock",
             "fix_label": "打开中断核查与安全解锁",
@@ -2113,7 +2118,8 @@ def sanitize_diagnostic_text(
         flags=re.I,
     )
     out = re.sub(
-        r"\b((?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|sta_ssid|ssid|imei|meid|iccid|imsi)\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;&'\"]+)",
+        # Not \b: in wifi_password there is none in front of "password".
+        r"(?<![A-Za-z0-9])((?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|sta_ssid|ssid|imei|meid|iccid|imsi)'?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;&'\"]+)",
         r"\1<REDACTED>",
         out,
         flags=re.I,
