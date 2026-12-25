@@ -2606,6 +2606,8 @@ def run_brom_backup_session(
             "Live BROM backup enters SPRD4:AutoD (optional WebUI/SSH/ADB reboot) and reads full flash; "
             "pass authorize_device_reboot=True / --authorize-device-reboot."
         )
+    for folder in (output_dir, flash_run_dir):  # the second one is only named to spd_dump after the whole backup
+        _refuse_unencodable_path(folder)
     _ensure_clean_backup_dir(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     flash_run_dir.mkdir(parents=True, exist_ok=True)

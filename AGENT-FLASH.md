@@ -23,7 +23,7 @@ This document defines the strict deterministic execution protocol for any AI cod
 - If it stops with `more than one device it could catch`, have the human unplug every other ZTE / OpenWrt device. There is no flag to skip this.
 - Source checkouts need `F50PRO_PATCH_PUBKEY_HEX` (the Release `pubkey.usign` key) for `provision-openwrt` / `auto --execute`, or `--skip-openwrt-updater`.
 - After a standalone `kit.py backup`, continue with `kit.py auto --reuse-backup` on the same `--work-dir`; `auto` without it refuses to back up into a non-empty directory.
-- If all partitions were written and verified but a later step failed, boot the device into OpenWrt and repeat the same `kit.py auto … --execute` with `--reuse-backup --resume`: it keeps the plan that was flashed and does not write the partitions again.
+- If all partitions were written and verified but a later step failed, boot the device into OpenWrt (Profile 1: Android) and repeat the same `kit.py auto … --execute` with `--reuse-backup --resume`: it keeps the plan that was flashed and does not write the partitions again.
 
 ## Step 1: Pinned Clone, Bootstrap (Per-Platform Selectable) & Strict Preflight
 

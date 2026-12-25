@@ -1354,7 +1354,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("kit.run_preflight", return_value={"ready": True, "blocking_reasons": []}),
         patch("kit.execute_flash", side_effect=RuntimeError("expected_reflash_on_stale")) as mock_exec_stale,
     ):
-        with pytest.raises(RuntimeError, match="expected_reflash_on_stale"):
+        with pytest.raises(ValueError, match="cannot resume and nothing was written"):
             kit_main([
                 "auto",
                 "--profile",
@@ -1369,7 +1369,8 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
                 "--resume",
                 "--execute",
             ])
-    mock_exec_stale.assert_called_once()
+    mock_exec_stale.assert_not_called()
+    assert hashlib.sha256((out_res / "flash_plan.json").read_bytes()).hexdigest() == plan_res_sha
 
     # Now both flash_result.json AND flash_state.json match -> resume skips BROM flash AND passes plan_path + credentials_file
     (out_res / "flash-run" / "flash_state.json").write_text(json.dumps(ok_flash_rec), encoding="utf-8")

@@ -76,6 +76,15 @@ def _mask_ipv4(match: re.Match[str]) -> str:
         return match.group(0)
 
 
+# Account and computer names that say nothing about a person, but are part of many of our own messages.
+_COMMON_NAMES = frozenset(
+    {"管理员", "用户", "root", "admin", "administrator", "user", "guest", "system", "default", "workgroup", "localhost", "runner"}
+)
+_PLACEHOLDER = r"(?-i:<(?:NAME|USER|PATH|HOST|EMAIL|SERIAL|REDACTED|[A-Z_]+_REDACTED)>)"
+_DOUBLE_QUOTED, _SINGLE_QUOTED = r'"(?:\\.|[^"\\\r\n])*"?', r"'(?:\\.|[^'\\\r\n])*'?"
+_GAP = r"[^\S\r\n]*"  # never into the next line, which is the error itself
+
+
 def sanitize_public_text(
     text: str,
     *,
@@ -94,8 +103,8 @@ def sanitize_public_text(
     )
     # After a label the value runs to the end of the line: names and passwords may contain spaces.
     out = re.sub(
-        r"(\bSSID\s*[:：]\s*|(?:Wi-?Fi\s*名称|热点名称|密码|口令)\s*[:：=]\s*)"
-        r"(?:\"[^\"\r\n]*\"?|'[^'\r\n]*'?|[“”][^“”\r\n]*[“”]?|(?![\"'“”<\s])[^\r\n,;，；]+)",
+        rf"((?:(?<![A-Za-z0-9])SSID|Wi-?Fi{_GAP}名称|热点名称|密码|口令){_GAP}[:：=]{_GAP})"
+        rf"(?:{_DOUBLE_QUOTED}|{_SINGLE_QUOTED}|“[^”\r\n]*”?|”[^“”\r\n]*[“”]|(?![\"'“”<\s])[^\r\n,;，；]+)",
         r"\1<REDACTED>",
         out,
         flags=re.I,
@@ -104,14 +113,20 @@ def sanitize_public_text(
 
     for var in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"):
         name = os.environ.get(var, "").strip()
-        if name in ("管理员", "用户"):  # nobody's name, and part of many of our own messages
+        if name.lower() in _COMMON_NAMES:
             continue
         if len(name) >= 3 or (len(name) == 2 and not name.isascii()):  # two Chinese characters are a full name
             # Chinese text has no spaces: only a Latin letter or digit next to a Latin name makes it another word.
             edge = r"[A-Za-z0-9_]" if name.isascii() else r"(?!)"
-            out = re.sub(rf"(?<!{edge}){re.escape(name)}(?!{edge})", "<NAME>", out, flags=re.I)
+            found = rf"{_PLACEHOLDER}|((?<!{edge}){re.escape(name)}(?!{edge}))"
+            out = re.sub(found, lambda m: "<NAME>" if m.group(1) else m.group(0), out, flags=re.I)
     out = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "<EMAIL>", out)
-    out = re.sub(r"\b(SSID)(\s*[:=]?\s*)(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|(?!<)[^\s,;:=]+)", r"\1\2<REDACTED>", out, flags=re.I)
+    out = re.sub(
+        rf"(?<![A-Za-z0-9])(SSID)({_GAP}[:=]?{_GAP})(?:{_DOUBLE_QUOTED}|{_SINGLE_QUOTED}|(?![<\"'])[^\s,;:=]+)",
+        r"\1\2<REDACTED>",
+        out,
+        flags=re.I,
+    )
     out = re.sub(
         r"((?<![A-Za-z0-9])(?:serial(?:\s?(?:number|no))?|s/?n)(?![A-Za-z0-9])|序列号)(['\"]?\s*[:=#：]?\s*['\"]?)(?=[A-Za-z0-9._:-]*\d)[A-Za-z0-9._:-]{5,}",
         r"\1\2<SERIAL>",

@@ -1384,7 +1384,7 @@ def execute_flash(
                 }
                 if not finished_before:
                     write_json(run_dir / "flash_state.json", fail_state)
-                    fr_run_res.unlink(missing_ok=True)
+                    unlink_retrying(fr_run_res)
                 raise RuntimeError(fail_state["error"]) from exc
 
         prof_cfg = PROFILES[plan["profile"]]
@@ -1415,6 +1415,9 @@ def execute_flash(
             """On disk before the first write: from here on "no record of a write" really means that none was sent."""
             nonlocal any_write_attempted
             if not any_write_attempted:
+                # First, so that a file held by a virus scanner stops this while the records still say "not written".
+                if not unlink_retrying(fr_run_res):
+                    raise RuntimeError(f"文件被其他程序占用，还没有写入设备，请稍后重试 / file in use, nothing written: {fr_run_res}")
                 write_json(
                     run_dir / "flash_state.json",
                     {
@@ -1428,7 +1431,6 @@ def execute_flash(
                         ],
                     },
                 )
-                fr_run_res.unlink(missing_ok=True)
             any_write_attempted = True
 
         def _check_offset_write(op: dict[str, Any], before_full: bytes) -> tuple[bytes, bool, bool]:
@@ -2013,7 +2015,7 @@ def execute_flash(
             }
             if any_write_attempted or not finished_before:
                 write_json(run_dir / "flash_state.json", fail_state)
-                fr_run_res.unlink(missing_ok=True)
+                unlink_retrying(fr_run_res)
             write_json(run_dir / "flash_failure_report.json", fail_state)
             raise
 

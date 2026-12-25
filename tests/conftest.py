@@ -5,7 +5,9 @@ import base64
 import hashlib
 import lzma
 import struct
+import os
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -30,6 +32,37 @@ from common import (  # noqa: E402
     encode_newc_cpio,
     zlib,
 )
+
+
+def _long_paths_off() -> bool:
+    """Windows opens nothing beyond 259 characters by default; GitHub's runners and many developers switched that off."""
+    if sys.platform != "win32":
+        return False
+    folder = tempfile.gettempdir()
+    try:
+        with tempfile.NamedTemporaryFile(dir=folder, suffix="p" * min(240, max(1, 262 - len(folder)))):
+            return False
+    except OSError:
+        return True
+
+
+if _long_paths_off():
+
+    @pytest.fixture()
+    def tmp_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+        """A short name: the patch tests nest 170 characters below their folder."""
+        return tmp_path_factory.mktemp("t")
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item: pytest.Item) -> object:
+    """The window cannot be tested by a Python without Tcl/Tk. That is no fault of the kit, except on the build machines."""
+    try:
+        return (yield)
+    except ModuleNotFoundError as exc:
+        if str(exc.name).partition(".")[0] not in ("tkinter", "_tkinter") or os.environ.get("CI"):
+            raise
+        pytest.skip("这个 Python 没有 tkinter，跳过图形版测试 / this Python has no tkinter (Tcl/Tk)")
 
 
 def make_synthetic_dhtb(payload: bytes, total_size: int = 0x20000) -> bytes:
@@ -132,8 +165,10 @@ def _retry_window_start(monkeypatch: pytest.MonkeyPatch) -> None:
     """GitHub's Windows runners now and then fail to read Python's own init.tcl; the next try works."""
     if sys.platform != "win32":
         return
-    import tkinter
-
+    try:
+        import tkinter
+    except ImportError:
+        return
     real = tkinter.Tk.__init__
 
     def init(self: tkinter.Tk, *args: object, **kwargs: object) -> None:

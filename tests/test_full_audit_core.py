@@ -336,11 +336,70 @@ def test_writing_everything_again_does_not_replace_the_approved_plan(
     monkeypatch.setattr(kit, "build_profile", lambda **_k: pytest.fail("plan built again"))
     monkeypatch.setattr(kit, "execute_flash", lambda *_a, **_k: ran.append("flash") or {"reset_sent": True})
     if used_up:
-        with pytest.raises(ValueError, match="已经完整用过一次"):
+        with pytest.raises(ValueError, match="已经全部写完"):
             kit.main([*argv, "--expected-plan-sha256", sha, "--execute"])
     else:
         assert kit.main([*argv, "--expected-plan-sha256", sha, "--execute"]) == 0
     assert ran == ([] if used_up else ["flash"]) and sha256_file(out / "flash_plan.json") == sha
+
+
+@pytest.mark.parametrize("change", ["profile", "usb_mode", "image", "unfinished"])
+def test_resume_never_turns_into_a_new_flash(
+    monkeypatch: pytest.MonkeyPatch, flashed: tuple[Path, str, list[str]], change: str
+) -> None:
+    """agy review 6 P2-1: when the finished flash was not found, --resume built a new plan and flashed that."""
+    session, sha, argv = flashed
+    plan_path = session / "build" / "flash_plan.json"
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    if change == "profile":
+        argv = [PROFILE_2 if a == PROFILE_3 else a for a in argv]
+    elif change == "usb_mode":
+        argv = [*argv, "--usb-mode", "rndis,adb" if plan["android_a_stage"]["usb_mode"] != "rndis,adb" else "charging,adb"]
+    elif change == "image":
+        built = [p for op in plan["operations"] if (p := Path(op["file"])).is_relative_to(session / "build")]
+        built[-1].unlink()
+    else:
+        write_json(session / "build" / "flash-run" / "flash_state.json", {"status": "FLASH_FAILED", "device_mutated": True})
+    _no_device(monkeypatch)
+    monkeypatch.setattr(kit, "build_profile", lambda **_k: pytest.fail("plan built again"))
+    monkeypatch.setattr(kit, "execute_flash", lambda *_a, **_k: pytest.fail("flashed again"))
+    for approved in ([], ["--expected-plan-sha256", sha]):
+        with pytest.raises(ValueError, match="cannot resume and nothing was written|the plan is for|the plan has"):
+            kit.main([*argv, "--resume", *approved, "--execute"])
+    assert sha256_file(plan_path) == sha
+
+
+def test_the_same_command_again_keeps_the_finished_flash(
+    monkeypatch: pytest.MonkeyPatch, flashed: tuple[Path, str, list[str]]
+) -> None:
+    """agy review 6 P2-2: without --resume the plan was replaced first, and --resume was of no use after that."""
+    session, sha, argv = flashed
+    plan_path = session / "build" / "flash_plan.json"
+    done = _no_device(monkeypatch)
+    monkeypatch.setattr(kit, "execute_flash", lambda *_a, **_k: pytest.fail("flashed again"))
+    with pytest.raises(ValueError, match="请加 --resume"):
+        kit.main([*argv, "--execute"])
+    assert sha256_file(plan_path) == sha
+    assert kit.main([*argv, "--resume", "--execute"]) == 0 and done == ["openwrt", "android"]
+
+    built: list[Any] = []  # who accepts to overwrite whatever is there gets a new plan, as before
+    monkeypatch.setattr(kit, "build_profile", lambda **k: built.append(k) or json.loads(plan_path.read_text(encoding="utf-8")))
+    monkeypatch.setattr(kit, "execute_flash", lambda *_a, **_k: {"reset_sent": True})
+    assert kit.main([*argv, "--allow-dirty-target", "--execute"]) == 0 and len(built) == 1
+
+
+def test_a_result_file_that_is_in_use_stops_before_the_first_write(
+    monkeypatch: pytest.MonkeyPatch, synthetic_env: dict[str, Path], flashed: tuple[Path, str, list[str]]
+) -> None:
+    """agy review 6 P3-3: the record already said "writing" when deleting the old result failed."""
+    out = flashed[0] / "build"
+    records = [out / "flash-run" / n for n in ("flash_state.json", "flash_result.json")]
+    before, real = [rec.read_bytes() for rec in records], fi.unlink_retrying
+    monkeypatch.setattr(fi, "unlink_retrying", lambda p, **k: p.name != "flash_result.json" and real(p, **k))
+    dev = Device(synthetic_env["backup_dir"])
+    with pytest.raises(RuntimeError, match="file in use, nothing written"):
+        _run_flash(out / "flash_plan.json", FlashSession(dev, out))
+    assert dev.writes == [] and [rec.read_bytes() for rec in records] == before
 
 
 @pytest.mark.parametrize("bad_token", [False, True])

@@ -1462,8 +1462,16 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
     """Run the Tk GUI. ``_test_hook`` (smoke mode only) receives the constructed app for in-process UI tests."""
     _enable_windows_dpi_awareness()
 
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, scrolledtext, ttk
+    try:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, scrolledtext, ttk
+    except ImportError as exc:
+        raise ModuleNotFoundError(
+            "这个 Python 没有图形界面组件 tkinter，打不开图形版。Windows：重新运行 Python 安装程序，选 Modify，勾选 "
+            "tcl/tk and IDLE；Linux：安装 python3-tk。也可以直接用 Release 里的 F50Pro-Flasher.exe，或改用命令行版 / "
+            "this Python has no tkinter (Tcl/Tk)",
+            name="tkinter",
+        ) from exc
 
     PALETTE = {
         "bg": "#F5F7FB",

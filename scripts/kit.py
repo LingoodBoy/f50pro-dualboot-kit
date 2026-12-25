@@ -62,14 +62,15 @@ _SECRET_ARGS = ("webui_password", "wifi_password", "root_password", "wifi_ssid",
 def _failure_secrets(args: argparse.Namespace | None) -> list[str]:
     """What a public report must not show: the values typed in, and the passwords generated or saved for this device."""
     found = [getattr(args, name, None) for name in _SECRET_ARGS]
-    files = [getattr(args, "credentials_file", None)]
-    for arg, sub in (("work_dir", "build"), ("work_dir", "."), ("out_dir", "."), ("plan", "..")):
+    own = getattr(args, "credentials_file", None)
+    files = [own, Path(own).with_suffix(".pending.json")] if own else []
+    for arg, sub in (("work_dir", "build"), ("work_dir", "."), ("out_dir", "."), ("plan", ".."), ("output_dir", "../build")):
         if base := getattr(args, arg, None):
             for name in ("openwrt-credentials.json", "openwrt-credentials.pending.json", "android-ttyd-credentials.json"):
                 files.append(Path(os.path.normpath(Path(base) / sub / name)))
     for path in files:
         try:
-            rec = read_json(_rel(path)) if path else {}
+            rec = read_json(_rel(path))
             found += [rec.get(key) for key in ("password", "wifi_password", "wifi_ssid")]
         except (OSError, ValueError, AttributeError):
             continue
@@ -396,34 +397,65 @@ def _workspace_locked(out_dir: Path) -> Iterator[None]:
             lk.release()
 
 
-def _flashed_plan(args: argparse.Namespace, out_dir: Path, backup_dir: Path) -> dict[str, Any] | None:
+def _refuse_other_request(args: argparse.Namespace, plan: dict[str, Any], backup_dir: Path) -> None:
+    """The plan on disk has to be the one that this command line asks for."""
+    from build_images import validate_adb_pubkey
+    from common import sha256_file
+
+    if plan["profile"] != args.profile:
+        raise ValueError(f"现有的计划是方案 {plan['profile']}，这次选的是 {args.profile} / the plan is for another profile")
+    if plan["backup_sha256sums_sha256"] != sha256_file(backup_dir / "SHA256SUMS.txt"):
+        raise ValueError("现有的计划用的不是这份备份 / the plan was built from another backup")
+    if not PROFILES[args.profile]["android_root"]:
+        return  # these two options mean nothing to the other profile
+    stage = plan.get("android_a_stage") or plan.get("magisk_runtime") or {}
+    usb_mode, pubkey = getattr(args, "usb_mode", None), getattr(args, "adb_pubkey", None)
+    if usb_mode and usb_mode != stage.get("usb_mode"):
+        raise ValueError(f"--usb-mode 和现有的计划不一样（计划里是 {stage.get('usb_mode')}）/ the plan has another USB mode")
+    if pubkey and validate_adb_pubkey(pubkey)[1] != stage.get("adb_pubkey_sha256"):
+        raise ValueError("--adb-pubkey 和现有的计划不一样 / the plan has another ADB key")
+
+
+def _flashed_plan(
+    args: argparse.Namespace, out_dir: Path, backup_dir: Path, *, required: bool = False
+) -> dict[str, Any] | None:
     """The plan on disk, if exactly this plan was written and read back completely.
 
     Building it again could change it (a newer kit, or a rollback token that is used up), and then the finished flash
     would not be recognised: the only thing left would be to write everything again, which the changed device refuses.
+    ``required`` (--resume) refuses instead of returning None: whoever asked to continue did not ask for a new flash.
     """
-    from build_images import validate_adb_pubkey
     from common import sha256_file
 
     plan_path, run_dir = out_dir / "flash_plan.json", out_dir / "flash-run"
     try:
         plan, plan_sha = read_json(plan_path), sha256_file(plan_path)
-        if plan["profile"] != args.profile or plan["backup_sha256sums_sha256"] != sha256_file(backup_dir / "SHA256SUMS.txt"):
-            return None
+        _refuse_other_request(args, plan, backup_dir)
         for name in ("flash_result.json", "flash_state.json"):
             rec = read_json(run_dir / name)
             if rec["status"] != "FLASH_AND_READBACK_VERIFIED" or rec["plan_sha256"] != plan_sha:
-                return None
-        stage = plan.get("android_a_stage") or plan.get("magisk_runtime") or {}
-        usb_mode, pubkey = getattr(args, "usb_mode", None), getattr(args, "adb_pubkey", None)
-        if usb_mode and usb_mode != stage.get("usb_mode"):
-            return None
-        if pubkey and validate_adb_pubkey(pubkey)[1] != stage.get("adb_pubkey_sha256"):
-            return None
+                raise ValueError(f"{name} 里没有这份计划已经写完并核对通过的记录 / this plan is not on record as completely flashed")
         validate_plan_safety(plan)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if required:
+            raise ValueError(
+                f"不能接着做，这次没有写入设备。原因：{exc}。选项填错了就改回上次的选项；上次没有写完，就去掉 --resume 重新刷"
+                "（图形版：重新生成预览后再刷）/ cannot resume and nothing was written: use the options of the finished flash, "
+                "or flash again without --resume."
+            ) from exc
         return None
     return plan
+
+
+def _rollback_token(plan: dict[str, Any], out_dir: Path) -> tuple[str, bool]:
+    """The token of the Android fallback timer in this plan, and whether a finished set-up has used it up."""
+    stage = plan.get("android_a_stage")
+    token = str(stage.get("rollback_token") or "") if isinstance(stage, dict) else ""
+    try:
+        used = (out_dir / ".rollback_token_disarmed").read_text(encoding="utf-8").split()
+    except FileNotFoundError:
+        used = []
+    return token, bool(token) and token in used
 
 
 def _finished_flash(run_dir: Path) -> dict[str, Any]:
@@ -550,8 +582,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         steps["inspect"] = inspect_backup_dir(backup_dir, out_dir / "hardware_facts.json")
         plan_path = out_dir / "flash_plan.json"
         approved_rollback_token: str | None = None
-        token_used_up = False
-        resume = bool(getattr(args, "resume", False))
+        resume, allow_dirty = bool(getattr(args, "resume", False)), bool(getattr(args, "allow_dirty_target", False))
         if expected_plan_sha:
             from common import sha256_file as _sha256_plan_pre
 
@@ -565,30 +596,21 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                     f"Approved dry-run flash_plan.json SHA-256 mismatch: {pre_plan_sha} != {expected_plan_sha}. "
                     "Re-run offline plan preview before executing."
                 )
-            try:
-                prev_approved = read_json(plan_path)
-                prev_stage = prev_approved.get("android_a_stage") if isinstance(prev_approved, dict) else None
-                cand_tok = str(prev_stage.get("rollback_token") or "") if isinstance(prev_stage, dict) else ""
-                disarmed_p = out_dir / ".rollback_token_disarmed"
-                disarmed_set = (
-                    {ln.strip() for ln in disarmed_p.read_text(encoding="utf-8").splitlines() if ln.strip()}
-                    if disarmed_p.is_file()
-                    else set()
-                )
-                token_used_up = bool(cand_tok) and cand_tok in disarmed_set
-                if cand_tok and not token_used_up:
-                    approved_rollback_token = cand_tok
-            except Exception:
-                approved_rollback_token = None
+            approved = read_json(plan_path)
+            _refuse_other_request(args, approved, backup_dir)  # building another plan would only replace the approved one
+            token, used_up = _rollback_token(approved, out_dir)
+            approved_rollback_token = None if used_up else token or None
         with _workspace_locked(out_dir):
-            # An approved plan that was flashed before is used as it is: building it again would replace the plan on disk,
-            # and with it the record that everything is written.
-            flashed = _flashed_plan(args, out_dir, backup_dir) if resume or expected_plan_sha else None
-            if flashed and token_used_up and not resume:
+            # A plan that was flashed before is never built again by accident: that would replace the plan on disk, and
+            # with it the record that everything is written. Writing it once more takes the approval of exactly this plan.
+            flashed = None
+            if resume or expected_plan_sha or not allow_dirty:
+                flashed = _flashed_plan(args, out_dir, backup_dir, required=resume)
+            if flashed and not resume and (not expected_plan_sha or _rollback_token(flashed, out_dir)[1]):
                 raise ValueError(
-                    "这份计划已经完整用过一次，不能再拿来重新写入全部分区。要接着完成后面的步骤，请选择接着做（命令行加 --resume）；"
-                    "要全部重刷，请换一个新的空目录，重新备份并生成预览 / this plan was already used up: continue with --resume, "
-                    "or take a fresh backup into a new directory to flash everything again."
+                    "这份计划上次已经全部写完并核对通过，这次没有写入设备。要接着完成后面的步骤，请加 --resume（图形版选「是」）；"
+                    "要全部重刷，请换一个新的空目录，重新备份并生成预览 / this plan is completely flashed already: continue with "
+                    "--resume, or take a fresh backup into a new directory to flash everything again."
                 )
             plan = flashed or build_profile(
                 backup_dir=backup_dir,
@@ -628,7 +650,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                 execute=True,
                 spd_mode=args.spd_mode,
                 usb_dev=args.usb_dev,
-                allow_dirty_target=bool(getattr(args, "allow_dirty_target", False)),
+                allow_dirty_target=allow_dirty,
                 expected_plan_sha256=expected_plan_sha,
             )
     else:

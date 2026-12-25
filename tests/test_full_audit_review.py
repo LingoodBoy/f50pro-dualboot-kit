@@ -49,6 +49,41 @@ def test_a_quoted_value_after_a_chinese_label_is_hidden(raw: str) -> None:
     assert ir.sanitize_public_text(clean) == clean
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "SSID=MyHome 5G", "SSID=“MyHome 5G”", 'SSID="MyHome 5G', "wifi_ssid=MyHome 5G", 'SSID: "a\\"MyHome 5G"', "SSID = 'a\\'MyHome 5G'",
+        '密码: "ab\\"MyHome 5G"', "口令：'ab\\'MyHome 5G'", "密码：”MyHome 5G”",
+    ],
+)  # fmt: skip
+def test_spaces_and_escaped_quotes_do_not_end_a_hidden_value(raw: str) -> None:
+    """agy review 6 P0-1."""
+    clean = ir.sanitize_public_text(raw)
+    assert "MyHome" not in clean and "5G" not in clean, clean
+    assert ir.sanitize_public_text(clean) == clean
+
+
+@pytest.mark.parametrize("raw", ["请检查原厂后台密码：\nWebUIAuthError: HTTP 401", "“热点名称：”不能为空", "热点名称：\nboot_b write failed"])
+def test_the_error_after_a_label_stays_readable(raw: str) -> None:
+    assert ir.sanitize_public_text(raw) == raw
+
+
+@pytest.mark.parametrize("name, raw", [
+    ("root", "需要Root权限 --root-password"), ("User", "a User <NAME> x"), ("HOST", "<HOST> x"), ("NAME", "<NAME> denied"), ("Administrator", "以 administrator 运行"),
+])  # fmt: skip
+def test_common_account_names_and_placeholders_stay(monkeypatch: pytest.MonkeyPatch, name: str, raw: str) -> None:
+    for var in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"):
+        monkeypatch.setenv(var, name)
+    assert ir.sanitize_public_text(raw) == raw
+
+
+def test_a_backup_report_hides_the_saved_password_too(tmp_path: Path) -> None:
+    write_json(tmp_path / "build" / "openwrt-credentials.json", {"password": "F50Pro-Saved#1"})
+    write_json(tmp_path / "mine.pending.json", {"password": "Pending#2"})
+    args = argparse.Namespace(output_dir=tmp_path / "backup", credentials_file=tmp_path / "mine.json")
+    assert sorted(kit._failure_secrets(args)) == ["F50Pro-Saved#1", "Pending#2"]
+
+
 @pytest.mark.parametrize("sub, arg", [("build", "work_dir"), ("", "out_dir"), ("", "plan"), ("", "credentials_file")])
 def test_the_command_line_report_hides_generated_passwords(tmp_path: Path, sub: str, arg: str) -> None:
     write_json(tmp_path / sub / "openwrt-credentials.json", {"password": "Generated#1", "wifi_password": "Air#2", "wifi_ssid": "F50Pro-OpenWrt"})
@@ -110,10 +145,11 @@ def test_every_way_to_name_a_folder_to_spd_dump_is_checked(monkeypatch: pytest.M
     for call in (
         lambda: _Reader(tmp_path, b"").switch_dir(bad),
         lambda: bb.run_brom_backup(bad, authorize_device_reboot=True),
+        lambda: bb.run_brom_backup_session(tmp_path / "b", bad, authorize_device_reboot=True),
     ):
         with pytest.raises(ValueError, match="纯英文"):
             call()
-    assert not bad.exists()
+    assert not bad.exists() and not (tmp_path / "b").exists()
 
 
 # ---------------------------------------------------------------- the window
@@ -209,3 +245,36 @@ def test_unlocking_holds_the_session_folder_too(monkeypatch: pytest.MonkeyPatch,
             rt.reconcile_workspace_state(given, clear_locks=True, expected_report_sha256="0" * 64)
         assert report["status"] == "partial_write_detected"
     assert [[os.path.normpath(d) for d in dirs] for dirs in held] == [[str(session / "build"), str(session)]] * 2
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows limits the length of a path")
+def test_a_patch_folder_that_is_too_deep_is_named(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Reported by a user: 13 tests failed with "damaged after unpacking" and WinError 145, on a PC without long paths."""
+    import tarfile
+
+    import gui.patch_manager as pm
+
+    arc, store = tmp_path / "payload.tar.gz", tmp_path / "store"
+    store.mkdir()
+    with tarfile.open(arc, "w:gz") as tf:
+        tf.addfile(tarfile.TarInfo("kit/scripts/kit.py"))
+    long = store / ("w" * (259 - len(str(store)) - len("/kit/scripts/kit.py")))
+    pm._refuse_too_long_paths(store, long.with_name(long.name[:-1]), arc)
+
+    def refused(*_a: Any, **_k: Any) -> Any:
+        raise FileNotFoundError(2, "path too long")
+
+    monkeypatch.setattr(pm, "open", refused, raising=False)
+    pm._refuse_too_long_paths(store, long.with_name(long.name[:-1]), arc)
+    with pytest.raises(RuntimeError, match="路径太长.*最长 260 个字符"):
+        pm._refuse_too_long_paths(store, long, arc)
+    assert not list(store.iterdir())
+
+
+def test_a_python_without_tkinter_is_told_what_to_do(monkeypatch: pytest.MonkeyPatch) -> None:
+    import gui.flasher_app as fa
+
+    monkeypatch.setitem(__import__("sys").modules, "tkinter", None)
+    with pytest.raises(ImportError, match="tcl/tk and IDLE") as err:
+        fa.launch_gui(smoke_test=True)
+    assert err.value.name == "tkinter"

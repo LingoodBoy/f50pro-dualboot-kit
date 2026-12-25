@@ -1233,6 +1233,31 @@ def resolve_startup_kit_root(
     }
 
 
+def _refuse_too_long_paths(kit_store_dir: Path, target_wrap: Path, payload_arc: Path) -> None:
+    """Windows opens no path beyond 259 characters unless long paths are switched on, which they are not by default.
+
+    The patch unpacks under a shorter temporary name, so without this check only the files' final place fails: the
+    patch looked damaged, and removing it again failed too.
+    """
+    if sys.platform != "win32":
+        return
+    with tarfile.open(payload_arc, "r:gz") as tf:
+        longest = max((len(os.path.join(os.path.abspath(target_wrap), name)) for name in tf.getnames()), default=0)
+    if longest <= 259:
+        return
+    store = os.path.abspath(kit_store_dir)
+    probe = os.path.join(store, "p" * min(240, max(1, 262 - len(store))))
+    try:
+        with open(probe, "wb"):
+            pass
+        os.unlink(probe)
+    except OSError as exc:
+        raise RuntimeError(
+            f"补丁没有安装：存放补丁的文件夹路径太长（装好后最长 {longest} 个字符，Windows 默认最多 259 个）。"
+            f"请把整个程序文件夹移到短一点的位置（例如 D:\\F50Pro-Flasher）再试：{store} / path too long for Windows"
+        ) from exc
+
+
 def install_signed_patch_archive(
     patch_file: Path,
     *,
@@ -1337,6 +1362,7 @@ def install_signed_patch_archive(
             if (target_wrap.exists() or _is_link_or_reparse(target_wrap)) and _is_dir_pinned_by_live_session(kit_store_dir, target_wrap):
                 raise RuntimeError(f"补丁生成目录 {gen_key} 正被活动会话进程使用，拒绝覆盖或清理。")
 
+            _refuse_too_long_paths(kit_store_dir, target_wrap, payload_arc)
             stage_dir = kit_store_dir / f".stage-{tag}-{stage_id}"
             staged_arc = kit_store_dir / f".f50pro-patch-{tag}.{stage_id}.part"
             old_arc: Path | None = None
