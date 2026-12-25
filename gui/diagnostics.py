@@ -1750,6 +1750,21 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "导出脱敏诊断报告",
         }
 
+    if re.search(r"refusing symlink(?!.*(?:worker|tool pack|signing|public key|openclash|archive))", low):
+        return {
+            "code": "FOLDER_IS_A_LINK",
+            "title": "工作目录在链接或云同步文件夹里",
+            "cause": (
+                "刷机记录和备份只能放在普通的本地文件夹里。OneDrive 等云同步文件夹（有些电脑的「桌面」和「文档」也在里面）、"
+                "符号链接和目录联接都不能用。云同步还会把含有设备身份信息的备份传到网上。"
+            ),
+            "steps": [
+                "在本地磁盘上新建一个普通文件夹，例如 D:\\F50Pro。",
+                "图形版：把整个程序文件夹移过去再打开，或在「② 方案与密码设置」里改选这个工作目录。命令行版：用 --work-dir 指定它。",
+                "已经做好的备份可以整个文件夹一起移过去，再重新生成干跑预览，不用重新备份。",
+            ],
+        }
+
     if "active_write_intent" in low or "未闭环写入锁" in text or "refusing to clear write locks" in low:
         return {
             "code": "INTERRUPTED_WRITE_LOCK",

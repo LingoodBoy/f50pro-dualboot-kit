@@ -597,6 +597,7 @@ def test_a_trimmed_read_owned_by_root_is_completed(monkeypatch: pytest.MonkeyPat
             sess.read_part("trustos_b", len(full), "t.bin")
     sess.close(reboot=False)
     assert {p.name for p in tmp_path.glob("*t.bin*")} == {"t.bin"}
+    os.chmod(tmp_path / "t.bin", 0o666)  # so that pytest can clean up
 
 
 def test_an_old_partition_table_never_passes_for_a_new_one(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -702,6 +703,19 @@ def test_an_archive_that_ends_early_is_refused() -> None:
 def test_the_tool_log_does_not_name_the_user(name: str) -> None:
     line = f"save dir is C:\\Users\\{name}\\f50pro\\build"
     assert bb._sanitize_operational_log_line(line) == "save dir is C:\\Users\\<USER>\\f50pro\\build"
+
+
+@pytest.mark.parametrize(
+    "msg, code",
+    [
+        ("Refusing symlink/junction/reparse JSON target: C:\\X\\OneDrive\\Desktop\\f50\\build\\flash_plan.json", "FOLDER_IS_A_LINK"),
+        ("Refusing symlink/reparse flash-run directory: C:\\X", "FOLDER_IS_A_LINK"),
+        ("Refusing symlink/reparse worker root: C:\\X", "GENERIC_FAILURE"),
+    ],
+)
+def test_a_folder_in_onedrive_is_explained(msg: str, code: str) -> None:
+    """P2-4: OneDrive marks its folders the way Windows marks links, and the desktop may be one of them."""
+    assert diagnose_failure(f"ValueError: {msg}")["code"] == code
 
 
 # ---------------------------------------------------------------- the window

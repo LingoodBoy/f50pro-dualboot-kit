@@ -2740,7 +2740,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             if chosen:
                 chosen_p = Path(chosen)
                 if _has_reparse_in_ancestry(chosen_p):
-                    messagebox.showerror("不安全的工作目录", f"拒绝使用符号链接/目录联接路径作为工作目录：\n{chosen_p}")
+                    messagebox.showerror("不安全的工作目录", f"不能用链接或 OneDrive 等云同步文件夹作为工作目录，请选本地磁盘上的普通文件夹，例如 D:\\F50Pro：\n{chosen_p}")
                     return
                 self.session_dir_var.set(chosen)
                 self._refresh_env_cards_async()
