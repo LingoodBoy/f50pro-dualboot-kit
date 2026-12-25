@@ -183,6 +183,14 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 - 也可以打开 `build\my-f50pro\build\flash_plan.json` 看一眼写入清单，确认被禁止分区（`FORBIDDEN_PARTITIONS`）写入数为 0。
 
 #### 步骤 A3：正式开始刷机与自动配网（加 `--execute`）
+**方案 2 和方案 3 要先设置发布者公钥**：OpenWrt 后台的在线更新靠它核对更新包，图形版已内置，命令行版要自己设置一次（只对当前 PowerShell 窗口有效，关掉窗口要重新设置）：
+
+```powershell
+$env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058"
+```
+
+*(没有设置会提示「未配置发布者 Ed25519 公钥」并在写入设备前停下。不需要在线更新的，可以不设置，改在命令后加 `--skip-openwrt-updater`。macOS / Linux 用 `export F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058`。)*
+
 确认预览没问题后，执行正式刷入命令。**注意这里强烈建议加上 `--wifi-password` 和 `--generate-password`**，自己定好 OpenWrt 的 Wi-Fi 密码并随机生成安全的管理员 root 密码：
 
 ```powershell
@@ -204,7 +212,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 ### 方法 B：单次会话零插拔极速一键（适合想一条命令跑完）
 
-如果你已经确认好备份空间和参数，不想分步敲命令，可以直接省略 `--reuse-backup` 并直接带上 `--execute`。**注意：方法 B 会自己做备份，必须换一个全新的空工作目录；如果已经按方法 A 备份过，请继续用 A3 的命令并保留 `--reuse-backup`，否则会报 `FileExistsError`（备份目录不是空的）。**
+如果你已经确认好备份空间和参数，不想分步敲命令，可以先按步骤 A3 设置公钥（方案 1 不用），再直接省略 `--reuse-backup` 并直接带上 `--execute`。**注意：方法 B 会自己做备份，必须换一个全新的空工作目录；如果已经按方法 A 备份过，请继续用 A3 的命令并保留 `--reuse-backup`，否则会报 `FileExistsError`（备份目录不是空的）。**
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py auto `
@@ -320,14 +328,17 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 2. **macOS（M 系列 Apple Silicon / Intel 通用）**：
    - 安装引导：`bash scripts/bootstrap.sh --platform macos --interactive`
-   - 由于 macOS 底层 `libusb` 独占 USB 刷机口必须提权，在执行 `backup`、`flash`、`auto --execute` 时需加 `--spd-mode sudo`（会提示输入 Mac 开机密码），例：
+   - macOS 占用 USB 刷机口必须有管理员权限，所以 `backup`、`flash`、`auto --execute` 要**整条命令用 `sudo` 运行**（会提示输入 Mac 开机密码）。不要只加 `--spd-mode sudo`：那样读回的文件归 `root` 所有，后面会报 `Errno 13: Permission denied`。
+   - Mac 读不到 USB 线那头的型号，请先看机身标签，**确认写的是 `MU3356`** 才能加 `--confirm-mu3356`；`MU3353` / `MU5353`（焕新版）一进刷机模式就变砖。例：
      ```bash
-     .venv/bin/python scripts/kit.py auto --profile 3-dual-full --work-dir build/my-f50pro --spd-mode sudo --webui-password "<密码>" --generate-password --execute
+     sudo F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058 \
+       .venv/bin/python scripts/kit.py auto --profile 3-dual-full --work-dir build/my-f50pro --confirm-mu3356 --webui-password "<密码>" --generate-password --execute
      ```
 
 3. **安卓手机 / 平板 OTG（Termux）**：
    - 请务必从 **F-Droid** 安装 `Termux` 和 `Termux:API`（勿用 Google Play 旧版）。
    - **已 Root 手机**：加 `--spd-mode su`，支持完整 `--kickto 2` 自动抓端口流程。
+   - Termux 也读不到型号，同样要看机身标签确认是 `MU3356`，再加 `--confirm-mu3356`。
    - **未 Root 手机**：`--spd-mode termux-usb` 为**实验性工具**，因系统单次 USB FD 授权在设备重启/重置后即失效，无法自动跑完一键闭环，不推荐零基础小白使用。
 
 ---
@@ -359,7 +370,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 - `v1.1.5+` 会在离线解析备份 `misc+2048` BCAB 时**自动识别原厂安卓当前所在槽位（`_a` 或 `_b`）**：
   - 绝不会盲目覆盖正在运行的原厂安卓 `_b` 槽；
   - 自动执行对称 `B -> A` BSP 同步、基于 `_b` 槽派生 `trustos_a` 与镜像，并**自动重打包 OpenWrt `initramfs`**（写入 `/etc/mu300-android-slot=b` 并注入 `misc-bc-slot-b.bin` 与 `misc-bc-slot-a-trial.bin`）。
-  - *诚实边界提示*：对称 `_b` 安卓 / `_a` OpenWrt 布局已完成全量离线单测与 CPIO/BCAB 字节校验，但**尚待在真实 OTA 后 B28 物理机上实测验证**，实刷前请务必确认原厂全量备份已完整保存。
+  - *诚实边界提示*：对称 `_b` 安卓 / `_a` OpenWrt 布局已完成全量离线单测与 CPIO/BCAB 字节校验，并有用户反馈在 `B28` 上用 `v1.3.0` 刷成功（#1），作者自己还没有实机验证，实刷前请务必确认原厂全量备份已完整保存。
 
 ### Q3：提示 `Target unit identity mismatch`（设备指纹不匹配）？
 - 说明你拿**A 机器的 `backup`** 去刷 **B 机器** 了！这是安全锁主动救了你一命——请为当前插着的设备新建一个 `--work-dir`（例如 `build\device-2`）重新备份并生成计划。

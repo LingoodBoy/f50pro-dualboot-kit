@@ -310,7 +310,8 @@ return view.extend({
 			this.encSelect.value = sta.encryption || 'psk2';
 			this.keyInput.disabled = (this.encSelect.value === 'none');
 			this.apSsidInput.value = ap.ssid || 'F50Pro-OpenWrt';
-			this.apEncSelect.value = ap.encryption || 'psk2';
+			// The kit writes 'psk2+ccmp'; the cipher suffix has no entry of its own in the list.
+			this.apEncSelect.value = String(ap.encryption || 'psk2').split('+')[0];
 			this.apKeyInput.disabled = (this.apEncSelect.value === 'none');
 		}
 

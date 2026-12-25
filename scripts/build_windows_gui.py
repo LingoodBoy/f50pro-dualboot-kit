@@ -13,6 +13,10 @@ import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from common import FORBIDDEN_PARTITIONS  # noqa: E402
 
 # Explicitly include every stdlib & third-party module needed when running kit.py via --run-kit.
 HIDDEN_IMPORTS: tuple[str, ...] = (
@@ -78,7 +82,7 @@ HIDDEN_IMPORTS: tuple[str, ...] = (
 )
 
 SANITIZE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("private_key_header", re.compile(r"BEGIN (?:RSA|EC|DSA|OPENSSH|PGP|PRIVATE) KEY")),
+    ("private_key_header", re.compile(r"BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY|untrusted comment: (?:private|secret) key")),
     ("raw_ed25519_private_hex", re.compile(r'"private_hex"\s*:\s*"[0-9a-fA-F]{64}"')),
     ("github_or_cloud_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{10,}\b|\b(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{20,})\b")),
     ("ssh_public_key_material", re.compile(r"\b(?:ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp256)\s+[A-Za-z0-9+/=]{32,}")),
@@ -89,14 +93,12 @@ SANITIZE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("local_unix_user_path", re.compile(r"(?:/Users|/home)/(?!(?:runner|ubuntu|user|admin)\b|<)[a-z_][a-z0-9._-]*(?=/|$)")),
 )
 
-FORBIDDEN_BUNDLE_FILENAMES: frozenset[str] = frozenset(
+FORBIDDEN_BUNDLE_FILENAMES: frozenset[str] = FORBIDDEN_PARTITIONS | frozenset(
     {
-        "prodnv",
-        "calinv",
-        "miscdata",
-        "persist",
         "partition_list.xml",
         "openwrt-credentials.json",
+        "openwrt-credentials.pending.json",
+        "openwrt-host-key.json",
         "android-ttyd-credentials.json",
         "adbkey",
         "adbkey.pub",
@@ -212,7 +214,7 @@ def _list_tracked_bundle_files(
 def _scan_bytes_sanitization(rel_label: str, raw: bytes) -> list[str]:
     violations: list[str] = []
     fname = Path(rel_label).name.lower()
-    if fname in FORBIDDEN_BUNDLE_FILENAMES or fname.endswith((".pem", ".key")):
+    if fname in FORBIDDEN_BUNDLE_FILENAMES or fname.endswith((".pem", ".key", ".sec")):
         violations.append(f"{rel_label}: forbidden raw backup or secret filename")
     try:
         txt = raw.decode("utf-8")

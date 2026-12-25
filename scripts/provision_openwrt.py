@@ -599,7 +599,10 @@ def _recover_broken_ncm_via_serial(
                 else:
                     time.sleep(0.05)
             rc_val = int(m_end.group(1)) if m_end else None
-            m_body = re.search(rf"{tag}_B\s*(.*?)\s*{tag}_E:\d+", buf, re.DOTALL)
+            # The console echoes the command line, which also contains `<tag>_B`; only the marker that ends a line is output.
+            m_body = re.search(rf"{tag}_B[ \t]*[\r\n]\s*(.*?)\s*{tag}_E:\d+", buf, re.DOTALL) or re.search(
+                rf"{tag}_B\s*(.*?)\s*{tag}_E:\d+", buf, re.DOTALL
+            )
             return rc_val, (m_body.group(1) if m_body else buf)
 
         _, model_out = _exec("cat /etc/mu300/model 2>/dev/null || echo unknown", wait_sec=2.5)
@@ -1041,8 +1044,14 @@ OPENWRT_UPDATER_FILES: tuple[tuple[str, str, int], ...] = (
 )
 
 
-def _check_remote_newer_core_version(ssh, base_version: str = "v1.1.5") -> str | None:
+def _openwrt_patch_version() -> str:
+    """The release whose `assets/openwrt-patch` files this kit installs: the version the device records and compares."""
+    return str(read_verified_json(ASSETS_DIR / "release-manifest.json")["release_tag"])
+
+
+def _check_remote_newer_core_version(ssh, base_version: str | None = None) -> str | None:
     """Return remote `core_version` if device already runs a strictly newer OpenWrt patch core than `base_version`."""
+    base_version = base_version or _openwrt_patch_version()
     if not any(getattr(f, "_f50_verified_mem_finder", False) for f in sys.meta_path):
         if str(REPO_ROOT) not in sys.path:
             sys.path.insert(0, str(REPO_ROOT))
@@ -1080,6 +1089,8 @@ def _assert_openwrt_updater_pubkey_ready(patch_pubkey_hex: str | None = None) ->
     if pub_bytes is None:
         raise RuntimeError(
             "未配置发布者 Ed25519 公钥（F50PRO_PATCH_PUBKEY_HEX / 内置构建公钥），拒绝安装缺少验签锚点的 OpenWrt 补丁更新器。"
+            "从源码运行时，请先按 docs/beginner-guide.md 步骤 A3 设置环境变量 F50PRO_PATCH_PUBKEY_HEX，"
+            "或在命令后加 --skip-openwrt-updater（以后不能在 OpenWrt 后台在线更新）。设备还没有被写入。"
         )
     return pm_mod.ed25519_pubkey_to_usign(pub_bytes.hex())
 
@@ -1241,13 +1252,14 @@ def _ensure_openwrt_updater(
     ssh,
     sftp,
     *,
-    base_version: str = "v1.1.5",
+    base_version: str | None = None,
     patch_pubkey_hex: str | None = None,
     force: bool = False,
     known_newer_core: str | None = None,
     _rollback_ctx: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Install F50 Pro OpenWrt in-device GitHub patch updater with staged usign key, native usign self-test, and live ubus check."""
+    base_version = base_version or _openwrt_patch_version()
     if not any(getattr(f, "_f50_verified_mem_finder", False) for f in sys.meta_path):
         if str(REPO_ROOT) not in sys.path:
             sys.path.insert(0, str(REPO_ROOT))
@@ -2460,6 +2472,18 @@ def validate_openwrt_wifi_password(wifi_password: str | None) -> None:
         raise ValueError("OpenWrt Wi-Fi password must be 8..63 printable ASCII characters.")
 
 
+def validate_openwrt_wifi_ssid(wifi_ssid: str | None) -> None:
+    """Reject a Wi-Fi name the hotspot cannot start with before anything is written to the device."""
+    if wifi_ssid is None:
+        return
+    size = len(wifi_ssid.encode("utf-8", "surrogatepass"))
+    if not 1 <= size <= 32 or not wifi_ssid.isprintable():
+        raise ValueError(
+            f"OpenWrt Wi-Fi 名称须为 1~32 字节且不含控制字符（一个汉字占 3 字节），当前 {size} 字节 / "
+            "OpenWrt Wi-Fi name must be 1..32 UTF-8 bytes without control characters."
+        )
+
+
 def provision_openwrt(
     *,
     profile_id: str,
@@ -2493,6 +2517,7 @@ def provision_openwrt(
     if profile_id not in PROFILES or not PROFILES[profile_id]["openwrt"]:
         raise ValueError(f"Profile {profile_id} does not include OpenWrt")
     validate_openwrt_wifi_password(wifi_password)
+    validate_openwrt_wifi_ssid(wifi_ssid)
     if generate_password and not root_password and out_dir is None and credentials_file is None:
         raise ValueError(
             "--generate-password requires --out-dir or --credentials-file so the generated OpenWrt root password can be persisted"
@@ -2508,6 +2533,7 @@ def provision_openwrt(
     cred_file = credentials_file or ((out_dir / "openwrt-credentials.json") if out_dir is not None else None)
     saved_pw: str | None = None
     pending_pw: str | None = None
+    pending_wifi: dict[str, str] = {}
     saved_host_key: str | None = None
     if ssh_host_key_sha256:
         hk_arg = ssh_host_key_sha256.strip().lower()
@@ -2536,6 +2562,7 @@ def provision_openwrt(
                 if isinstance(pend_rec, dict):
                     if isinstance(pend_rec.get("password"), str) and pend_rec["password"]:
                         pending_pw = pend_rec["password"]
+                    pending_wifi = {k: str(pend_rec[k]) for k in ("wifi_ssid", "wifi_password") if pend_rec.get(k)}
                     if not saved_host_key:
                         hk_val = str(pend_rec.get("ssh_host_key_sha256") or "").strip().lower()
                         if re.fullmatch(r"[0-9a-f]{64}", hk_val):
@@ -2631,7 +2658,8 @@ def provision_openwrt(
         # Never leave the shared public default Wi-Fi key active when provisioning with a credentials/output path.
         existing_wifi_pw = None
         cand_creds = [c for c in (credentials_file, (out_dir / "openwrt-credentials.json") if out_dir is not None else None) if c is not None]
-        for cand_cred in cand_creds:
+        # A *.pending.json is left by a run cut off after it had set the Wi-Fi key, so it is the newer of the two.
+        for cand_cred in [f for c in cand_creds for f in (c.with_suffix(".pending.json"), c)]:
             if cand_cred.is_file():
                 try:
                     existing_wifi_pw = read_json(cand_cred).get("wifi_password")
@@ -2711,7 +2739,7 @@ def provision_openwrt(
             )
         else:
             board6_sha = _ensure_board6_card_patch(ssh, sftp)
-            newer_core = _check_remote_newer_core_version(ssh, base_version="v1.1.5")
+            newer_core = _check_remote_newer_core_version(ssh)
             if newer_core:
                 ui_res = {"skipped_newer_version": newer_core}
                 btn_res = {"skipped_newer_version": newer_core}
@@ -2856,7 +2884,7 @@ def provision_openwrt(
             # promote that verified working password to the primary credentials file(s) BEFORE overwriting *.pending.json.
             authed_pw = getattr(ssh, "_f50pro_auth_password", None)
             if pending_pw and authed_pw == pending_pw:
-                promoted_payload = {"host": openwrt_host, "username": "root", "password": pending_pw}
+                promoted_payload = {"host": openwrt_host, "username": "root", "password": pending_pw, **pending_wifi}
                 if session_host_key is not None:
                     promoted_payload["ssh_host_key_sha256"] = session_host_key
                 for ct in cred_targets:

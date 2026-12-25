@@ -10,8 +10,8 @@ case ${1:-get} in
     get) ;;
     set)
         input=$(cat)
-        short=$(printf '%s' "$input" | jsonfilter -e '@.short')
-        long=$(printf '%s' "$input" | jsonfilter -e '@.long')
+        short=$(printf '%s' "$input" | jsonfilter -e '@.short') || short=
+        long=$(printf '%s' "$input" | jsonfilter -e '@.long') || long=
         valid "$short" && valid "$long" || error invalid_button_action
         uci -q set "unisoc_modem.main.f50pro_button_short=$short" &&
         uci -q set "unisoc_modem.main.f50pro_button_long=$long" &&

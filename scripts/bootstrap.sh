@@ -157,7 +157,8 @@ case "$DETECTED" in
     ;;
   macos)
     echo "macOS tip: macOS raw USB BootROM/AutoD claiming requires root (sudo). Example:"
-    echo "  sudo .venv/bin/python scripts/kit.py backup --output-dir build/device-session/backup --authorize-device-reboot"
+    echo "  sudo .venv/bin/python scripts/kit.py backup --output-dir build/device-session/backup --authorize-device-reboot --confirm-mu3356"
+    echo "  Read the label on the device first: only MU3356 may go on (MU3353 / MU5353 brick in download mode)."
     ;;
   android-arm64)
     echo "Android Termux note:"

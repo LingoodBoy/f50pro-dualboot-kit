@@ -258,7 +258,7 @@ def test_openwrt_updater_assets_engine_allowlist_syntax_and_rollback(tmp_path: P
         if "MISC_BCAB=" in c:
             return (0, _misc_probe_ok("b"), "")
         if "cat /etc/f50pro-updater/version.json" in c:
-            return (0, '{"core_version":"v1.2.0"}', "")
+            return (0, '{"core_version":"v99.0.0"}', "")
         return (0, "", "")
 
     with (
@@ -272,7 +272,7 @@ def test_openwrt_updater_assets_engine_allowlist_syntax_and_rollback(tmp_path: P
         patch.object(po, "_ensure_capacity_ui", side_effect=AssertionError("Must not overwrite newer core UI")),
         patch.object(po, "_ensure_5s_buttons", side_effect=AssertionError("Must not overwrite newer core buttons")),
         patch.object(po, "_ensure_wifi_repeater", side_effect=AssertionError("Must not overwrite newer core repeater")),
-        patch.object(po, "_ensure_openwrt_updater", return_value={"installed": False, "skipped_newer_version": "v1.2.0", "pubkey_installed": True}) as mock_upd_inst,
+        patch.object(po, "_ensure_openwrt_updater", return_value={"installed": False, "skipped_newer_version": "v99.0.0", "pubkey_installed": True}) as mock_upd_inst,
         patch.object(po, "sftp_put_bytes"),
         patch.object(po, "sftp_get_bytes", return_value=b"\x00" * 16 + b"\x00" * 16),
         patch.object(po, "ssh_run", side_effect=_prov_newer_ssh),

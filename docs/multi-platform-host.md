@@ -56,7 +56,7 @@ python3 scripts/kit.py fetch-assets --packs host_tools_macos host_tools_linux_x6
    # 仅 Linux ARM64 需执行：
    sudo apt-get install -y android-tools-adb
    ```
-2. **一键引导与按需下载（默认克隆 `main` 最新修复版；如需固定版本可加 `--branch <tag>`）**：
+2. **一键引导与按需下载（固定克隆 Release 标签，不要用会变动的 `main`）**：
    ```bash
    git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
    cd f50pro-dualboot-kit
@@ -67,7 +67,7 @@ python3 scripts/kit.py fetch-assets --packs host_tools_macos host_tools_linux_x6
    sudo cp assets/udev/99-unisoc-f50pro.rules /etc/udev/rules.d/
    sudo udevadm control --reload-rules && sudo udevadm trigger
    ```
-   *(若暂不安装 udev 规则，请用普通用户跑 `preflight` / `plan`，仅在需要时传递 `--spd-mode sudo` 限定提权范围，避免整套 Python 以 root 运行)*
+   *(若暂不安装 udev 规则，请用普通用户跑 `preflight` / `plan`，只在 `backup`、`flash`、`auto --execute` 时整条命令用 `sudo`；只加 `--spd-mode sudo` 会让读回的文件归 `root` 所有，后面读不了)*
 4. **严格预检、显式授权备份与离线计划**：
    ```bash
    .venv/bin/python scripts/kit.py preflight --strict --operation backup
@@ -81,7 +81,7 @@ python3 scripts/kit.py fetch-assets --packs host_tools_macos host_tools_linux_x6
 ## 3. macOS (Apple Silicon M 系列 / Intel Universal) 部署步骤
 
 1. **前置依赖**：系统需有 Python 3.11+（`brew install python@3.11` 或 Xcode Command Line Tools 自带 Python3；`bin/spd_dump` 与 `platform-tools/adb` 均已自带原生 **Universal arm64 + x86_64** 通用二进制）。
-2. **一键引导与按需下载（默认克隆 `main` 最新修复版；如需固定版本可加 `--branch <tag>`）**：
+2. **一键引导与按需下载（固定克隆 Release 标签，不要用会变动的 `main`）**：
    ```bash
    git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
    cd f50pro-dualboot-kit
@@ -95,12 +95,12 @@ python3 scripts/kit.py fetch-assets --packs host_tools_macos host_tools_linux_x6
    .venv/bin/python scripts/kit.py preflight --strict --operation backup
    .venv/bin/python scripts/kit.py plan --profile 3-dual-full --work-dir build/my-device --openclash
 
-   # 仅在物理 BROM 备份（--authorize-device-reboot）或实机 --execute 时限定最小权限：
-   .venv/bin/python scripts/kit.py backup --output-dir build/my-device/backup --spd-mode sudo --authorize-device-reboot --webui-password "<PW>"
+   # 仅在物理 BROM 备份（--authorize-device-reboot）或实机 --execute 时整条命令用 sudo；机身标签写的是 MU3356 才能加 --confirm-mu3356：
+   sudo .venv/bin/python scripts/kit.py backup --output-dir build/my-device/backup --authorize-device-reboot --confirm-mu3356 --webui-password "<PW>"
    ```
 4. **macOS 网络服务精准关联与隔离**：`host_network.py` 通过 `networksetup -listnetworkserviceorder` 严格分离 `Hardware Port`、`BSD Device` 与用户重命名的 `Network Service` 并结合 `system_profiler SPUSBDataType` 校验 VID/PID，仅隔离真实 F50 Pro USB 接口 (`management` 模式配置 `192.168.77.12` 空网关，`internet-exit` 模式可放行路由)，并在多设备或用户自定义配置下拒绝盲目覆盖。
 5. **macOS 实测注意事项（来自 #14 用户实机反馈）**：
-   - **正式刷写建议整条命令用 `sudo`**：只给 `spd_dump` 提权（`--spd-mode sudo`）时，读回校验文件 `*_rb.bin` 归 `root` 所有，普通用户的 Python 随后读取会报 `Errno 13: Permission denied`。刷写阶段请改用 `sudo .venv/bin/python scripts/kit.py ... --spd-mode direct`。
+   - **备份和刷写都要整条命令用 `sudo`**：只给 `spd_dump` 提权（`--spd-mode sudo`）时，读回校验文件 `*_rb.bin` 归 `root` 所有，普通用户的 Python 随后读取会报 `Errno 13: Permission denied`。请用 `sudo .venv/bin/python scripts/kit.py ...`，不要加 `--spd-mode sudo`。
    - **备份和刷机前要先读到型号**：工具启动 `spd_dump` 前必须通过 USB 线从原厂安卓后台读到型号是 `MU3356`（`MU3353` / `MU5353` 焕新版一进刷机模式就变砖）。原厂安卓的 USB 网卡是 RNDIS，Mac 没有这个驱动，只插 USB 线读不到，会停在 `the device model is unverified`（#23）。请看机身标签，确认是 `MU3356` 后加 `--confirm-mu3356` 重新运行。让 Mac 连上设备的 Wi-Fi 不能代替这一步：Wi-Fi 上的设备不一定就是 USB 线上的那一台。
    - **首次连接 OpenWrt 的 USB 网络**：macOS 没有 RNDIS 驱动。如果 OpenWrt 首次启动后 USB 是 RNDIS，先连设备的 Wi-Fi，执行 `provision-openwrt` 时加 `--usb-net-mode ncm --usb-net-persist`，冷重启一次后即可用 USB 直连。
    - **数据线**：用 USB-A 扩展坞加 A-to-C 线比较稳定，可避开 C-to-C 线重新枚举时的协商延迟。
@@ -131,7 +131,7 @@ cd f50pro-dualboot-kit
 bash scripts/bootstrap.sh --platform android-arm64
 
 # 3A. Rooted 安卓手机（推荐）：先跑 offline plan 审阅，再用 --spd-mode su --authorize-device-reboot 执行
-.venv/bin/python scripts/kit.py backup --spd-mode su --authorize-device-reboot --output-dir build/my-device/backup --webui-password "<PW>"
+.venv/bin/python scripts/kit.py backup --spd-mode su --authorize-device-reboot --confirm-mu3356 --output-dir build/my-device/backup --webui-password "<PW>"
 .venv/bin/python scripts/kit.py plan --profile 3-dual-full --work-dir build/my-device --openclash
 
 # 3B. 无 Root 安卓手机（EXPERIMENTAL，非一键闭环）：每次重枚举都要重新用 termux-usb -r 授权新 fd
@@ -140,6 +140,7 @@ termux-usb -r /dev/bus/usb/001/002
 .venv/bin/python scripts/kit.py backup \
   --spd-mode termux-usb \
   --authorize-device-reboot \
+  --confirm-mu3356 \
   --usb-dev /dev/bus/usb/001/002 \
   --output-dir build/my-device/backup
 

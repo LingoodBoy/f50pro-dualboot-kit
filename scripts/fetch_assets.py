@@ -179,17 +179,23 @@ def _build_download_urls(url: str) -> list[str]:
     return [url]
 
 
-def _download_file(url: str, dst: Path, *, expected_sha256: str | None = None) -> str:
+def _download_file(url: str, dst: Path, *, expected_sha256: str | None = None, expected_bytes: int | None = None) -> str:
     """Download from ordered mirror/direct URLs; if expected_sha256 is set, reject bad mirrors and fall back to direct."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(dst.suffix + ".part")
     last_exc: Exception | None = None
     for candidate in _build_download_urls(url):
         req = urllib.request.Request(candidate, headers={"User-Agent": "f50pro-dualboot-kit/1.1"})
         print(f"Downloading {candidate} ...", file=sys.stderr, flush=True)
+        # A name of its own: two runs sharing one .part file would spoil each other's download.
+        fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=f"{dst.name}.", suffix=".part")
+        tmp = Path(tmp_name)
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp, tmp.open("wb") as out:
+            with os.fdopen(fd, "wb") as out, urllib.request.urlopen(req, timeout=45) as resp:
+                done = 0
                 while chunk := resp.read(1 << 20):
+                    done += len(chunk)
+                    if expected_bytes is not None and done > expected_bytes:
+                        raise ValueError(f"Download of {dst.name} is larger than the {expected_bytes} B in the manifest")
                     out.write(chunk)
             if expected_sha256 is not None:
                 actual = sha256_file(tmp)
@@ -204,6 +210,13 @@ def _download_file(url: str, dst: Path, *, expected_sha256: str | None = None) -
             last_exc = exc
             tmp.unlink(missing_ok=True)
             print(f"Download attempt failed ({candidate}): {exc}", file=sys.stderr, flush=True)
+    if urllib.request.getproxies().get("https", "").lower().startswith("socks"):
+        print(
+            "当前 HTTPS 代理是 SOCKS 类型，本工具不支持：请在代理软件里改用 HTTP（混合）端口，或设置 F50PRO_GITHUB_MIRROR 镜像后重试 / "
+            "The HTTPS proxy is a SOCKS one, which is not supported: use the proxy's HTTP (mixed) port or set F50PRO_GITHUB_MIRROR.",
+            file=sys.stderr,
+            flush=True,
+        )
     assert last_exc is not None
     raise last_exc
 
@@ -239,7 +252,7 @@ def _locate_or_fetch_archive(
     dst = cache_dir / fname
     url = f"{base_url.rstrip('/')}/{fname}"
     try:
-        used_url = _download_file(url, dst, expected_sha256=expected)
+        used_url = _download_file(url, dst, expected_sha256=expected, expected_bytes=int(meta["bytes"]) if meta.get("bytes") else None)
     except Exception as dl_exc:
         if local_mismatches:
             raise ValueError(f"{'; '.join(local_mismatches)}; online fallback failed: {dl_exc}") from dl_exc
@@ -321,7 +334,7 @@ def _locate_or_fetch_verified_archive_handle(
     dst = cache_dir / fname
     url = f"{base_url.rstrip('/')}/{fname}"
     try:
-        used_url = _download_file(url, dst, expected_sha256=expected)
+        used_url = _download_file(url, dst, expected_sha256=expected, expected_bytes=int(meta["bytes"]) if meta.get("bytes") else None)
     except Exception as dl_exc:
         if local_mismatches:
             raise ValueError(f"{'; '.join(local_mismatches)}; online fallback failed: {dl_exc}") from dl_exc

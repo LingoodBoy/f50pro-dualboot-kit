@@ -20,7 +20,7 @@
    - 在内置双 eSIM 机型上，若当前激活槽位仅启用了其中一张已实名/有资费的 eSIM（另一张未开卡/未实名 `CFUN` 未注册），或当 `u30-modemd` 所在活跃 SIM 卡处于网络注册异常（例如 `stat=8` 仅紧急呼叫 / 未开通流量），信号 LED 会亮**红灯**。
    - 排查方法（SSH 连入 `192.168.77.1` 后执行只读诊断）：
      ```sh
-     ubus call mu300.dash status '{"slot":0}'
+     ubus call mu300dash status '{"slot":"0"}'
      mu300-physical-sim status
      ```
      若两张内置 eSIM 中一张有效一张未实名，在 LuCI 首页切卡（或配置短按物理键切卡）到已激活的 eSIM 即可正常上网与转绿/蓝灯。
@@ -36,7 +36,7 @@
 与插卡版完全共用一套脚本（仅内核层面通过 `board_id=1` 走内置双 eSIM 通道，无需特殊参数）：
 
 ```powershell
-# 推荐：Profile 3 双系统全功能（Android Root + UFI-TOOLS <-> OpenWrt 25.12.5 双向 5s 切换）
+# 推荐：Profile 3 双系统全功能（Android Root + UFI-TOOLS <-> OpenWrt 25.12.6 双向 5s 切换）
 .\.venv\Scripts\python.exe scripts\kit.py auto `
   --profile 3-dual-full `
   --work-dir build\b15-session `

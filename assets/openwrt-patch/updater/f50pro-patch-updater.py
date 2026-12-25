@@ -1158,13 +1158,23 @@ def _default_mode_for_rel(rel_path: str, declared: str | None = None) -> int:
     return 0o644
 
 
+def _require_free_space(where: Path, need: int) -> None:
+    """Refuse before the first write instead of running out of space half way through."""
+    if not hasattr(os, "statvfs"):
+        return
+    st = os.statvfs(where)
+    free = st.f_bavail * st.f_frsize
+    if free < need + (1 << 20):
+        raise RuntimeError(f"系统分区空间不足：需要约 {(need >> 20) + 2} MB，剩余 {free >> 20} MB。请先卸载不用的插件或删除旧文件再更新。")
+
+
 def _reload_services_if_live(services: list[str], *, synchronous_rpcd: bool = False) -> None:
     if not _is_live_system():
         return
     sh_bin = shutil.which("sh")
     if not sh_bin:
         raise RuntimeError("Missing /bin/sh for live service reload")
-    cmds: list[str] = []
+    cmds: list[str] = ["rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache"]
     clean_svcs: list[str] = []
     for svc in services:
         if svc in ALLOWED_RELOAD_SERVICES and svc not in clean_svcs:
@@ -1384,10 +1394,11 @@ def _restore_backup_tar(
     pack = str(meta.get("pack") or "core").strip()
     overwritten_set = {rel for rel, _, _ in staged_restore}
 
-    for rel, blob, mode in staged_restore:
-        _safe_atomic_write_nofollow(rel, blob, mode=mode)
+    # Delete first: a rollback after a full disk needs the room the new files took.
     for rel in staged_unlink:
         _safe_unlink_nofollow(rel)
+    for rel, blob, mode in staged_restore:
+        _safe_atomic_write_nofollow(rel, blob, mode=mode)
 
     prev_state = meta.get("previous_version_state")
     prev_ver = str(meta.get("previous_version") or "").strip()
@@ -1678,6 +1689,8 @@ def apply_patch_archive(
         if len(gz_bak) > MAX_PATCH_BYTES:
             raise ValueError("Pre-apply full-pack backup exceeds maximum size limit")
         bdir = _ensure_dir_nofollow("etc/f50pro-updater/backups", mode=0o755)
+        # Every file is written next to the old one before it replaces it; the same again covers a rollback.
+        _require_free_space(bdir, len(gz_bak) + 2 * sum(len(raw) for _, _, raw, _ in staged_meta) + len(tar_bytes))
         _safe_atomic_write_nofollow(f"etc/f50pro-updater/backups/{backup_name}", gz_bak, mode=0o600)
         _prune_backups(bdir, keep=5, protect_names={backup_name})
 

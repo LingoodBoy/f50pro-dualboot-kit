@@ -478,7 +478,7 @@ for (let line in split(out, "\n")) {
     }
 }
 exit(1);
-' "$target" 2>/dev/null
+' -- "$target" 2>/dev/null
 }
 
 cmd_trigger_reload() {

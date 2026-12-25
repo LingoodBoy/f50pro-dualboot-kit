@@ -767,7 +767,7 @@ def _audit_modular_tree_sanitization(staged_root: Path) -> None:
             and "BEGIN CERTIFICATE" in txt
             and "PRIVATE KEY" not in txt
         )
-        if fname in FORBIDDEN_BUNDLE_FILENAMES or fname.endswith(".key") or (fname.endswith(".pem") and not is_public_ca_pem):
+        if fname in FORBIDDEN_BUNDLE_FILENAMES or fname.endswith((".key", ".sec")) or (fname.endswith(".pem") and not is_public_ca_pem):
             violations.append(f"{rel}: forbidden raw backup or secret filename")
         for label, pat in SANITIZE_PATTERNS:
             if pat.search(txt):
@@ -804,6 +804,8 @@ def _build_modular_addon_archives(
             if st_spec and st_spec.loader:
                 store_mod = importlib.util.module_from_spec(st_spec)
                 st_spec.loader.exec_module(store_mod)
+    if store_mod is None:
+        raise FileNotFoundError(f"Missing {m_root / 'src' / 'f50pro-addon-store.py'}: refusing to sign addons whose paths and syntax cannot be checked")
 
     import importlib.util
 
@@ -851,7 +853,7 @@ def _build_modular_addon_archives(
                 if not parts or any(p == ".." for p in parts):
                     raise ValueError(f"Modular addon {aid} path traversal forbidden: {rel!r}")
                 rel = "/".join(parts)
-                if store_mod is not None and not store_mod._is_allowed_addon_relpath(rel):
+                if not store_mod._is_allowed_addon_relpath(rel):
                     raise ValueError(f"Modular addon {aid} path {rel!r} outside store allowlist")
                 src_f = files_dir / rel
                 if not src_f.is_file() or is_link_or_reparse(src_f):
@@ -874,8 +876,7 @@ def _build_modular_addon_archives(
                 st_p = stage_root / rel
                 st_p.parent.mkdir(parents=True, exist_ok=True)
                 st_p.write_bytes(raw)
-                if store_mod is not None:
-                    store_mod._validate_syntax(st_p, rel)
+                store_mod._validate_syntax(st_p, rel)
                 blobs[rel] = (raw, mode_int)
                 total_bytes += len(raw)
                 norm_entries.append(

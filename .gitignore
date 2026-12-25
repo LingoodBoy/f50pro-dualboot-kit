@@ -27,6 +27,7 @@ __pycache__/
 *.pub
 *.key
 *.pem
+*.sec
 *password*.json
 *credentials*.json
 openwrt-credentials.json

@@ -1962,9 +1962,9 @@ def _explain_libusb_error(line: str, launch_meta: dict[str, Any]) -> str:
     if "LIBUSB_ERROR_ACCESS" in line:
         plat = launch_meta.get("platform", "")
         if plat == "macos":
-            return f"{line} (macOS requires root USB permission: re-run with sudo or `--spd-mode sudo`)"
+            return f"{line} (macOS requires root USB permission: re-run the whole command with sudo)"
         if plat in ("linux-x64", "linux-arm64"):
-            return f"{line} (Linux USB permission denied: install assets/udev/99-unisoc-f50pro.rules or use `--spd-mode sudo`)"
+            return f"{line} (Linux USB permission denied: install assets/udev/99-unisoc-f50pro.rules or re-run the whole command with sudo)"
         if plat == "android-arm64":
             return f"{line} (Android USB permission denied: use Root `--spd-mode su`, or enter 1782:4d00 first with `--spd-mode termux-usb`)"
     return line
