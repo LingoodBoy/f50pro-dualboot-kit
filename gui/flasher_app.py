@@ -294,41 +294,97 @@ def _earlier_unfinished_attempt(intent_path: Path, state_path: Path) -> dict[Pat
     return {p: (p.read_bytes(), p.stat().st_mtime) for p in (intent_path, state_path) if p.is_file()}
 
 
-def _settle_failed_write_intent(
-    intent_path: Path, state_path: Path, record: dict[str, Any], *, previous: dict[Path, tuple[bytes, float]] | None
-) -> bool:
-    """After a failed write operation the lock stays, unless this attempt sent no write to the device.
+def _file_version(path: Path) -> tuple[bytes, int] | None:
+    """Tells later whether a record was written again, without comparing it to a clock that may have been set back."""
+    try:
+        return path.read_bytes(), path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
 
-    The worker puts ``device_mutated: true`` on disk before its first write, so no record from this attempt means it
-    stopped earlier (preflight, plan check). ``previous`` is what an earlier attempt left behind: this one did not
-    repair it, so it goes back. Returns True when no lock is left.
-    """
 
-    def finished_now() -> bool:
-        """This attempt got as far as a verified write and failed after it."""
+class _WorkerNotStarted(RuntimeError):
+    """The worker process could not be created, so nothing was sent to the device."""
+
+
+class _WriteLock:
+    """``active_write_intent.json`` of one write operation, from just before its worker starts until it is settled."""
+
+    def __init__(self, run_dir: Path, *, state: str, report: str, **details: Any) -> None:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        self.path = run_dir / "active_write_intent.json"
+        self.state_path = run_dir / state
+        self.report_path = run_dir / report
+        if self.report_path.is_file():  # left by an earlier attempt
+            try:
+                self.report_path.replace(self.report_path.with_suffix(".prev.json"))
+            except OSError:
+                self.report_path.unlink(missing_ok=True)
+        self._previous = _earlier_unfinished_attempt(self.path, self.state_path)
+        records = (self.state_path, run_dir / "android_stage_state.json", run_dir / "openwrt_boot_flag_state.json")
+        self._before = {p: _file_version(p) for p in records}
+        attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
+        self._record = {"attempt_id": attempt_id, **details, "started_epoch": time.time()}
+        self._write("in_progress")
+
+    def _write(self, state: str, **details: Any) -> None:
+        # Replaced in one step: a full disk must not leave an empty file where an earlier lock was.
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({**self._record, "state": state, **details}, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def failure_report(self) -> dict[str, Any] | None:
         try:
-            if state_path.stat().st_mtime < float(record["started_epoch"]) - 2.5:  # FAT32 rounds times down to 2 s
-                return False
-            return json.loads(state_path.read_text(encoding="utf-8")).get("device_mutated") is not False
-        except FileNotFoundError:
-            return False
+            return json.loads(self.report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
 
-    # An unfinished write counts whatever its age: clocks get set back, and it is unresolved either way.
-    wrote_nothing = not (
-        _unfinished_write(state_path) or _unfinished_write(intent_path.with_name("android_stage_state.json")) or finished_now()
-    )
-    if wrote_nothing and previous is None:
-        intent_path.unlink(missing_ok=True)
-        return True
-    if wrote_nothing and previous is not None:
-        # Both files: next to the old lock, this attempt's "nothing written" would pass for evidence about the old one.
-        state_path.unlink(missing_ok=True)
-        for path, (data, mtime) in previous.items():
-            path.write_bytes(data)
-            os.utime(path, (mtime, mtime))
-    else:
-        intent_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    return False
+    def release(self) -> None:
+        self.path.unlink(missing_ok=True)
+
+    def settle_failure(self, **details: Any) -> bool:
+        """After a failed operation the lock stays, unless this attempt sent no write to the device.
+
+        The worker puts ``device_mutated: true`` on disk before its first write, so no record from this attempt means it
+        stopped earlier (preflight, plan check). What an earlier attempt left behind goes back: this one did not repair
+        it. Returns True when no lock is left.
+        """
+
+        def written_now(path: Path) -> bool:
+            """This attempt got as far as a finished write and failed after it."""
+            if _file_version(path) in (None, self._before[path]):
+                return False
+            return json.loads(path.read_text(encoding="utf-8")).get("device_mutated") is not False
+
+        touched = any(_file_version(p) != old for p, old in self._before.items())
+        # An unfinished write counts whoever left it: it is unresolved either way.
+        wrote_nothing = not any(_unfinished_write(p) or written_now(p) for p in self._before)
+        if self._previous is not None and (wrote_nothing or not touched):
+            # Both files: next to the old lock, this attempt's "nothing written" would pass for evidence about the old one.
+            self.state_path.unlink(missing_ok=True)
+            for path, (data, mtime) in self._previous.items():
+                path.write_bytes(data)
+                os.utime(path, (mtime, mtime))
+            return False
+        if wrote_nothing:
+            self.release()
+            return True
+        self._write("failed_reconcile_required", **details)
+        return False
+
+
+def _saved_credentials(session_dir: Path) -> tuple[list[str], list[str]]:
+    """Passwords and Wi-Fi names the kit generated or used for this device, so that no log or report shows them."""
+    secrets: list[str] = []
+    names: list[str] = []
+    for name in ("openwrt-credentials.json", "openwrt-credentials.pending.json", "android-ttyd-credentials.json"):
+        try:
+            rec = json.loads((session_dir / "build" / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict):
+            secrets += [str(rec[k]) for k in ("password", "wifi_password") if rec.get(k)]
+            names += [str(rec["wifi_ssid"])] if rec.get("wifi_ssid") else []
+    return secrets, names
 
 
 def _abort_walk_error(exc: OSError) -> None:
@@ -1459,8 +1515,15 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     self.kit_store_dir = None
                     self.tools_dir = None
             self.cache_dir = self.workspace_dir / "bundle-cache"
-            self.workspace_dir.mkdir(parents=True, exist_ok=True)
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                self.cache_dir.mkdir(parents=True, exist_ok=True)  # below workspace_dir
+            except OSError as exc:
+                messagebox.showerror(
+                    "不能在这里运行",
+                    f"没法在程序所在的位置建立工作文件夹：\n{self.workspace_dir}\n{exc}\n\n"
+                    "请把整个程序文件夹移到有写入权限、剩余空间足够的磁盘（例如 D:\\F50Pro-Flasher），再重新打开。",
+                )
+                raise
 
             # Security rule (P0-1): anchor to bundled root unless verified patch was activated via bootstrap/cache.
             if getattr(sys, "frozen", False) and getattr(sys, "_f50_verified_bundled_root", None) is not None:
@@ -1589,8 +1652,11 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 self.root.after(1200, self._maybe_auto_check_updates)
             self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        def _snapshot_config(self) -> dict[str, Any]:
-            """Freeze all Tk form values into an immutable plain dict on the main thread before spawning a worker."""
+        def _snapshot_config(self, *, strict: bool = True) -> dict[str, Any]:
+            """Freeze all Tk form values into an immutable plain dict on the main thread before spawning a worker.
+
+            ``strict=False`` is for reports: an address the user mistyped must not stop them from reporting the failure.
+            """
             label = self.mirror_choice_var.get()
             preset_val = ""
             for name, val in PRESET_MIRRORS:
@@ -1602,19 +1668,31 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 mirror_prefix = "__OFFLINE__"
             else:
                 custom = self.custom_mirror_var.get().strip()
-                mirror_prefix = normalize_mirror_prefix(custom) if custom else preset_val
+                try:
+                    mirror_prefix = normalize_mirror_prefix(custom) if custom else preset_val
+                except ValueError:
+                    if strict:
+                        raise
+                    mirror_prefix = preset_val
 
             webui_host_raw = self.webui_host_var.get().strip() or "auto"
             _, normalize_webui_host, _, _, _, _ = _import_brom_webui_helpers()
 
             # Validate early, then pass raw validated input so bare IP (e.g. 192.168.10.1) keeps :8080 -> :80 fallback.
-            normalize_webui_host(webui_host_raw)
+            try:
+                normalize_webui_host(webui_host_raw)
+            except ValueError:
+                if strict:
+                    raise
+                webui_host_raw = "auto"
             webui_host = webui_host_raw
             webui_pw = self.webui_pw_var.get()  # Preserve exact password characters (no .strip())
             wifi_pw = self.wifi_pw_var.get()
             custom_root_pw = self.custom_root_pw_var.get()
             wifi_ssid = self.wifi_ssid_var.get().strip() or "F50Pro-OpenWrt"
-            secrets = [s for s in (webui_pw, wifi_pw, custom_root_pw) if s]
+            session_dir = Path(self.session_dir_var.get())
+            saved_secrets, saved_ssids = _saved_credentials(session_dir)
+            secrets = list(dict.fromkeys(s for s in (webui_pw, wifi_pw, custom_root_pw, *saved_secrets) if s))
             return {
                 "mirror_prefix": mirror_prefix,
                 "offline": offline,
@@ -1627,7 +1705,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 "wifi_pw": wifi_pw,
                 "gen_root_pw": bool(self.gen_root_pw_var.get()),
                 "custom_root_pw": custom_root_pw,
-                "session_dir": Path(self.session_dir_var.get()),
+                "session_dir": session_dir,
+                "saved_ssids": saved_ssids,
                 "kit_root": self.active_kit_root,
                 "kit_version": self.active_kit_version,
                 "bundled_kit_version": self.bundled_kit_version,
@@ -1860,6 +1939,18 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                         lbl.configure(wraplength=max(320, event.width - margin))
                     except Exception:
                         pass
+
+        def _for_this_session_dir(self, show: Callable[[Any], None]) -> Callable[[Any], None]:
+            """Show a check result only while the directory it was made for is still the selected one."""
+            started_with = self.session_dir_var.get()
+
+            def on_success(result: Any) -> None:
+                if self.session_dir_var.get() == started_with:
+                    show(result)
+                else:
+                    self.log_ui("[WARN] 检测期间更换了工作目录，这次的结果已作废，请重新检测。", "WARN")
+
+            return on_success
 
         def _is_offline_mode(self) -> bool:
             for name, val in PRESET_MIRRORS:
@@ -2514,6 +2605,9 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 self._action_repair_usb_net()
             elif action == "generate_adb_key":
                 self._action_generate_adb_key()
+            elif action == "switch_mirror" and self._is_offline_mode():
+                self.nb.select(self.tab_env)
+                messagebox.showinfo("当前是离线模式", "离线模式不会联网。需要下载时，请先把上面的「下载线路」改成其他选项，再点「一键拉取并完成全部体检」。")
             elif action == "switch_mirror":
                 cur = self.mirror_choice_var.get()
                 if cur == PRESET_MIRRORS[1][0]:
@@ -2605,8 +2699,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 self._refresh_env_cards_async()
 
         def _open_folder(self, path: Path) -> None:
-            path.mkdir(parents=True, exist_ok=True)
             try:
+                path.mkdir(parents=True, exist_ok=True)
                 if sys.platform == "win32":
                     os.startfile(str(path))  # type: ignore[attr-defined]
                 else:
@@ -2791,17 +2885,20 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             out_lock = threading.Lock()
             use_stdin = stdin_secrets is not None
             redact_paths = [p for p in (self.workspace_dir, cfg["session_dir"], cfg["tools_dir"], cfg["cache_dir"]) if p is not None]
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=self._worker_env_from_cfg(cfg),
-                **_popen_process_group_kwargs(),
-            )
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=self._worker_env_from_cfg(cfg),
+                    **_popen_process_group_kwargs(),
+                )
+            except Exception as exc:
+                raise _WorkerNotStarted(f"没能启动工作进程，这次没有操作设备。可能是杀毒软件拦截，请把本程序加入信任后重试：{exc}") from exc
             self.active_proc = proc
             cancel_ev = threading.Event()
             timed_out = threading.Event()
@@ -2902,6 +2999,20 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 return (rc if isinstance(rc, int) and rc != 0 else -15), combined
             return rc, combined
 
+        def _run_write_worker(self, cfg: dict[str, Any], args: list[str], secrets: dict[str, str], lock: _WriteLock) -> tuple[int, str]:
+            """Run a kit command that writes to the device.
+
+            Security rule (P0): NEVER attach a blind GUI kill-timer to an active write! The worker enforces phase-aware
+            per-command timeouts itself and persists its state safely.
+            """
+            try:
+                return self._run_subprocess_streaming(
+                    build_worker_command("--run-kit", cfg["kit_root"], args), cfg=cfg, stdin_secrets=secrets, timeout_sec=None
+                )
+            except _WorkerNotStarted:
+                lock.settle_failure()
+                raise
+
         def _set_active_proc(self, proc: subprocess.Popen[str] | None) -> None:
             self.active_proc = proc
 
@@ -2963,9 +3074,9 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
 
         def _public_scrub_args(self, cfg: dict[str, Any]) -> dict[str, Any]:
             """Values from the form that must never reach a public report."""
-            ssid = cfg["wifi_ssid"]
+            ssids = [s for s in dict.fromkeys((cfg["wifi_ssid"], *cfg["saved_ssids"])) if s != "F50Pro-OpenWrt"]
             return {
-                "secrets": [*cfg["secrets"], *([ssid] if ssid != "F50Pro-OpenWrt" else [])],
+                "secrets": [*cfg["secrets"], *ssids],
                 "redact_paths": [p for p in (self.workspace_dir, cfg["session_dir"], cfg["tools_dir"], cfg["cache_dir"]) if p is not None],
             }
 
@@ -3004,11 +3115,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 return
             if self._report_running:
                 return
-            try:
-                cfg = self._snapshot_config()
-            except Exception as exc:
-                messagebox.showerror("配置无效", str(exc))
-                return
+            cfg = self._snapshot_config(strict=False)
             self._report_running = True
             self.log_ui("[INFO] ▶ 正在整理反馈内容（不会自动上传）...", "INFO")
             offline = bool(cfg["offline"] or self._offline_event.is_set())
@@ -3092,10 +3199,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
 
             def final_text() -> tuple[str, str]:
                 """Scrub again: the user may have pasted private values while editing."""
-                try:
-                    scrub = self._public_scrub_args(self._snapshot_config())
-                except Exception:
-                    scrub = {"secrets": [s for s in (self.webui_pw_var.get(), self.wifi_pw_var.get(), self.custom_root_pw_var.get()) if s]}
+                scrub = self._public_scrub_args(self._snapshot_config(strict=False))
                 title = sanitize_public_text(title_var.get(), **scrub).strip()
                 body = sanitize_public_text(body_box.get("1.0", "end-1c"), **scrub)
                 title_var.set(title)
@@ -3802,6 +3906,11 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     messagebox.showerror("路径兼容性问题", compat["reason"])
                     return False
             if require_wifi and self.profile_var.get() in ("2-dual-stock-openwrt", "3-dual-full"):
+                ssid = self.wifi_ssid_var.get().strip()
+                if len(ssid.encode("utf-8")) > 32 or not ssid.isprintable():
+                    messagebox.showwarning("Wi-Fi 名称不能用", "OpenWrt 的 Wi-Fi 名称最多 32 个字节（一个汉字占 3 个字节），也不能有换行等特殊字符。")
+                    self.nb.select(self.tab_cfg)
+                    return False
                 if not self.auto_wifi_pw_var.get():
                     wpw = self.wifi_pw_var.get()
                     if not (8 <= len(wpw) <= 63) or any(not (32 <= ord(c) <= 126) for c in wpw):
@@ -3811,10 +3920,10 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                         )
                         self.nb.select(self.tab_cfg)
                         return False
-            if not self.gen_root_pw_var.get() and self.custom_root_pw_var.get() == "":
-                messagebox.showwarning("缺少 root 密码", "请勾选「自动生成高强度随机密码」，或填写自定义 OpenWrt 管理员密码。")
-                self.nb.select(self.tab_cfg)
-                return False
+                if not self.gen_root_pw_var.get() and self.custom_root_pw_var.get() == "":
+                    messagebox.showwarning("缺少 root 密码", "请勾选「自动生成高强度随机密码」，或填写自定义 OpenWrt 管理员密码。")
+                    self.nb.select(self.tab_cfg)
+                    return False
             return True
 
         def _refuse_while_busy(self) -> bool:
@@ -4014,6 +4123,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 for sub, name in (
                     ("flash-run", "flash_state.json"),
                     ("flash-run", "android_stage_state.json"),
+                    ("flash-run", "openwrt_boot_flag_state.json"),
                     ("rollback-run", "rollback_state.json"),
                     ("rescue-run", "rescue_state.json"),
                 )
@@ -4134,55 +4244,25 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                             "WARN",
                         )
 
-                # Archive any stale failure report from a prior attempt and persist write intent BEFORE launching worker
-                run_dir = cfg["session_dir"] / "build" / "flash-run"
-                run_dir.mkdir(parents=True, exist_ok=True)
-                fr_path = run_dir / "flash_failure_report.json"
-                if fr_path.is_file():
-                    try:
-                        fr_path.replace(run_dir / "flash_failure_report.prev.json")
-                    except OSError:
-                        fr_path.unlink(missing_ok=True)
-                intent_path = run_dir / "active_write_intent.json"
-                previous = _earlier_unfinished_attempt(intent_path, run_dir / "flash_state.json")
-                attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
-                started_epoch = time.time()
-                intent_path.write_text(
-                    json.dumps({"attempt_id": attempt_id, "operation": "auto_flash", "plan_sha256": approved_sha, "state": "in_progress", "started_epoch": started_epoch}, indent=2) + "\n",
-                    encoding="utf-8",
+                # On disk BEFORE the worker starts.
+                lock = _WriteLock(
+                    cfg["session_dir"] / "build" / "flash-run",
+                    state="flash_state.json", report="flash_failure_report.json", operation="auto_flash", plan_sha256=approved_sha,
                 )
 
                 self.log_from_worker(
                     f"正式按已批准计划（plan_sha256={approved_sha[:12]}...）启动刷入与自动配网，窗口已锁定，切勿拔线...",
                     "INFO",
                 )
-                # Security rule (P0): NEVER attach a blind GUI kill-timer to an active flash!
-                # Core flash_images.py enforces phase-aware per-command timeouts and persists flash_state.json safely.
-                rc, out = self._run_subprocess_streaming(
-                    build_worker_command("--run-kit", cfg["kit_root"], args),
-                    cfg=cfg,
-                    stdin_secrets=secrets_payload,
-                    timeout_sec=None,
-                )
+                rc, out = self._run_write_worker(cfg, args, secrets_payload, lock)
                 if rc != 0:
-                    fail_rep = None
-                    if fr_path.is_file():
-                        try:
-                            fail_rep = json.loads(fr_path.read_text(encoding="utf-8"))
-                        except Exception:
-                            pass
-                    released = _settle_failed_write_intent(
-                        intent_path,
-                        run_dir / "flash_state.json",
-                        {"attempt_id": attempt_id, "operation": "auto_flash", "state": "failed_reconcile_required", "rc": rc, "has_failure_report": fail_rep is not None, "started_epoch": started_epoch},
-                        previous=previous,
-                    )
-                    if released:
-                        self.log_from_worker("[INFO] 这次在写入前就停止了，设备没有被改动，写入锁已自动解除。", "INFO")
+                    fail_rep = lock.failure_report()
+                    if lock.settle_failure(rc=rc, has_failure_report=fail_rep is not None):
+                        self.log_from_worker("[INFO] 这次没有写入分区，写入锁已自动解除。", "INFO")
                     diag = diagnose_failure(out, failure_report=fail_rep)
                     raise _DiagnosedTaskError(f"刷机流程中断（exit={rc}）：{diag['title']}", diag)
 
-                intent_path.unlink(missing_ok=True)
+                lock.release()
                 self.log_from_worker("[OK] 恭喜！一键刷机、自动配网与端到端验收全部通过！", "OK")
                 self._post_ui(
                     "call", lambda sdir=cfg["session_dir"], prof=cfg["profile"]: self._show_success_credentials_popup(sdir, prof)
@@ -4403,52 +4483,23 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if cfg["webui_pw"] != "":
                     secrets_payload["webui_password"] = cfg["webui_pw"]
 
-                rb_run_dir = plan_path.parent / "rollback-run"
-                rb_run_dir.mkdir(parents=True, exist_ok=True)
-                fr = rb_run_dir / "rollback_failure_report.json"
-                if fr.is_file():
-                    try:
-                        fr.replace(rb_run_dir / "rollback_failure_report.prev.json")
-                    except OSError:
-                        fr.unlink(missing_ok=True)
-                intent_path = rb_run_dir / "active_write_intent.json"
-                previous = _earlier_unfinished_attempt(intent_path, rb_run_dir / "rollback_state.json")
-                attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
-                started_epoch = time.time()
-                intent_path.write_text(
-                    json.dumps({"attempt_id": attempt_id, "operation": "rollback_a", "plan_sha256": expected_plan_sha, "rollback_sha256": expected_rollback_sha, "state": "in_progress", "started_epoch": started_epoch}, indent=2) + "\n",
-                    encoding="utf-8",
+                lock = _WriteLock(
+                    plan_path.parent / "rollback-run",
+                    state="rollback_state.json", report="rollback_failure_report.json",
+                    operation="rollback_a", plan_sha256=expected_plan_sha, rollback_sha256=expected_rollback_sha,
                 )
-
-                # NEVER attach a blind GUI kill-timer to an active flash/rollback write!
-                rc, out = self._run_subprocess_streaming(
-                    build_worker_command("--run-kit", cfg["kit_root"], args),
-                    cfg=cfg,
-                    stdin_secrets=secrets_payload,
-                    timeout_sec=None,
-                )
+                rc, out = self._run_write_worker(cfg, args, secrets_payload, lock)
                 parsed = extract_last_json_object(out) or {}
                 if rc != 0 or parsed.get("status") != "ROLLBACK_A_VERIFIED" or parsed.get("reset_sent") is not True:
-                    fail_rep = None
-                    if fr.is_file():
-                        try:
-                            fail_rep = json.loads(fr.read_text(encoding="utf-8"))
-                        except Exception:
-                            pass
-                    released = _settle_failed_write_intent(
-                        intent_path,
-                        rb_run_dir / "rollback_state.json",
-                        {"attempt_id": attempt_id, "operation": "rollback_a", "state": "failed_reconcile_required", "rc": rc, "status": parsed.get("status"), "reset_sent": parsed.get("reset_sent"), "started_epoch": started_epoch},
-                        previous=previous,
-                    )
-                    if released:
-                        self.log_from_worker("[INFO] 这次在写入前就停止了，设备没有被改动，写入锁已自动解除。", "INFO")
+                    fail_rep = lock.failure_report()
+                    if lock.settle_failure(rc=rc, status=parsed.get("status"), reset_sent=parsed.get("reset_sent")):
+                        self.log_from_worker("[INFO] 这次没有写入分区，写入锁已自动解除。", "INFO")
                     diag = diagnose_failure(out, failure_report=fail_rep)
                     raise _DiagnosedTaskError(
                         f"受控回退未完成或重启指令未确认（exit={rc}, status={parsed.get('status')}, reset_sent={parsed.get('reset_sent')}）：{diag['title']}",
                         diag,
                     )
-                intent_path.unlink(missing_ok=True)
+                lock.release()
                 self.log_from_worker("[OK] 已完成身份、写前槽位与读回校验并发送重启指令，请等待约 25 秒确认顶部雷达变为原厂安卓 (19D2:0246)。", "OK")
                 self._post_ui(
                     "call",
@@ -4582,7 +4633,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 )
                 return parsed
 
-            self._launch_bg_task("正在只读检测启动槽位（不改数据）...", task, uses_spd_dump=True, on_success=self._apply_rescue_preview)
+            self._launch_bg_task("正在只读检测启动槽位（不改数据）...", task, uses_spd_dump=True, on_success=self._for_this_session_dir(self._apply_rescue_preview))
 
         def _action_rescue_execute(self) -> None:
             if not self._trusted_runtime_available:
@@ -4650,71 +4701,23 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if cfg["webui_pw"] != "":
                     secrets_payload["webui_password"] = cfg["webui_pw"]
 
-                run_dir = work / "rescue-run"
-                run_dir.mkdir(parents=True, exist_ok=True)
-                fr = run_dir / "rescue_failure_report.json"
-                if fr.is_file():
-                    try:
-                        fr.replace(run_dir / "rescue_failure_report.prev.json")
-                    except OSError:
-                        fr.unlink(missing_ok=True)
-                intent_path = run_dir / "active_write_intent.json"
-                previous = _earlier_unfinished_attempt(intent_path, run_dir / "rescue_state.json")
-                attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
-                started_epoch = time.time()
-                intent_path.write_text(
-                    json.dumps(
-                        {
-                            "attempt_id": attempt_id,
-                            "operation": "rescue_slot",
-                            "target_slot": slot,
-                            "preview_sha256": preview_sha,
-                            "bcab_sha256": bcab_sha,
-                            "state": "in_progress",
-                            "started_epoch": started_epoch,
-                        },
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="utf-8",
+                lock = _WriteLock(
+                    work / "rescue-run",
+                    state="rescue_state.json", report="rescue_failure_report.json",
+                    operation="rescue_slot", target_slot=slot, preview_sha256=preview_sha, bcab_sha256=bcab_sha,
                 )
-                # NEVER attach a blind GUI kill-timer to an active write!
-                rc, out = self._run_subprocess_streaming(
-                    build_worker_command("--run-kit", cfg["kit_root"], args),
-                    cfg=cfg,
-                    stdin_secrets=secrets_payload,
-                    timeout_sec=None,
-                )
+                rc, out = self._run_write_worker(cfg, args, secrets_payload, lock)
                 parsed = extract_last_json_object(out) or {}
                 if rc != 0 or parsed.get("status") != "RESCUE_SLOT_VERIFIED" or parsed.get("reset_sent") is not True:
-                    fail_rep = None
-                    if fr.is_file():
-                        try:
-                            fail_rep = json.loads(fr.read_text(encoding="utf-8"))
-                        except Exception:
-                            pass
-                    released = _settle_failed_write_intent(
-                        intent_path,
-                        run_dir / "rescue_state.json",
-                        {
-                            "attempt_id": attempt_id,
-                            "operation": "rescue_slot",
-                            "state": "failed_reconcile_required",
-                            "rc": rc,
-                            "status": parsed.get("status"),
-                            "reset_sent": parsed.get("reset_sent"),
-                            "started_epoch": started_epoch,
-                        },
-                        previous=previous,
-                    )
-                    if released:
-                        self.log_from_worker("[INFO] 这次在写入前就停止了，设备没有被改动，写入锁已自动解除。", "INFO")
+                    fail_rep = lock.failure_report()
+                    if lock.settle_failure(rc=rc, status=parsed.get("status"), reset_sent=parsed.get("reset_sent")):
+                        self.log_from_worker("[INFO] 这次没有写入分区，写入锁已自动解除。", "INFO")
                     diag = diagnose_failure(out, failure_report=fail_rep)
                     raise _DiagnosedTaskError(
                         f"启动槽位修复未完成或重启指令未确认（exit={rc}, status={parsed.get('status')}, reset_sent={parsed.get('reset_sent')}）：{diag['title']}",
                         diag,
                     )
-                intent_path.unlink(missing_ok=True)
+                lock.release()
                 self.log_from_worker(
                     f"[OK] 槽位 _{slot} 修复完成（{parsed.get('method')}，仅 misc+2048 共 32 字节），已发送重启指令，请等待约 30 秒观察顶部雷达。",
                     "OK",
@@ -4767,7 +4770,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 self.log_from_worker(f"[INFO] 中断锁核查结果：{parsed.get('status')} —— {parsed.get('summary_zh')}", "INFO")
                 return parsed
 
-            self._launch_bg_task("正在只读核查中断写入锁...", task, on_success=self._apply_reconcile_preview)
+            self._launch_bg_task("正在只读核查中断写入锁...", task, on_success=self._for_this_session_dir(self._apply_reconcile_preview))
 
         def _action_reconcile_clear(self) -> None:
             if not self._trusted_runtime_available:
@@ -4830,7 +4833,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             )
             if not out_path:
                 return
-            cfg = self._snapshot_config()
+            cfg = self._snapshot_config(strict=False)
             log_snapshot = "\n".join(self.full_log_lines[-200:])
             diag_snap = dict(self.last_diag) if isinstance(self.last_diag, dict) else None
             failure_snap = dict(self._last_failure) if self._last_failure else None
@@ -4875,7 +4878,11 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
     root = tk.Tk()
     if smoke_test:
         root.withdraw()
-    app = F50ProFlasherApp(root, smoke_test=smoke_test)
+    try:
+        app = F50ProFlasherApp(root, smoke_test=smoke_test)
+    except BaseException:
+        root.destroy()  # the built-in version may open its own window next
+        raise
     if smoke_test:
         if _test_hook is not None:
             try:

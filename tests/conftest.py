@@ -6,6 +6,7 @@ import hashlib
 import lzma
 import struct
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -124,6 +125,28 @@ def _no_live_model_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     import brom_backup
 
     monkeypatch.setattr(brom_backup, "refuse_unsupported_model_before_spd_dump", lambda *_a, **_k: "MU3356")
+
+
+@pytest.fixture(autouse=True)
+def _retry_window_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GitHub's Windows runners now and then fail to read Python's own init.tcl; the next try works."""
+    if sys.platform != "win32":
+        return
+    import tkinter
+
+    real = tkinter.Tk.__init__
+
+    def init(self: tkinter.Tk, *args: object, **kwargs: object) -> None:
+        for _ in range(3):
+            try:
+                return real(self, *args, **kwargs)
+            except tkinter.TclError as exc:
+                if "init.tcl" not in str(exc):
+                    raise
+                time.sleep(1)
+        real(self, *args, **kwargs)
+
+    monkeypatch.setattr(tkinter.Tk, "__init__", init)
 
 
 @pytest.fixture()

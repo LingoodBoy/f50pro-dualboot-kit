@@ -246,3 +246,151 @@ def test_a_full_or_locked_disk_starts_the_built_in_version(tmp_path: Path) -> No
         cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=60, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
     )
     assert res.returncode == 11 and "本次使用内置版本" in res.stderr, res.stderr
+
+
+# ---------------------------------------------------------------- the window
+
+
+class _Inline:
+    def __init__(self, target: Any = None, **_k: Any) -> None:
+        self._target = target
+
+    def start(self) -> None:
+        self._target()
+
+
+def _gui(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, hook: Any) -> list[str]:
+    """Run ``hook(app)`` in a hidden window; returns the titles of the message boxes that came up."""
+    from tkinter import messagebox
+
+    from test_gui_flasher import _run_gui_hook
+
+    boxes: list[str] = []
+    for kind in ("showinfo", "showwarning", "showerror"):
+        monkeypatch.setattr(messagebox, kind, lambda title, *_a, **_k: boxes.append(title))
+    monkeypatch.setattr(messagebox, "askyesno", lambda title, *_a, **_k: boxes.append(title) or True)
+
+    def wrapped(app: Any) -> None:
+        app._refresh_env_cards_async = lambda *_a, **_k: None
+        app.session_dir_var.set(str(tmp_path / "s"))
+        hook(app)
+
+    _run_gui_hook(monkeypatch, tmp_path, wrapped)
+    return boxes
+
+
+@pytest.mark.parametrize("earlier_lock", [False, True])
+def test_a_worker_that_cannot_start_leaves_no_false_lock(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, earlier_lock: bool) -> None:
+    import gui.flasher_app as fa
+
+    plan = tmp_path / "s" / "build" / "flash_plan.json"
+    lock = plan.parent / "rollback-run" / "active_write_intent.json"
+    lock.parent.mkdir(parents=True)
+    if earlier_lock:
+        lock.write_text('{"attempt_id": "earlier", "state": "in_progress"}', encoding="utf-8")
+
+    def hook(app: Any) -> None:
+        monkeypatch.setattr(fa.threading, "Thread", _Inline)
+        monkeypatch.setattr(app, "_worker_env_from_cfg", lambda _cfg: {})
+        monkeypatch.setattr(fa.subprocess, "Popen", lambda *_a, **_k: (_ for _ in ()).throw(PermissionError(5, "Access is denied")))
+        app._execute_controlled_rollback(plan, expected_plan_sha="a" * 64, expected_rollback_sha="b" * 64)
+        app._drain_ui_queue()
+        assert any("没能启动工作进程" in ln for ln in app.full_log_lines)
+
+    _gui(monkeypatch, tmp_path, hook)
+    assert lock.exists() is earlier_lock
+    if earlier_lock:
+        assert json.loads(lock.read_text(encoding="utf-8"))["attempt_id"] == "earlier"
+
+
+def test_reports_still_work_with_a_mistyped_address_and_hide_saved_passwords(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from tkinter import filedialog
+
+    import gui.flasher_app as fa
+
+    build = tmp_path / "s" / "build"
+    build.mkdir(parents=True)
+    write_json(build / "openwrt-credentials.json", {"password": "GeneratedRoot77", "wifi_password": "GeneratedWifi88", "wifi_ssid": "ZhangSanHome"})
+    write_json(build / "openwrt-credentials.pending.json", {"password": "PendingRoot99"})
+    write_json(build / "android-ttyd-credentials.json", {"password": "TtydSecret55"})
+    out = tmp_path / "report.txt"
+    monkeypatch.setattr(filedialog, "asksaveasfilename", lambda **_k: str(out))
+
+    def hook(app: Any) -> None:
+        monkeypatch.setattr(fa.threading, "Thread", _Inline)
+        app.custom_mirror_var.set("ftp://not a mirror")
+        app.webui_host_var.set("http://user:pw@bad host/")
+        with pytest.raises(ValueError):
+            app._snapshot_config()
+        app.log_ui("root GeneratedRoot77 wifi GeneratedWifi88 old PendingRoot99 tty TtydSecret55", "INFO")
+        app._action_export_diag()
+        app._drain_ui_queue()
+        scrub = app._public_scrub_args(app._snapshot_config(strict=False))
+        assert "ZhangSanHome" in scrub["secrets"] and "TtydSecret55" in scrub["secrets"]
+
+    assert _gui(monkeypatch, tmp_path, hook) == ["导出成功"]
+    text = out.read_text(encoding="utf-8")
+    assert not [s for s in ("GeneratedRoot77", "GeneratedWifi88", "PendingRoot99", "TtydSecret55") if s in text]
+
+
+def test_the_form_asks_only_for_what_the_operation_needs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def hook(app: Any) -> None:
+        app.gen_root_pw_var.set(False)  # and no password of one's own
+        assert app._validate_common_form()
+        app.profile_var.set("1-android-ufi")
+        assert app._validate_common_form(require_wifi=True)
+        app.profile_var.set("3-dual-full")
+        assert not app._validate_common_form(require_wifi=True)
+        app.gen_root_pw_var.set(True)
+        assert app._validate_common_form(require_wifi=True)
+        app.wifi_ssid_var.set("中文名称太长了一共十二个")
+        assert not app._validate_common_form(require_wifi=True)
+
+    assert _gui(monkeypatch, tmp_path, hook) == ["缺少 root 密码", "Wi-Fi 名称不能用"]
+
+
+def test_switching_the_mirror_does_not_end_offline_mode(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from gui.flasher_app import PRESET_MIRRORS
+
+    offline = next(name for name, val in PRESET_MIRRORS if val == "__OFFLINE__")
+
+    def hook(app: Any) -> None:
+        app._action_full_prepare = lambda: pytest.fail("went online")
+        app.mirror_choice_var.set(offline)
+        app.last_diag = {"fix_action": "switch_mirror"}
+        app._run_diag_fix()
+        assert app.mirror_choice_var.get() == offline
+
+    assert _gui(monkeypatch, tmp_path, hook) == ["当前是离线模式"]
+
+
+def test_a_check_result_for_another_directory_is_dropped(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def hook(app: Any) -> None:
+        shown: list[Any] = []
+        same = app._for_this_session_dir(shown.append)
+        same("one")
+        app.session_dir_var.set(str(tmp_path / "other"))
+        same("two")
+        assert shown == ["one"]
+
+    _gui(monkeypatch, tmp_path, hook)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs a Windows desktop session")
+def test_a_window_that_fails_to_open_is_closed_and_says_why(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import tkinter
+    from tkinter import messagebox
+
+    import gui.flasher_app as fa
+
+    blocker = tmp_path / "file"
+    blocker.write_text("", encoding="utf-8")
+    monkeypatch.setattr(fa, "default_workspace_dir", lambda: blocker / "ws")
+    boxes: list[str] = []
+    monkeypatch.setattr(messagebox, "showerror", lambda title, *_a, **_k: boxes.append(title))
+    destroyed: list[bool] = []
+    real = tkinter.Tk.destroy
+    monkeypatch.setattr(tkinter.Tk, "destroy", lambda self: (destroyed.append(True), real(self)))
+    with pytest.raises(OSError):
+        fa.launch_gui(smoke_test=True)
+    assert boxes == ["不能在这里运行"] and destroyed == [True]

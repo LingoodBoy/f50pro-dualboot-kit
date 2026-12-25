@@ -518,54 +518,68 @@ def test_gui_keeps_the_write_lock_unless_nothing_was_written(
     _run_gui_hook(monkeypatch, tmp_path, hook)
 
 
-def test_an_unfinished_write_keeps_the_lock_whatever_its_file_time(tmp_path: Path) -> None:
-    """agy review P1-3: FAT32 rounds file times down to 2 s, which made a record written just now look like an old one."""
-    from gui.flasher_app import _earlier_unfinished_attempt, _settle_failed_write_intent
+def test_an_unfinished_write_keeps_the_lock_whatever_the_clock_says(tmp_path: Path) -> None:
+    """agy review P1-3 and P1-4: file times are rounded on FAT32, and a clock set back made a finished write look old."""
+    from gui.flasher_app import _WriteLock
 
     run = tmp_path / "flash-run"
     run.mkdir()
     lock, state, stage = run / "active_write_intent.json", run / "flash_state.json", run / "android_stage_state.json"
-    started = time.time()
 
-    def released(status: str, mutated: bool, age: float) -> bool:
-        lock.write_text("{}", encoding="utf-8")
-        state.write_text(json.dumps({"status": status, "device_mutated": mutated}), encoding="utf-8")
-        os.utime(state, (started - age, started - age))
-        done = _settle_failed_write_intent(lock, state, {"started_epoch": started}, previous=None)
+    def attempt(**written: tuple[str, bool]) -> bool:
+        """One failed attempt that writes the given records; an hour is taken off their times, as a clock set back would."""
+        held = _WriteLock(run, state="flash_state.json", report="flash_failure_report.json", operation="auto_flash")
+        assert json.loads(lock.read_text(encoding="utf-8"))["state"] == "in_progress"
+        for name, (status, mutated) in written.items():
+            path = run / f"{name}.json"
+            path.write_text(json.dumps({"status": status, "device_mutated": mutated}), encoding="utf-8")
+            os.utime(path, (time.time() - 3600,) * 2)
+        done = held.settle_failure(rc=1)
         assert done is not lock.exists()
+        lock.unlink(missing_ok=True)
         return done
 
-    assert not released("FLASH_WRITING", True, 1.9) and not released("FLASH_WRITING", True, 3600)
-    assert not released("FLASH_AND_READBACK_VERIFIED", True, 1.9), "written by this attempt, which failed later"
-    assert released("FLASH_AND_READBACK_VERIFIED", True, 3600)
-    assert released("FLASH_FAILED", False, 0)
+    assert attempt()
+    assert not attempt(flash_state=("FLASH_WRITING", True))
+    assert not attempt(), "still unfinished, whoever left it"
+    assert not attempt(flash_state=("FLASH_AND_READBACK_VERIFIED", True)), "written by this attempt, which failed later"
+    assert attempt(), "an earlier attempt finished that write"
+    assert not attempt(flash_state=("FLASH_AND_READBACK_VERIFIED", True)), "the same record again is a new write"
+    assert attempt(flash_state=("FLASH_FAILED", False))
     for status in ("ANDROID_STAGE_WRITING", "ANDROID_BOOT_FLAG_WRITING"):
-        stage.write_text(json.dumps({"status": status, "device_mutated": True}), encoding="utf-8")
-        assert not released("FLASH_AND_READBACK_VERIFIED", True, 3600)
-    stage.write_text(json.dumps({"status": "ANDROID_STAGE_VERIFIED", "device_mutated": True}), encoding="utf-8")
-    assert released("FLASH_FAILED", False, 0)
+        assert not attempt(android_stage_state=(status, True))
+    assert not attempt(android_stage_state=("ANDROID_STAGE_VERIFIED", True))
+    assert attempt(flash_state=("FLASH_FAILED", False))
+    assert not attempt(openwrt_boot_flag_state=("OPENWRT_BOOT_FLAG_WRITING", True))
+    (run / "openwrt_boot_flag_state.json").unlink()
 
     # A repair that never reached the device: the earlier lock and its record go back together (a v1.4.0 record here,
     # which does not prove that nothing was written).
-    def left_behind(path: Path, text: str) -> None:
-        path.write_text(text, encoding="utf-8")
-        os.utime(path, (started - 900, started - 900))
-
     lock_text, old_record = '{"state": "in_progress"}', '{"status": "ROLLBACK_STARTED", "device_mutated": false}'
     for had_record in (True, False):
-        left_behind(lock, lock_text)
-        state.unlink()
-        if had_record:
-            left_behind(state, old_record)
-        previous = _earlier_unfinished_attempt(lock, state)
+        state.unlink(missing_ok=True)
+        for path, text in ((lock, lock_text), *([(state, old_record)] if had_record else [])):
+            path.write_text(text, encoding="utf-8")
+            os.utime(path, (time.time() - 900,) * 2)
+        held = _WriteLock(run, state="flash_state.json", report="flash_failure_report.json", operation="auto_flash")
         state.write_text('{"status": "ROLLBACK_STARTED", "device_mutated": false, "write_recorded_first": true}', encoding="utf-8")
-        assert not _settle_failed_write_intent(lock, state, {"started_epoch": started}, previous=previous)
-        assert lock.read_text(encoding="utf-8") == lock_text and abs(lock.stat().st_mtime - (started - 900)) < 3
+        assert not held.settle_failure(rc=1)
+        assert lock.read_text(encoding="utf-8") == lock_text and abs(lock.stat().st_mtime - (time.time() - 900)) < 60
         assert state.exists() is had_record and (not had_record or state.read_text(encoding="utf-8") == old_record)
     lock.unlink()
-    assert _earlier_unfinished_attempt(lock, state) is None
     state.write_text('{"status": "FLASH_WR', encoding="utf-8")
-    assert not _settle_failed_write_intent(lock, state, {"started_epoch": started}, previous=None)
+    assert not attempt()
+
+
+def test_the_earlier_lock_survives_a_full_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from gui.flasher_app import _WriteLock
+
+    lock = tmp_path / "active_write_intent.json"
+    lock.write_text('{"attempt_id": "earlier"}', encoding="utf-8")
+    monkeypatch.setattr(Path, "write_text", lambda *_a, **_k: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    with pytest.raises(OSError):
+        _WriteLock(tmp_path, state="flash_state.json", report="flash_failure_report.json", operation="auto_flash")
+    assert lock.read_text(encoding="utf-8") == '{"attempt_id": "earlier"}'
 
 
 def test_gui_does_not_flash_over_a_write_the_command_line_left_unfinished(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
