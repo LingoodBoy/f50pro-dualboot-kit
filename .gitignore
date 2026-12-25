@@ -30,6 +30,11 @@ __pycache__/
 *password*.json
 *credentials*.json
 openwrt-credentials.json
+openwrt-host-key.json
+host_network_snapshot.json
+final_verify_report.json
+auto_execution_report.json
+*_provision_report.json
 *secret*
 .DS_Store
 Thumbs.db

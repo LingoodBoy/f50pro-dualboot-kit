@@ -5,6 +5,7 @@ import argparse
 import base64
 import ctypes as c
 import datetime
+import ipaddress
 import json
 import os
 import re
@@ -479,6 +480,12 @@ def _detect_macos_candidates() -> list[dict[str, Any]]:
     return correlate_macos_net_candidates(svcs, spusb)
 
 
+def _linux_nm_state(nmcli: str, conn: str) -> dict[str, str]:
+    """The connection profile's own settings, readable whether or not its interface is present."""
+    keys = ("ipv4.method", "ipv4.addresses", "ipv4.gateway", "ipv4.never-default", "ipv4.ignore-auto-dns", "ipv6.method")
+    return {k: _run_cmd([nmcli, "-g", k, "con", "show", conn], check=False).stdout.strip() for k in keys}
+
+
 def _snapshot_linux_iface(ifname: str) -> dict[str, Any]:
     addr_res = _run_cmd(["ip", "-j", "addr", "show", "dev", ifname], check=False)
     addrs = json.loads(addr_res.stdout) if addr_res.returncode == 0 and addr_res.stdout.strip() else []
@@ -489,16 +496,7 @@ def _snapshot_linux_iface(ifname: str) -> dict[str, Any]:
         c_res = _run_cmd([nmcli, "-g", "GENERAL.CONNECTION", "dev", "show", ifname], check=False)
         nm_conn = c_res.stdout.strip() if c_res.returncode == 0 else ""
         if nm_conn and nm_conn != "--":
-            for k in (
-                "ipv4.method",
-                "ipv4.addresses",
-                "ipv4.gateway",
-                "ipv4.never-default",
-                "ipv4.ignore-auto-dns",
-                "ipv6.method",
-            ):
-                v_res = _run_cmd([nmcli, "-g", k, "con", "show", nm_conn], check=False)
-                nm_state[k] = v_res.stdout.strip()
+            nm_state = _linux_nm_state(nmcli, nm_conn)
     return {
         "platform": "linux",
         "iface": ifname,
@@ -609,13 +607,71 @@ def _check_windows_f50_usb_disconnected() -> dict[str, Any]:
         return {"query_ok": False, "connected_count": 0}
 
 
+def _unplugged_windows_restore_script(
+    q_name: str,
+    *,
+    was_dhcp: bool,
+    ips: list[dict[str, Any]],
+    gateways: list[str],
+    dns: list[str],
+    metric: int | None,
+    ipv6_enabled: bool,
+    register_dns: bool,
+) -> str:
+    """Restore an adapter that is not plugged in.
+
+    It has no live IP settings (Set-NetIPInterface and friends find nothing), only the registry values that Windows
+    loads on the next plug-in. The IPv6 binding is best effort: IPv4 works without it.
+    """
+    static = [] if was_dhcp else [x for x in ips if x.get("IPAddress")]
+    masks = [str(ipaddress.ip_network(f"0.0.0.0/{int(x.get('PrefixLength') or 24)}").netmask) for x in static]
+    values: list[tuple[str, str, Any]] = [
+        ("EnableDHCP", "DWord", 1 if was_dhcp else 0),
+        ("IPAddress", "MultiString", [str(x["IPAddress"]) for x in static] or None),
+        ("SubnetMask", "MultiString", masks or None),
+        ("DefaultGateway", "MultiString", gateways[:1] if static and gateways else None),
+        ("NameServer", "String", ",".join(dns) or None),
+        ("InterfaceMetric", "DWord", metric),
+        ("RegistrationEnabled", "DWord", None if register_dns else 0),
+    ]
+    lines = [
+        "$errs = @()",
+        f"$ad = Get-NetAdapter -Name {q_name} -IncludeHidden -ErrorAction SilentlyContinue",
+        "if (-not $ad) { @{ found = $false; errors = @('adapter_not_found') } | ConvertTo-Json -Compress } else {",
+        "  $reg = \"HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\$($ad.InterfaceGuid)\"",
+    ]
+    for name, kind, val in values:
+        if val is None:
+            want = ""
+            lines.append(f"  Remove-ItemProperty -Path $reg -Name {name} -ErrorAction SilentlyContinue")
+        else:
+            want = ",".join(val) if isinstance(val, list) else str(val)
+            ps_val = f"@({','.join(_ps_quote(v) for v in val)})" if isinstance(val, list) else _ps_quote(want) if kind == "String" else want
+            lines.append(
+                f"  try {{ New-ItemProperty -Path $reg -Name {name} -PropertyType {kind} -Value {ps_val} -Force -ErrorAction Stop | Out-Null }} catch {{ $errs += $_.Exception.Message }}"
+            )
+        lines.append(f"  if ((@((Get-ItemProperty -Path $reg).{name}) -join ',') -ne {_ps_quote(want)}) {{ $errs += 'readback_{name}' }}")
+    verb, v6 = ("Enable", "$true") if ipv6_enabled else ("Disable", "$false")
+    lines += [
+        f"  try {{ {verb}-NetAdapterBinding -Name $ad.Name -ComponentID ms_tcpip6 -IncludeHidden -Confirm:$false -ErrorAction Stop }} catch {{ }}",
+        f"  $v6ok = ((Get-NetAdapterBinding -Name $ad.Name -ComponentID ms_tcpip6 -IncludeHidden -ErrorAction SilentlyContinue).Enabled -eq {v6})",
+        "  @{ found = $true; errors = $errs; ipv6_restored = $v6ok } | ConvertTo-Json -Compress",
+        "}",
+    ]
+    return "\n".join(lines)
+
+
 def restore_network_snapshot(
     snapshot_path: Path,
     *,
     force: bool = False,
     target_names: set[str] | None = None,
+    allow_connected: bool = False,
 ) -> dict[str, Any]:
-    """Restore pre-isolation network settings ONLY if current state still matches what we applied (or force=True)."""
+    """Restore pre-isolation network settings ONLY if current state still matches what we applied (or force=True).
+
+    ``allow_connected``: the caller has the user's explicit consent to route the PC through the plugged-in F50 Pro.
+    """
     snap = read_json(snapshot_path)
     results: list[dict[str, Any]] = []
     for entry in snap.get("entries", []):
@@ -627,13 +683,22 @@ def restore_network_snapshot(
         if plat == "linux":
             ifname = entry["iface"]
             cur = _snapshot_linux_iface(ifname)
-            cur_ips = [ai.get("local") for blk in cur.get("ip_addr_json", []) for ai in blk.get("addr_info", [])]
-            if not force and cur_ips != [applied_ip]:
-                results.append({"iface": ifname, "status": "skipped_user_modified", "live_ips": cur_ips})
-                continue
+            cur_ips = [
+                ai.get("local")
+                for blk in cur.get("ip_addr_json", [])
+                for ai in blk.get("addr_info", [])
+                if ai.get("family") in (None, "inet")
+            ]
             nmcli = shutil.which("nmcli")
             conn = entry.get("nm_connection", "")
             nm = entry.get("nm_state", {})
+            # Unplugged: no interface is left, but NetworkManager keeps the isolated profile for the next plug-in.
+            unplugged = bool(not cur.get("ip_addr_json") and nmcli and conn and nm)
+            if unplugged:
+                cur_ips = [a.split("/", 1)[0].strip() for a in _linux_nm_state(nmcli, conn)["ipv4.addresses"].split(",") if a.strip()]
+            if not force and cur_ips != [applied_ip]:
+                results.append({"iface": ifname, "status": "skipped_user_modified", "live_ips": cur_ips})
+                continue
             if nmcli and conn and nm:
                 exp_method = nm.get("ipv4.method") or "auto"
                 exp_addrs = nm.get("ipv4.addresses", "")
@@ -661,13 +726,16 @@ def restore_network_snapshot(
                         exp_ipv6_method,
                     ]
                 )
-                r_reapply = _run_priv_posix([nmcli, "dev", "reapply", ifname], check=False)
-                if r_reapply.returncode != 0:
-                    r_up = _run_priv_posix([nmcli, "con", "up", conn], check=False)
-                    if r_up.returncode != 0:
-                        err_msg = (r_up.stderr or r_up.stdout or r_reapply.stderr or r_reapply.stdout).strip()
-                        raise RuntimeError(f"Failed applying restored NetworkManager settings on {ifname}: {err_msg}")
-                rb = _snapshot_linux_iface(ifname)
+                if unplugged:
+                    rb = {"nm_state": _linux_nm_state(nmcli, conn)}
+                else:
+                    r_reapply = _run_priv_posix([nmcli, "dev", "reapply", ifname], check=False)
+                    if r_reapply.returncode != 0:
+                        r_up = _run_priv_posix([nmcli, "con", "up", conn], check=False)
+                        if r_up.returncode != 0:
+                            err_msg = (r_up.stderr or r_up.stdout or r_reapply.stderr or r_reapply.stdout).strip()
+                            raise RuntimeError(f"Failed applying restored NetworkManager settings on {ifname}: {err_msg}")
+                    rb = _snapshot_linux_iface(ifname)
                 rb_nm = rb.get("nm_state") if isinstance(rb, dict) else None
                 if not isinstance(rb_nm, dict):
                     raise RuntimeError(
@@ -709,7 +777,7 @@ def restore_network_snapshot(
                 ]
                 if applied_ip and applied_ip not in orig_live_ips and applied_ip in rb_live_ips:
                     nm_mismatches.append(f"stale_isolated_ip_still_active:{applied_ip}")
-                if exp_method == "manual":
+                if exp_method == "manual" and not unplugged:
                     expected_static_ips = orig_live_ips or [
                         addr.split("/", 1)[0].strip()
                         for addr in exp_addrs.replace(";", ",").split(",")
@@ -758,7 +826,7 @@ def restore_network_snapshot(
             name = entry["name"]
             # Always enforce live USB disconnect gate on Windows EVEN when force=True so forced restore
             # can never release host management isolation while F50 Pro is still plugged in!
-            usb_chk = _check_windows_f50_usb_disconnected()
+            usb_chk = {"query_ok": True} if allow_connected else _check_windows_f50_usb_disconnected()
             if not usb_chk.get("query_ok"):
                 raise RuntimeError(
                     "Refusing to restore Windows network snapshot because live USB PnP safety check failed "
@@ -802,6 +870,32 @@ def restore_network_snapshot(
                 metric_args = f"-AutomaticMetric Disabled -InterfaceMetric {if_metric}"
             else:
                 metric_args = "-AutomaticMetric Enabled"
+
+            if str(cur.get("status") or "").lower() == "not present":
+                raw_off = _ps(
+                    _unplugged_windows_restore_script(
+                        q_name,
+                        was_dhcp=bool(was_dhcp),
+                        ips=orig_ips,
+                        gateways=orig_gws,
+                        dns=dns_to_set,
+                        metric=if_metric if auto_metric is False and isinstance(if_metric, int) and if_metric > 0 else None,
+                        ipv6_enabled=v6_enabled is not False,
+                        register_dns=bool(reg_dns),
+                    )
+                )
+                off = json.loads(raw_off) if raw_off and raw_off.strip().startswith("{") else {"errors": ["no_result"]}
+                if off.get("errors"):
+                    raise RuntimeError(f"Failed restoring unplugged Windows network adapter {name!r}: {off['errors']}")
+                results.append(
+                    {
+                        "iface": name,
+                        "status": "restored_dhcp" if was_dhcp else "restored_static",
+                        "applies_on_next_plug_in": True,
+                        "ipv6_restored": bool(off.get("ipv6_restored")),
+                    }
+                )
+                continue
 
             ps_lines = [
                 "$errs = @()",
@@ -921,8 +1015,11 @@ def restore_network_snapshot(
                 raise RuntimeError(f"Failed restoring Windows network adapter {name!r}: {err_list}")
             else:
                 results.append({"iface": name, "status": "restored_dhcp" if was_dhcp else "restored_static"})
+    # An adapter Windows no longer knows has no settings left to restore.
     restored_count = sum(
-        1 for r in results if str(r.get("status", "")).startswith("restored_") or r.get("status") == "flushed_ip"
+        1
+        for r in results
+        if str(r.get("status", "")).startswith("restored_") or r.get("status") in ("flushed_ip", "already_absent_unplugged")
     )
     skipped_count = len(results) - restored_count
     return {
@@ -963,6 +1060,7 @@ def isolate_usb_rndis_adapter(
                 snapshot_path,
                 force=False,
                 target_names={target_iface} if target_iface else None,
+                allow_connected=allow_host_route_hijack,
             )
             restored = rest.get("results", [])
         elif plat == "win64":
@@ -1397,6 +1495,8 @@ def audit_default_routes(
             return out_miss
         r4 = _run_cmd(["ip", "-j", "route", "show", "default"], check=False)
         r6 = _run_cmd(["ip", "-j", "-6", "route", "show", "default"], check=False)
+        if r6.returncode != 0 and not Path("/proc/net/if_inet6").exists():
+            r6 = subprocess.CompletedProcess(r6.args, 0, "[]", "")  # booted with ipv6.disable=1: no IPv6 route can leak
         # Always parse whichever address family succeeded so an active IPv4 leak is never masked by an IPv6 query error.
         info = parse_linux_ip_routes(
             r4.stdout if r4.returncode == 0 else "[]",

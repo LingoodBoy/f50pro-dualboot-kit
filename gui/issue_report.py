@@ -51,13 +51,22 @@ def _mask_path(match: re.Match[str]) -> str:
     return f"<PATH>/{kept.group(0)}" if kept else "<PATH>"
 
 
+def _mask_ipv6(match: re.Match[str]) -> str:
+    token = match.group(0)
+    try:
+        ipaddress.IPv6Address(token)
+    except ValueError:
+        return "<IP>" if token.count(":") >= 3 else token  # two colons that are no address: a time of day
+    return token if token in ("::", "::1") else "<IP>"
+
+
 def _mask_url_host(match: re.Match[str]) -> str:
-    host = match.group(2).lower()
+    host = match.group(2).lower().strip("[]")
     try:
         keep = ipaddress.ip_address(host).is_private
     except ValueError:
         keep = host in _KEPT_URL_HOSTS
-    return match.group(0) if keep else f"{match.group(1)}<HOST>"
+    return match.group(1) + (match.group(2) if keep else "<HOST>")  # never the user name in front of it
 
 
 def _mask_ipv4(match: re.Match[str]) -> str:
@@ -75,22 +84,26 @@ def sanitize_public_text(
 ) -> str:
     """Scrub free-form error text for a public issue: stricter than the local log sanitizer, and idempotent."""
     out = str(text or "")
-    for sec in sorted({s for s in secrets or [] if s and len(s) >= 2}, key=len, reverse=True):
+    for sec in _diag.secret_spellings(secrets):
         out = out.replace(sec, "<REDACTED>")
-    # Before the shared sanitizer, which stops at the first space inside a path.
+    # All of this before the shared sanitizer, which stops at the first space of a path or a name.
     for pat in (_HALF_MASKED_PATH_RE, _WINDOWS_PATH_RE, _UNC_PATH_RE, _UNIX_PATH_RE):
         out = pat.sub(_mask_path, out)
+    out = re.sub(
+        r"(https?://)(?:<USER>:<REDACTED>@|[^/\s@\"'<>]*@)?(\[[0-9a-f:.]+\]|[^/\s:\"'<>\[]+)", _mask_url_host, out, flags=re.I
+    )
+    # After a label the value runs to the end of the line: names and passwords may contain spaces.
+    out = re.sub(r"(\bSSID\s*[:：]\s*|(?:Wi-?Fi\s*名称|热点名称|密码|口令)\s*[:：]\s*)(?![\"'<\s])[^\r\n,;，；]+", r"\1<REDACTED>", out, flags=re.I)
     out = _diag.sanitize_diagnostic_text(out, secrets=secrets, extra_redact_paths=redact_paths)
 
     for var in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"):
         name = os.environ.get(var, "").strip()
-        if len(name) >= 3:
+        if len(name) >= 3 or (len(name) == 2 and not name.isascii()):  # two Chinese characters are a full name
             out = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", "<NAME>", out, flags=re.I)
-    out = re.sub(r"(https?://)([^/\s:\"'<>]+)", _mask_url_host, out, flags=re.I)
     out = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "<EMAIL>", out)
     out = re.sub(r"\b(SSID)(\s*[:=]?\s*)(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|(?!<)[^\s,;:=]+)", r"\1\2<REDACTED>", out, flags=re.I)
     out = re.sub(
-        r"((?<![A-Za-z0-9])(?:serial(?:\s?(?:number|no))?|sn)(?![A-Za-z0-9])|序列号)(['\"]?\s*[:=#：]?\s*['\"]?)(?=[A-Za-z0-9._:-]*\d)[A-Za-z0-9._:-]{5,}",
+        r"((?<![A-Za-z0-9])(?:serial(?:\s?(?:number|no))?|s/?n)(?![A-Za-z0-9])|序列号)(['\"]?\s*[:=#：]?\s*['\"]?)(?=[A-Za-z0-9._:-]*\d)[A-Za-z0-9._:-]{5,}",
         r"\1\2<SERIAL>",
         out,
         flags=re.I,
@@ -98,7 +111,7 @@ def sanitize_public_text(
     # adb prints the serial number as `device 'X' not found`, and our own messages echo `adb -s X ...`.
     out = re.sub(r"\b(device\s+)(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\")", r"\1'<SERIAL>'", out, flags=re.I)
     out = re.sub(r"(?<!\S)(-s\s+)(?![<-])\S+", r"\1<SERIAL>", out)
-    out = re.sub(r"(?<![\w:])(?:[0-9a-f]{0,4}:){3,7}[0-9a-f]{0,4}(?![\w:])", "<IP>", out, flags=re.I)
+    out = re.sub(r"(?<![\w:.])(?=[0-9a-f]*:[0-9a-f]*:)[0-9a-f:]+(?:(?:\.\d{1,3}){3})?(?![\w:])", _mask_ipv6, out, flags=re.I)
     out = re.sub(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.]*\d)", _mask_ipv4, out)
     # Serial numbers, phone/SIM numbers, digests and keys: none of them help to locate a bug.
     out = re.sub(r"(?<![A-Za-z0-9])(?:0x)?[0-9a-fA-F]{12,}(?![A-Za-z0-9])", "<ID>", out)

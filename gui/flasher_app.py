@@ -3198,7 +3198,12 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                             cfg["kit_version"],
                             mirror_prefix=cfg["mirror_prefix"],
                         )
-                        if chk.get("update_available") and chk.get("update_kind") == "hot_patch":
+                        if self._crashed_here_before(pm, chk):
+                            self.log_from_worker(
+                                f"[WARN] 补丁 {chk.get('latest_version')} 曾在本机启动失败，已跳过，继续使用当前版本（{kit_ver}）。想再试一次请点「检查更新」。",
+                                "WARN",
+                            )
+                        elif chk.get("update_available") and chk.get("update_kind") == "hot_patch":
                             dl = pm.apply_online_patch_update(
                                 chk,
                                 kit_store_dir=self.kit_store_dir,
@@ -3411,7 +3416,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     def _apply_ui_result() -> None:
                         if self._closing or self._update_check_seq != check_seq or self._is_offline_mode():
                             return
-                        if res.get("update_available"):
+                        if res.get("update_available") and (manual or not self._crashed_here_before(pm, res)):
                             self._show_update_banner(res)
                         else:
                             self._hide_update_banner()
@@ -3447,6 +3452,13 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     self._update_check_running = False
 
             threading.Thread(target=worker, daemon=True).start()
+
+        def _crashed_here_before(self, pm: Any, check: dict[str, Any]) -> bool:
+            """This exact patch was quarantined after it failed to start. Only the user may ask for it again."""
+            sha = str((check.get("download_info") or {}).get("archive_sha256") or "")
+            return self.kit_store_dir is not None and pm.is_patch_quarantined(
+                self.kit_store_dir, str(check.get("latest_version") or ""), src_sha256=sha
+            )
 
         def _action_apply_pending_update(self) -> None:
             if self.active_is_flash or self.busy:

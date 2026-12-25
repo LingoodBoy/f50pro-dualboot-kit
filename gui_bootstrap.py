@@ -1205,13 +1205,23 @@ def run_bootstrap(
                     "reason": store_err or "store_disabled",
                 }
             else:
-                startup_stack.enter_context(upd._cross_process_store_lock(store_dir))
-                sel = pm.resolve_startup_kit_root(
-                    b_root,
-                    store_dir,
-                    bundled_version=bundled_ver,
-                    pubkey_hex=eff_pubkey,
-                )
+                try:
+                    startup_stack.enter_context(upd._cross_process_store_lock(store_dir))
+                    sel = pm.resolve_startup_kit_root(
+                        b_root,
+                        store_dir,
+                        bundled_version=bundled_ver,
+                        pubkey_hex=eff_pubkey,
+                    )
+                except OSError as exc:  # disk full, or a virus scanner holds a file: the built-in version still works
+                    print(f"[WARN] 补丁存储区暂时无法读写，本次使用内置版本 {bundled_ver}：{exc}", file=sys.stderr, flush=True)
+                    sel = {
+                        "kit_root": b_root,
+                        "tag": bundled_ver,
+                        "is_patched": False,
+                        "src_sha256": "",
+                        "reason": "store_unavailable",
+                    }
                 if not bool(sel.get("is_patched")):
                     startup_stack.close()
 
@@ -1260,11 +1270,15 @@ def run_bootstrap(
                     raise
             if not is_patched:
                 raise
-            if store_dir is not None:
-                pm.quarantine_bad_patch(store_dir, active_tag, f"{type(exc).__name__}: {exc}", src_sha256=active_sha)
+            # A disk or lock error says nothing about the patch; if it keeps crashing, boot_guard still catches it.
+            if store_dir is not None and not isinstance(exc, OSError):
+                try:
+                    pm.quarantine_bad_patch(store_dir, active_tag, f"{type(exc).__name__}: {exc}", src_sha256=active_sha)
+                except Exception as q_exc:
+                    print(f"[WARN] 无法记录异常补丁：{q_exc}", file=sys.stderr, flush=True)
             _purge_gui_modules(extra_root=active_root)
             print(
-                f"[WARN] 补丁 {active_tag} 启动异常已触发熔断隔离并自动回退到内置基线：{exc}",
+                f"[WARN] 补丁 {active_tag} 启动异常，已自动回退到内置基线：{exc}",
                 file=sys.stderr,
                 flush=True,
             )

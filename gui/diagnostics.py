@@ -1848,7 +1848,27 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "导出脱敏诊断报告",
         }
 
-    if "fell back to openwrt" in low or ("android_trial_with_openwrt_fallback" in low and "fail" in low):
+    # A write record outranks guesses made from the log text below.
+    written = isinstance(failure_report, dict) and failure_report.get("device_mutated") is True
+    if (
+        "written_reset_unconfirmed" in low
+        or "brom reset was not confirmed sent" in low
+        or (isinstance(failure_report, dict) and str(failure_report.get("status")).endswith("_WRITTEN_RESET_UNCONFIRMED"))
+    ):
+        return {
+            "code": "WRITTEN_RESET_UNCONFIRMED",
+            "title": "已经写完并核对通过，只差重启",
+            "cause": "写入和读回核对都已通过，但最后的重启指令没有确认送达，设备还停在刷机模式。",
+            "steps": [
+                "拔掉 F50 Pro 的 USB 线，确保完全断电 5 秒以上，再插回电脑正常开机。",
+                "等待约 30 秒，看顶部雷达识别到的是哪个系统。",
+                "如果刚才是在正式刷机，开机后再次点「③ 开始正式刷入」，会接着完成剩下的配置。",
+            ],
+            "fix_action": "refresh_radar",
+            "fix_label": "断电重插后刷新设备状态",
+        }
+
+    if "fell back to openwrt" in low:
         return {
             "code": "ANDROID_TRIAL_FELL_BACK_TO_OPENWRT",
             "title": "安卓试启动失败，U-Boot 已自动安全回退到 OpenWrt",
@@ -1911,7 +1931,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "一键扫描并修复 USB 网卡",
         }
 
-    if re.search(r"(?:\b0x8b\b.*\bwrong mode\b|\bwrong mode\b.*\b0x8b\b|(?:fdl|bsl|spd_dump)[^\n]*\b0x8b\b|\bwrong mode\b)", low):
+    if not written and re.search(r"(?:\b0x8b\b.*\bwrong mode\b|\bwrong mode\b.*\b0x8b\b|(?:fdl|bsl|spd_dump)[^\n]*\b0x8b\b|\bwrong mode\b)", low):
         return {
             "code": "FDL2_STUCK_0X8B",
             "title": "设备停留在 FDL2 状态（0x8b wrong mode），需拔线断电重启",
@@ -1948,7 +1968,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "一键安装/修复展锐驱动",
         }
 
-    if any(k in low for k in ("waiting for boot_diag", "find port failed", "libusb_error_access", "libusb_error_not_found", "timed out waiting for sprd4")):
+    if not written and any(k in low for k in ("waiting for boot_diag", "find port failed", "libusb_error_access", "libusb_error_not_found", "timed out waiting for sprd4")):
         return {
             "code": "BROM_HANDSHAKE_FAILED",
             "title": "未能抓到展锐刷机端口 (1782:4D00 / boot_diag 超时)",
@@ -1974,7 +1994,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "一键新建独立设备工作目录",
         }
 
-    if "missing adb rsa public key" in low or "adbkey.pub" in low:
+    if "missing adb rsa public key" in low:
         return {
             "code": "MISSING_ADB_KEY",
             "title": "缺少本机 ADB 公钥 (adbkey.pub)",
@@ -2016,13 +2036,18 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "cause": "写入或读回 SHA-256 核验时出现传输中断；工具已原地止损，你的原厂安卓活动槽位通常完好无损！",
             "steps": [
                 "切勿慌张反复插拔断电！先检查 USB 线是否松动并更换主板后置口。",
+                "重试前先拔线，完全断电 5 秒以上再插回一次：设备还停在刷机模式，不断电会连不上。",
                 "排查完线材后可先重新核对干跑预览再重试，或到「④ 故障修复与急救中心」用「1. 启动槽位急救」或「5. 受控切回原厂安卓」恢复。",
             ],
             "fix_action": "export_diag",
             "fix_label": "导出脱敏诊断报告",
         }
 
-    if any(k in low for k in ("sha-256 mismatch", "sha-256 校验不匹配", "urlerror", "http error", "getaddrinfo failed", "ssl", "connection reset", "winerror 10054", "无法直连官方 github")):
+    # A plan, a backup or an SSH session fails with the same words, so those only count next to a download.
+    downloading = any(k in low for k in ("github", "download", "fetch-assets", "archive", "下载", "镜像"))
+    if any(k in low for k in ("sha-256 校验不匹配", "urlerror", "http error", "getaddrinfo failed", "无法直连官方 github")) or (
+        downloading and any(k in low for k in ("sha-256 mismatch", "ssl", "connection reset", "winerror 10054"))
+    ):
         return {
             "code": "GITHUB_NETWORK_ERROR",
             "title": "GitHub 资源下载失败或网络超时",
@@ -2048,6 +2073,15 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
     }
 
 
+def secret_spellings(secrets: list[str] | None) -> list[str]:
+    """Each secret as typed and as shell, JSON and repr output spell it, longest first."""
+    out: set[str] = set()
+    for sec in secrets or []:
+        if sec and len(sec) >= 2:
+            out |= {sec, sec.replace("'", "'\"'\"'"), json.dumps(sec)[1:-1], json.dumps(sec, ensure_ascii=False)[1:-1], repr(sec)[1:-1]}
+    return sorted(out, key=len, reverse=True)
+
+
 def sanitize_diagnostic_text(
     raw: str,
     *,
@@ -2056,9 +2090,8 @@ def sanitize_diagnostic_text(
 ) -> str:
     """Scrub passwords, tokens, SSIDs, JSON-escaped USB serials, MACs, any IMEI/ICCID/IMSI, and local paths."""
     out = raw or ""
-    for sec in secrets or []:
-        if sec and len(sec) >= 2:
-            out = out.replace(sec, "<REDACTED>")
+    for sec in secret_spellings(secrets):
+        out = out.replace(sec, "<REDACTED>")
     for p in extra_redact_paths or []:
         ps = str(p or "").strip()
         if ps and len(ps) >= 3:
@@ -2091,7 +2124,7 @@ def sanitize_diagnostic_text(
 
     # USB instance IDs (raw `\` AND JSON-escaped `\\` AND `/`)
     out = re.sub(
-        r"(USB(?:\\{1,2}|/)VID_[0-9A-F]{4}&PID_[0-9A-F]{4}(?:&MI_[0-9A-F]{2})?(?:\\{1,2}|/))[^\s\"',}\]]+",
+        r"(USB(?:\\{1,2}|/)VID_[0-9A-F]{4}&PID_[0-9A-F]{4}(?:&(?:MI|REV)_[0-9A-F]{2,4})*(?:\\{1,2}|/))[^\s\"',}\]]+",
         r"\1<USB_SERIAL_REDACTED>",
         out,
         flags=re.I,
@@ -2108,7 +2141,8 @@ def sanitize_diagnostic_text(
         flags=re.I,
     )
     # Any 15-digit numeric IMEI (not restricted to 86-prefix) & 19-20 digit ICCID / 15-digit IMSI
-    out = re.sub(r"(?<![0-9a-fA-F])(?:89\d{17,18}|460\d{12})(?![0-9a-fA-F])", "<SIM_ID_REDACTED>", out)
+    out = re.sub(r"(?<![0-9a-fA-F])(?:89\d{17,18}[Ff]?|460\d{12})(?![0-9a-fA-F])", "<SIM_ID_REDACTED>", out)
+    out = re.sub(r"(?<![\d-])\d{2}[- ]\d{6}[- ]\d{6}[- ]\d(?![\d-])", "<IMEI_OR_ID_REDACTED>", out)
     out = re.sub(r"(?<![0-9a-fA-F.])\d{15}(?![0-9a-fA-F.])", "<IMEI_OR_ID_REDACTED>", out)
     # Cloud / GitHub tokens
     out = re.sub(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{10,}\b", "<TOKEN_REDACTED>", out)
