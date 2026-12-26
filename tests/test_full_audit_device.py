@@ -386,3 +386,25 @@ def test_manual_rollback_checks_recovery_space_first(updater: Any, monkeypatch: 
     with pytest.raises(RuntimeError, match="no room"):
         updater.rollback_backup(backup.name)
     check.assert_called_once_with(tmp_path, 5)
+
+
+def test_serial_recovery_retires_previous_report_before_first_write(tmp_path):
+    report = tmp_path / "openwrt_provision_report.json"
+    report.write_bytes(b"previous")
+    clock = iter(range(10**6))
+
+    def interrupted(*args, **kwargs):
+        assert not report.exists()
+        raise RuntimeError("simulated disconnect")
+
+    with (
+        patch.dict(sys.modules, {"serial": types.SimpleNamespace(Serial=_EchoingSerial)}),
+        patch.object(po, "verify_target_identity_with_runner"),
+        patch.object(po, "_commit_openwrt_next_boot_verified", interrupted),
+        patch.object(po.time, "sleep"),
+        patch.object(po.time, "monotonic", side_effect=lambda: next(clock) / 100),
+        pytest.raises(RuntimeError, match="simulated disconnect"),
+    ):
+        po._recover_broken_ncm_via_serial("COM7", expected_plan={"openwrt_slot": "b", "android_slot": "a"},
+                                        retire_reports_in=(tmp_path,))
+    assert [p.read_bytes() for p in tmp_path.glob("openwrt_provision_report.replaced-*.json")] == [b"previous"]

@@ -288,7 +288,10 @@ def test_moved_plan_cannot_leave_an_unidentified_success_in_the_original_workspa
         po.provision_openwrt(**options)
     assert not events and saved.read_bytes() == b"{}"
     po.provision_openwrt(out_dir=original, **options)
-    assert json.loads(saved.read_bytes())["openwrt_updater"]["store_verified"] is True
+    report = json.loads(saved.read_bytes())
+    assert report["openwrt_updater"]["store_verified"] is True
+    assert report["plan_sha256"] == hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    assert report["device_identity_verified"]["unit_identity_sha256"] == modular_plan["device_identity"]["unit_identity_sha256"]
     assert [p.read_bytes() for p in original.glob("openwrt_provision_report.replaced-*.json")] == [b"{}"]
 
 

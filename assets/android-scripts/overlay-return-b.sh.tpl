@@ -42,9 +42,25 @@ done
 is_disarmed && exit 0
 MISC=/dev/block/by-name/misc
 [ -b "$MISC" ] || exit 1
-[ "$(/system/bin/dd if="$MISC" bs=1 skip=2052 count=4 2>/dev/null)" = "BCAB" ] || exit 1
-/system/bin/dd if="$TASK_DIR/f50pro-known-good-b-bcab.bin" of="$MISC" bs=1 seek=2048 count=32 conv=notrunc 2>/dev/null
-sync
-/system/bin/dd if="$MISC" bs=1 skip=2048 count=32 2>/dev/null | \
-    /system/bin/cmp -s "$TASK_DIR/f50pro-known-good-b-bcab.bin" - || exit 1
+# Read the complete file once. Only write the checked in-memory copy, even
+# if the file is subsequently replaced. A 32-byte block encodes to 44 bytes.
+GOOD="$TASK_DIR/f50pro-known-good-b-bcab.bin"
+[ -f "$GOOD" ] && [ ! -L "$GOOD" ] || exit 1
+[ "$(/system/bin/wc -c < "$GOOD")" -eq 32 ] || exit 1
+saved=$(/system/bin/base64 < "$GOOD") || exit 1
+[ "$saved" = "__RETURN_BASE64__" ] || exit 1
+block_hash() {
+    digest=$(/system/bin/dd if="$MISC" bs=32 skip=64 count=1 2>/dev/null | /system/bin/sha256sum) || return 1
+    echo "${digest%% *}"
+}
+before=$(block_hash) || exit 1
+case "$before" in
+    __TRIAL_HASHES__) ;;
+    *) exit 1 ;;
+esac
+is_disarmed && exit 0
+printf '%s' "$saved" | /system/bin/base64 -d | \
+    /system/bin/dd of="$MISC" bs=32 seek=64 count=1 conv=notrunc 2>/dev/null || exit 1
+sync || exit 1
+[ "$(block_hash)" = "__RETURN_SHA256__" ] || exit 1
 /system/bin/reboot

@@ -418,7 +418,7 @@ def _verify_android_init_boot_provenance(
     backup_misc: bytes | None = None,
 ) -> None:
     """Prove Android Magisk init_boot was re-derived identically from backed-up stock + verified assets & runtime."""
-    from build_images import _render_template
+    from build_images import _render_return_script, _render_template
     from inspect_backup import inspect_init_boot
 
     if plan is None or env_dir is None:
@@ -541,6 +541,24 @@ def _verify_android_init_boot_provenance(
     if enable_timer and not rollback_tok:
         raise ValueError(f"{label} missing dual-boot rollback_token in plan metadata")
     scripts_dir = ASSETS_DIR / "android-scripts"
+    exp_known_bcab = None
+    if prof_cfg["openwrt"]:
+        if not backup_misc or len(backup_misc) < MISC_BC_OFFSET + 32:
+            raise ValueError(f"{label} missing backup misc to derive expected known-good BCAB")
+        stock_mc = parse_boot_control(backup_misc)
+        and_boot = bool(stock_mc["slots"][android_slot]["successful"] or stock_mc["slots"][android_slot]["tries_remaining"])
+        t_base = (
+            backup_misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
+            if (stock_mc["suffix"] in (f"_{android_slot}", f"_{ow_slot}") and and_boot)
+            else build_slot_bcab_block(android_slot, trial=False)
+        )
+        exp_known_bcab = build_trial_bcab(t_base, ow_slot, tries=6)
+        kg_ent = cand_dedup.get("overlay.d/sbin/f50pro-known-good-b-bcab.bin")
+        if kg_ent is None or kg_ent["mode"] != 0o100644 or kg_ent["data"] != exp_known_bcab:
+            raise ValueError(f"{label} overlay known-good-{ow_slot} BCAB mismatches backup-derived block")
+    elif "overlay.d/sbin/f50pro-known-good-b-bcab.bin" in cand_dedup:
+        raise ValueError(f"{label} Profile 1 must not include known-good return BCAB")
+
     expected_scripts = {
         "overlay.d/f50pro-root.rc": (0o100644, _render_template(scripts_dir / "overlay-root.rc", {})),
         "overlay.d/sbin/f50pro-root-onboot.sh": (
@@ -552,14 +570,7 @@ def _verify_android_init_boot_provenance(
         ),
         "overlay.d/sbin/f50pro-test-return-b.sh": (
             0o100755,
-            _render_template(
-                scripts_dir / "overlay-return-b.sh.tpl",
-                {
-                    "__ENABLE_RETURN_B_TIMER__": "1" if enable_timer else "0",
-                    "__ROLLBACK_TOKEN__": rollback_tok,
-                    "__ANDROID_SLOT_SUFFIX__": f"_{android_slot}",
-                },
-            ),
+            _render_return_script(android_slot, rollback_tok if enable_timer else "", exp_known_bcab),
         ),
     }
     for s_name, (exp_mode, exp_data) in expected_scripts.items():
@@ -587,23 +598,6 @@ def _verify_android_init_boot_provenance(
         raise ValueError(f"{label} missing mandatory approved adb_pubkey_sha256 fingerprint in flash plan")
     if sha256_bytes(pub_decoded) != exp_adb_sha:
         raise ValueError(f"{label} overlay ADB public key mismatches approved plan fingerprint")
-
-    if prof_cfg["openwrt"]:
-        if not backup_misc or len(backup_misc) < MISC_BC_OFFSET + 32:
-            raise ValueError(f"{label} missing backup misc to derive expected known-good BCAB")
-        stock_mc = parse_boot_control(backup_misc)
-        and_boot = bool(stock_mc["slots"][android_slot]["successful"] or stock_mc["slots"][android_slot]["tries_remaining"])
-        t_base = (
-            backup_misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
-            if (stock_mc["suffix"] in (f"_{android_slot}", f"_{ow_slot}") and and_boot)
-            else build_slot_bcab_block(android_slot, trial=False)
-        )
-        exp_known_bcab = build_trial_bcab(t_base, ow_slot, tries=6)
-        kg_ent = cand_dedup.get("overlay.d/sbin/f50pro-known-good-b-bcab.bin")
-        if kg_ent is None or kg_ent["mode"] != 0o100644 or kg_ent["data"] != exp_known_bcab:
-            raise ValueError(f"{label} overlay known-good-{ow_slot} BCAB mismatches backup-derived block")
-    elif "overlay.d/sbin/f50pro-known-good-b-bcab.bin" in cand_dedup:
-        raise ValueError(f"{label} Profile 1 must not include known-good return BCAB")
 
     overlay_names = [
         "overlay.d",

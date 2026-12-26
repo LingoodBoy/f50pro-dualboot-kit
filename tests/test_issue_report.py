@@ -432,3 +432,37 @@ def test_incomplete_log_record_masks_the_entire_credential(message):
     for scrub in (sanitize_diagnostic_text, _sanitize_operational_log_line, ir.sanitize_public_text):
         clean = scrub(message + "\nnext diagnostic")
         assert "SampleTail" not in clean and "next diagnostic" in clean
+
+
+@pytest.mark.parametrize("key", ["wifi-password", "root-password", "webui-password", "密码", "口令", "wifi_key"])
+@pytest.mark.parametrize("clean", [sanitize_diagnostic_text, ir.sanitize_public_text])
+def test_json_secret_fields_are_redacted_even_when_escaped(key, clean):
+    raw = json.dumps([{"details": {key: 'example "SampleTail"', "status": "ok"}}])
+    from brom_backup import _sanitize_operational_log_line
+
+    assert "SampleTail" not in _sanitize_operational_log_line(raw)
+    text = clean(raw)
+    assert "SampleTail" not in text and "example" not in text
+    if clean is sanitize_diagnostic_text:
+        assert json.loads(text)[0]["details"]["status"] == "ok"
+
+
+def test_json_escaped_key_and_structured_secret():
+    raw = r'{"wi\u0066i\u002dpassword":["SampleTail"],"ok":true}'
+    for clean in (ir.sanitize_public_text, sanitize_diagnostic_text):
+        assert "SampleTail" not in clean(raw)
+
+
+@pytest.mark.parametrize("raw", [
+    r'{"admin_pass\u0077ord":"SampleTail"}',
+    r'{"wifi_passwd":"SampleTail"}',
+    r'{"wifi-key":"SampleTail"}',
+    r'{"\u5bc6\u7801":trueSampleTail}',
+    json.dumps({"error": json.dumps({"密码": "SampleTail"})}),
+    json.dumps({"error": json.dumps({"password": "SampleTail"})}),
+])
+def test_nested_and_escaped_password_labels(raw):
+    from brom_backup import _sanitize_operational_log_line
+
+    for clean in (ir.sanitize_public_text, sanitize_diagnostic_text, _sanitize_operational_log_line):
+        assert "SampleTail" not in clean(raw)

@@ -1612,13 +1612,16 @@ def test_win10_broken_ncm_serial_recovery_and_detached_usb_switch(tmp_path: Path
         patch("provision_openwrt.time.monotonic", side_effect=lambda: next(mono_vals, 9.0)),
         patch("provision_openwrt.time.sleep"),
     ):
-        assert wait_for_openwrt_ssh("192.168.77.1", timeout=30, expected_plan=ser_plan) is ssh_ok
+        assert wait_for_openwrt_ssh(
+            "192.168.77.1", timeout=30, expected_plan=ser_plan, retire_reports_in=(tmp_path,)
+        ) is ssh_ok
     mock_find.assert_called_once()
     mock_rec.assert_called_once_with(
         "COM7",
         passwords=("", "root"),
         expected_plan=ser_plan,
         confirm_weak_identity=False,
+        retire_reports_in=(tmp_path,),
     )
 
     # Linux never triggers Win10 serial recovery

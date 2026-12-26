@@ -358,17 +358,26 @@ def test_a_linked_log_file_is_refused_before_it_is_emptied(tmp_path: Path) -> No
 
 def test_resuming_inside_android_does_not_wait_for_openwrt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     args = argparse.Namespace(profile=PROFILE_3, adb_serial=None)
-    steps = {"brom_session_mode": "resumed_after_verified_flash"}
+    steps = {"brom_session_mode": "resumed_after_verified_flash", "flash": {"plan_sha256": "ab" * 32}}
+    plan = {"android_slot": "a", "device_identity": {"unit_identity_sha256": "cd" * 32}}
     monkeypatch.setattr(kit, "resolve_tool", lambda *_a: tmp_path / "adb")
     monkeypatch.setattr(kit, "_detect_completed_slot_stage", lambda *_a, **_k: {"slot": "_a"})
     flashed, done = tmp_path / "flash-run" / "flash_result.json", tmp_path / "openwrt_provision_report.json"
     write_json(flashed, {})
 
     def resumed() -> Any:
-        return kit._resumed_inside_android(args, steps, {"android_slot": "a"}, tmp_path, tmp_path)
+        return kit._resumed_inside_android(args, steps, plan, tmp_path, tmp_path)
 
     assert resumed() is None, "OpenWrt was never set up"
-    write_json(done, {})
+    proof = {"verified": True, "unit_identity_sha256": "cd" * 32}
+    report = {"status": "OPENWRT_PROVISIONED", "plan_sha256": "ab" * 32, "device_identity_verified": proof}
+    for bad in ("", "{", "null", "[]", "{}", json.dumps(dict(report, status="failed")),
+                json.dumps(dict(report, plan_sha256="ef" * 32)),
+                json.dumps(dict(report, device_identity_verified=dict(proof, verified=False))),
+                json.dumps(dict(report, device_identity_verified=dict(proof, unit_identity_sha256="ef" * 32)))):
+        done.write_text(bad, encoding="utf8")
+        assert resumed() is None
+    write_json(done, report)
     assert resumed() == {"slot": "_a"}
     os.utime(done, (1, 1))
     assert resumed() is None, "set up before the last flash"

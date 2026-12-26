@@ -1289,7 +1289,8 @@ def test_a_patched_image_always_has_init_and_a_token(synthetic_env: dict[str, Pa
     def patch_image(image: bytes) -> tuple[dict[str, bytes], dict[str, Any]]:
         raw, meta = bi.build_magisk_init_boot_pure_python(
             stock_init_boot=image, magisk_apk_path=synthetic_env["tools_dir"] / "android-pkgs" / "Magisk-canary-28103.apk",
-            adb_key_line="k", known_good_b_bcab=None, usb_mode="charging,adb", enable_return_b_timer=True, env_dir=tmp_path / "env",
+            adb_key_line="k", known_good_b_bcab=build_trial_bcab(build_slot_bcab_block("a"), "b", tries=6),
+            usb_mode="charging,adb", enable_return_b_timer=True, env_dir=tmp_path / "env",
             rollback_token="",
         )
         size = struct.unpack_from("<I", raw, 12)[0]

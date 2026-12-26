@@ -2142,6 +2142,53 @@ def secret_spellings(secrets: list[str] | None) -> list[str]:
     return sorted(out, key=len, reverse=True)
 
 
+_PRIVATE_JSON_KEYS = frozenset(
+    "password webui_password wifi_password root_password wifi_ssid sta_ssid ssid passwd pwd psk wifi_key "
+    "密码 口令 passphrase secret token api_key authorization cookie imei meid iccid imsi sn serial pnp_id "
+    "pnpdeviceid instanceid".split()
+)
+
+
+def _redact_json_fields(text: str, depth: int = 0) -> str:
+    """Mask whole JSON values, including escaped fields in a worker's nested error string."""
+    if '"' not in text or ":" not in text:
+        return text
+    if depth >= 4:
+        return "<REDACTED>"
+    decoder = json.JSONDecoder()
+    parts = []
+    pos = 0
+    for match in re.finditer(r'("(?:\\.|[^"\\\r\n])*")(\s*:\s*)?', text):
+        if match.start() < pos:
+            continue
+        try:
+            label = json.loads(match[1])
+        except ValueError:
+            continue
+        if not match[2]:
+            if '"' in label and ":" in label:
+                clean = _redact_json_fields(label, depth + 1)
+                if clean != label:
+                    parts.extend((text[pos:match.start()], json.dumps(clean, ensure_ascii=False)))
+                    pos = match.end()
+            continue
+        key = label.casefold().replace("-", "_")
+        if key not in _PRIVATE_JSON_KEYS and not key.endswith(("_password", "_passwd", "_pwd", "_psk", "_token")):
+            continue
+        try:
+            _, end = decoder.raw_decode(text, match.end())
+            if end < len(text) and text[end] not in " \t\r\n,}]":
+                raise ValueError("truncated JSON value")
+        except (ValueError, RecursionError):
+            # A truncated log line cannot establish where the value ended.
+            end = text.find("\n", match.end())
+            if end < 0:
+                end = len(text)
+        parts.extend((text[pos:match.end()], '"<REDACTED>"'))
+        pos = end
+    return "".join(parts) + text[pos:]
+
+
 def sanitize_diagnostic_text(
     raw: str,
     *,
@@ -2149,7 +2196,7 @@ def sanitize_diagnostic_text(
     extra_redact_paths: list[str | Path] | None = None,
 ) -> str:
     """Scrub passwords, tokens, SSIDs, JSON-escaped USB serials, MACs, any IMEI/ICCID/IMSI, and local paths."""
-    out = raw or ""
+    out = _redact_json_fields(raw or "")
     for sec in secret_spellings(secrets):
         out = out.replace(sec, "<REDACTED>")
     for p in extra_redact_paths or []:
@@ -2186,12 +2233,6 @@ def sanitize_diagnostic_text(
     out = re.sub(
         r"(--(?:webui-password|wifi-password|root-password|wifi-ssid)[^\S\r\n]+)(?:\"[^\"]*\"|'[^']*'|[^\s\"]+)",
         r"\1<REDACTED>",
-        out,
-        flags=re.I,
-    )
-    out = re.sub(
-        r'("(?:password|webui_password|wifi_password|root_password|wifi_ssid|ssid|passwd|pwd|psk|wifi_key|密码|口令|passphrase|secret|token|api_key|authorization|cookie|imei|iccid|imsi|sn|serial|pnp_id|pnpdeviceid|instanceid)"\s*:\s*)"(?:\\.|[^"\\])*"',
-        r'\1"<REDACTED>"',
         out,
         flags=re.I,
     )

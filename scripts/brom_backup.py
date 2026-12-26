@@ -1611,13 +1611,18 @@ class _DownloadGate:
         print("等待原 USB 端口进入下载模式，请勿拔插或接入其他设备。", file=sys.stderr, flush=True)
         while True:
             device = self._current()
-            if device and device[1] == 0x1782:
-                if self.download is not None and device != self.download:
+            # Only the original online instance can start a reboot. A prompt
+            # authorizes the manual transition for this wait, never a retry.
+            original = self.initial[0]
+            if self.download is not None:
+                if self.disconnected or device != self.download:
                     raise UnsupportedDeviceModel("重试时下载设备已变化，请重新核对 MU3356。")
+            elif device != original and (original[1] == 0x1782 or not (self.reboot_info or manual_prompted)):
+                raise UnsupportedDeviceModel("USB 模式意外变化或连接中断，已停止。请重新核对 MU3356。")
+            if device and device[1] == 0x1782:
                 self.download = device
                 self.disconnected = False
-                if self._current() != device:
-                    raise UnsupportedDeviceModel("启动前下载端口发生变化，已停止。")
+                self.check_before_launch()
                 return
             now = time.monotonic()
             if now >= start + wait_sec:
@@ -1635,13 +1640,18 @@ class _DownloadGate:
                 print("未提供原厂后台密码。仅当标签是 MU3356 且系统可正常启动时，"
                       "请保持 USB 连接，现在从这台设备的后台手动重启一次。不要拔插或恢复出厂设置。",
                       file=sys.stderr, flush=True)
-            if (device and self.trigger_args and self.reboot_info is None
+            if (device and self.trigger_args and not manual_prompted and self.reboot_info is None
                     and next_probe <= now < start + reboot_timeout):
                 self.reboot_info = trigger_online_reboot_once(
                     **self.trigger_args, timeout_budget=min(wait_sec, reboot_timeout) - (now - start))
                 next_probe = time.monotonic() + 1.5
                 continue
             time.sleep(0.05)
+
+    def check_before_launch(self) -> None:
+        # Even boot_diag -> dl_diag is unexpected until the native process starts.
+        if not self.fd_only and (not self.download or self._current() != self.download or self.disconnected):
+            raise UnsupportedDeviceModel("启动前下载端口发生变化，已停止。")
 
     def check_download(self, *, allow_gap: bool = False) -> None:
         if self.fd_only:
@@ -2304,9 +2314,17 @@ def _sanitize_operational_log_line(line: str) -> str:
     out = re.sub(r"([A-Za-z]:[/\\]+Users[/\\]+)[^/\\\"'<>:|?*\r\n]+(?=[/\\])", r"\1<USER>", out, flags=re.I)  # may hold spaces
     out = re.sub(r"([A-Za-z]:[/\\]+Users[/\\]+)[^/\\\s\"']+", r"\1<USER>", out, flags=re.I)
     out = re.sub(r"(/(?:Users|home)/)[^/\s\"']+", r"\1<USER>", out)
-    # JSON may escape even the field name. Decode labels only, never log decoded values.
-    out = re.sub(r'"((?:\\u[0-9a-fA-F]{4}|[\w-])+)"(?=\s*:)',
-                 lambda m: '"' + json.loads(m[0]).replace("-", "_") + '"', out) if "\\u" in out else out
+    # Native logs can wrap a JSON error in another JSON string. Decode
+    # escapes for detection only. Never write the decoded value to the log.
+    if '"' in out or "\\u" in out:
+        def mask_escaped(record: re.Match[str]) -> str:
+            probe = re.sub(r"\\+u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), record[0])
+            probe = re.sub(r'\\+"', '"', probe)
+            if re.search(r'(?:password|passwd|pwd|passphrase|psk|wifi[_-]key|secret|token|api[_-]key|密码|口令)"\s*:', probe, re.I):
+                return "<REDACTED>"
+            return record[0]
+
+        out = re.sub(r"[^\r\n]+", mask_escaped, out)
     # An unquoted password can contain spaces and punctuation. Never consume the next diagnostic line.
     out = re.sub(
         r"((?<![A-Za-z0-9])(?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|密码|口令)[\"'”]?"
@@ -3001,7 +3019,7 @@ def run_brom_backup(
         reboot_info = gate.reboot_info or reboot_info
         log_fh = _open_tool_log(log_path, "x" if attempt == 1 else "a")
         try:
-            gate.check_download()
+            gate.check_before_launch()
             proc = subprocess.Popen(
                 cmd,
                 cwd=output_dir,

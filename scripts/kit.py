@@ -30,6 +30,7 @@ from common import (
     TOOL_PACK_UNPACKING_MARK,
     AuthContext,
     detect_host_platform,
+    has_link_or_reparse_in_ancestry,
     heartbeat_scope,
     normalize_sha256,
     parse_boot_control,
@@ -594,9 +595,23 @@ def _resumed_inside_android(
     if (
         steps.get("brom_session_mode") != "resumed_after_verified_flash"
         or not (PROFILES[args.profile]["openwrt"] and PROFILES[args.profile]["android_root"])
-        or not done.is_file()
-        or done.stat().st_mtime < flashed.stat().st_mtime
     ):
+        return None
+    try:
+        if (not done.is_file() or has_link_or_reparse_in_ancestry(done)
+                or done.stat().st_mtime_ns < flashed.stat().st_mtime_ns):
+            return None
+        report = read_json(done)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(report, dict) or report.get("status") != "OPENWRT_PROVISIONED":
+        return None
+    proof = report.get("device_identity_verified")
+    unit = (plan.get("device_identity") or {}).get("unit_identity_sha256")
+    digest = (steps.get("flash") or {}).get("plan_sha256")
+    if (not digest or report.get("plan_sha256") != digest or not unit
+            or not isinstance(proof, dict) or proof.get("verified") is not True
+            or proof.get("unit_identity_sha256") != unit):
         return None
     return _detect_completed_slot_stage(
         resolve_tool("adb", tools_dir), plan, serial=args.adb_serial, android_slot=str(plan.get("android_slot") or "a").lower()

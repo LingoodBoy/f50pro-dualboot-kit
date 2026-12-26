@@ -874,3 +874,54 @@ def test_windows_replug_same_pnp_id_gets_distinct_arrival_stamp(monkeypatch):
     assert first[0][3] != next_device[0][3]
     cfg.stamp = 0
     assert _real_snapshot() is None
+
+
+@pytest.mark.parametrize("transition", ["early", "gap", "failed_trigger", "download_swap", "lost_again"])
+def test_unexpected_download_transition_stops_before_launch(monkeypatch, transition):
+    stock = ("port", 0x19D2, 0x0246, "stock")
+    boot = ("port", 0x1782, 0x4D03, "boot")
+    dl = ("port", 0x1782, 0x4D00, "download")
+    snapshots = iter({
+        "early": [[stock], [boot], [boot]],
+        "gap": [[stock], [], [boot], [boot]],
+        "failed_trigger": [[stock], [stock], [], [boot], [boot]],
+        "download_swap": [[boot], [], [dl], [dl]],
+        "lost_again": [[stock], [stock], [boot], [boot], [], [boot], [boot]],
+    }[transition])
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
+    monkeypatch.setattr(bb, "trigger_online_reboot_once", lambda **kw: {"method": "mock"} if transition == "lost_again" else None)
+    monkeypatch.setattr(bb.time, "sleep", lambda *_: None)
+    gate = bb._DownloadGate(webui_host="auto")
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        gate.wait("direct", 2)
+        if transition == "lost_again":
+            gate.wait("direct", 2)
+
+
+def test_explicit_manual_reboot_still_allows_same_port_download(monkeypatch, capsys):
+    stock = ("port", 0x19D2, 0x0246, "stock")
+    boot = ("port", 0x1782, 0x4D03, "boot")
+    snapshots = iter([[stock], [stock], [], [boot], [boot]])
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
+    gate = bb._DownloadGate(allow_manual_restart=True)
+    gate.wait("direct", 2, reboot_timeout=0)
+    assert gate.download == boot and "手动重启" in capsys.readouterr().err
+
+
+def test_backup_refuses_download_mode_change_while_opening_log(monkeypatch, tmp_path):
+    boot = ("port", 0x1782, 0x4D03, "boot")
+    dl = ("port", 0x1782, 0x4D00, "other")
+    devices = [boot]
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: list(devices))
+    monkeypatch.setattr(bb, "_require_backup_space", lambda *_: None)
+    monkeypatch.setattr(bb, "build_spd_invocation", lambda *a, **kw: (["fake"], {"mode": "direct"}))
+    monkeypatch.setattr(bb.subprocess, "Popen", _no_spawn)
+    open_log = bb._open_tool_log
+
+    def switched(*args, **kwargs):
+        devices[:] = [dl]
+        return open_log(*args, **kwargs)
+
+    monkeypatch.setattr(bb, "_open_tool_log", switched)
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        bb.run_brom_backup(tmp_path / "backup", authorize_device_reboot=True, wait_sec=2)

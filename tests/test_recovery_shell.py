@@ -79,3 +79,64 @@ set -- ensure_ap
     else:
         assert not (tmp_path / "lock").exists()
         assert (tmp_path / "calls").read_text().strip() == "entered"
+
+
+@pytest.mark.parametrize("case", [
+    "short", "damaged", "foreign", "wrong_live", "bad_crc", "wrong_suffix", "cancel",
+    "write_failure", "readback_failure", "valid_a", "valid_b", "valid_success",
+])
+def test_rollback_checks_both_blocks_before_writing_regular_file(tmp_path, case):
+    from common import build_android_trial_bcab_with_openwrt_fallback, build_slot_bcab_block, build_trial_bcab
+    import build_images as bi
+
+    android, other = ("b", "a") if case == "valid_b" else ("a", "b")
+    expected = build_trial_bcab(build_slot_bcab_block(android), other, tries=6)
+    live = build_android_trial_bcab_with_openwrt_fallback(android, other, tries=2)
+    if case in ("valid_success", "wrong_suffix"):
+        import zlib
+
+        block = bytearray(live)
+        if case == "valid_success":
+            block[12] = 0x8F
+        else:
+            block[:2] = b"_b"
+        live = bytes(block[:28]) + zlib.crc32(block[:28]).to_bytes(4, "little")
+    if case == "wrong_live":
+        live = build_slot_bcab_block(android)
+    if case == "bad_crc":
+        live = live[:-1] + bytes([live[-1] ^ 1])
+    saved = {"short": expected[:16], "damaged": expected[:12] + bytes(20),
+             "foreign": build_slot_bcab_block(other)}.get(case, expected)
+    (tmp_path / "f50pro-known-good-b-bcab.bin").write_bytes(saved)
+    misc = tmp_path / "mock-misc"
+    before = bytes(2048) + live + b"tail"
+    misc.write_bytes(before)
+    source = bi._render_return_script(android, "sample", expected).decode()
+    _, boundary, body = source.partition("MISC=/dev/block/by-name/misc")
+    assert boundary
+    body = body.replace('[ -b "$MISC" ]', '[ -f "$MISC" ]').replace("/system/bin/", "")
+    assert "/dev/block" not in body
+    script = """
+TASK_DIR=.
+MISC=./mock-misc
+is_disarmed() { return 1; }
+sync() { :; }
+reboot() { echo reboot; }
+"""
+    if case == "cancel":
+        script += "is_disarmed() { return 0; }\n"
+    elif case == "write_failure":
+        script += 'dd() { case "$1" in of=*) return 1 ;; *) command dd "$@" ;; esac; }\n'
+    elif case == "readback_failure":
+        script += 'sync() { printf X | dd of="$MISC" bs=1 seek=2048 conv=notrunc 2>/dev/null; }\n'
+    output = run_shell(tmp_path, script + "(\n" + body + "\n) || echo stopped\n")
+    if case == "cancel":
+        assert not output and misc.read_bytes() == before
+    elif case == "readback_failure":
+        assert output == ["stopped"] and misc.read_bytes()[2048:2049] == b"X"
+    elif case.startswith("valid"):
+        assert output == ["reboot"]
+        assert misc.read_bytes() == before[:2048] + expected + b"tail"
+    else:
+        assert misc.read_bytes() == before
+        assert output == ["stopped"]

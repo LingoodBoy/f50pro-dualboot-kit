@@ -102,7 +102,7 @@ def sanitize_public_text(
     redact_paths: list[str | Path] | None = None,
 ) -> str:
     """Scrub free-form error text for a public issue: stricter than the local log sanitizer, and idempotent."""
-    out = str(text or "")
+    out = _diag._redact_json_fields(str(text or ""))
     for sec in _diag.secret_spellings(secrets):
         out = out.replace(sec, "<REDACTED>")
     # All of this before the shared sanitizer, which stops at the first space of a path or a name.

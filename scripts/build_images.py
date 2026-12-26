@@ -10,6 +10,7 @@ import secrets
 import shutil
 import struct
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from common import (
     TRUSTOS_ORIG_OPCODE,
     TRUSTOS_PATCH_OPCODE,
     allowed_brom_ops_for_slots,
+    build_android_trial_bcab_with_openwrt_fallback,
     bsp_sync_pairs,
     build_slot_bcab_block,
     build_trial_bcab,
@@ -129,6 +131,36 @@ def _render_template(path: Path, replacements: dict[str, str]) -> bytes:
     for k, v in replacements.items():
         text = text.replace(k, v)
     return text.replace("\r\n", "\n").encode("utf-8")
+
+
+def _render_return_script(android_slot: str, token: str, known_good: bytes | None) -> bytes:
+    """Pin the recovery payload and every permitted trial preimage in the verified overlay."""
+    other = opposite_slot(android_slot)
+    if token:
+        if not known_good or len(known_good) != 32:
+            raise ValueError("Missing or invalid 32-byte rollback BCAB")
+        if parse_boot_control(bytes(MISC_BC_OFFSET) + known_good)["suffix"] != f"_{other}":
+            raise ValueError("Rollback BCAB targets the wrong slot")
+    # The timer runs inside Android. Unlike the offline rescue path, it must
+    # never overwrite an already changed suffix or a permanent slot choice.
+    block = bytearray(build_android_trial_bcab_with_openwrt_fallback(android_slot, other))
+    hashes = []
+    for successful, attempts in ((0, range(4)), (0x80, range(8))):
+        for tries in attempts:
+            block[12 if android_slot == "a" else 14] = successful | (tries << 4) | 15
+            struct.pack_into("<I", block, 28, zlib.crc32(block[:28]))
+            hashes.append(sha256_bytes(block))
+    return _render_template(
+        ASSETS_DIR / "android-scripts" / "overlay-return-b.sh.tpl",
+        {
+            "__ENABLE_RETURN_B_TIMER__": "1" if token else "0",
+            "__ROLLBACK_TOKEN__": token,
+            "__ANDROID_SLOT_SUFFIX__": f"_{android_slot}",
+            "__TRIAL_HASHES__": "|".join(hashes),
+            "__RETURN_BASE64__": base64.b64encode(known_good or b"").decode("ascii"),
+            "__RETURN_SHA256__": sha256_bytes(known_good or b""),
+        },
+    )
 
 
 def retarget_openwrt_initramfs_for_slots(
@@ -1444,14 +1476,7 @@ def build_magisk_init_boot_pure_python(
         scripts_dir / "overlay-onboot.sh.tpl",
         {"__USB_MODE__": usb_mode, "__ANDROID_SLOT_SUFFIX__": android_slot_suffix},
     )
-    return_b_bytes = _render_template(
-        scripts_dir / "overlay-return-b.sh.tpl",
-        {
-            "__ENABLE_RETURN_B_TIMER__": "1" if enable_return_b_timer else "0",
-            "__ROLLBACK_TOKEN__": effective_token,
-            "__ANDROID_SLOT_SUFFIX__": android_slot_suffix,
-        },
-    )
+    return_b_bytes = _render_return_script(android_slot, effective_token, known_good_b_bcab)
 
     new_items = [
         {"name": "overlay.d", "mode": 0o040750, "data": b""},

@@ -545,6 +545,7 @@ def _recover_broken_ncm_via_serial(
     passwords: tuple[str, ...] = ("", "root"),
     expected_plan: dict[str, Any] | None = None,
     confirm_weak_identity: bool = False,
+    retire_reports_in: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
     """Switch broken Win10 CDC NCM device to RNDIS over MI_02 serial console and commit _b boot."""
     import serial  # type: ignore
@@ -688,6 +689,9 @@ def _recover_broken_ncm_via_serial(
                 f"Live OpenWrt runtime slot _{runtime_slot} over serial mismatches flash_plan openwrt_slot _{exp_ow}; refusing boot-control write."
             )
 
+        # This can be the first write of provisioning, even if SSH never connects.
+        for folder in retire_reports_in:
+            _retire_provision_report(folder)
         _commit_openwrt_next_boot_verified(
             lambda c, t: _exec(c, wait_sec=t),
             expected_ow_slot=runtime_slot,
@@ -735,6 +739,7 @@ def wait_for_openwrt_ssh(
     usb_topology: dict[str, Any] | None = None,
     snapshot_path: Path | None = None,
     auto_recover_broken_ncm_serial: bool = True,
+    retire_reports_in: tuple[Path, ...] = (),
     expected_plan: dict[str, Any] | None = None,
     confirm_weak_identity: bool = False,
     pinned_host_key: str | tuple[str, str] | None = None,
@@ -873,6 +878,7 @@ def wait_for_openwrt_ssh(
                         passwords=passwords,
                         expected_plan=expected_plan,
                         confirm_weak_identity=confirm_weak_identity,
+                        retire_reports_in=retire_reports_in,
                     )
                     serial_tries_left = 0
                     serial_note = ""
@@ -2879,8 +2885,12 @@ def provision_openwrt(
                 pending_pw = None
     plan_supplied = expected_plan is not None or plan_path is not None
     plan_obj: dict[str, Any] | None = expected_plan
+    plan_sha256 = None
     if plan_obj is None and plan_path is not None:
-        plan_obj = read_json(plan_path)
+        # Bind the resume receipt to precisely the bytes verified in this run.
+        plan_bytes = read_verified_asset_bytes(plan_path, allow_unauthenticated_external=True)
+        plan_obj = json.loads(plan_bytes.decode("utf-8"))
+        plan_sha256 = sha256_bytes(plan_bytes)
     cand_hk_dirs = [
         cred_file.parent if cred_file is not None else None,
         out_dir,
@@ -2959,6 +2969,7 @@ def provision_openwrt(
     )
     snap_path = (host_key_dir / "host_network_snapshot.json") if host_key_dir is not None else None
     wait_kw: dict[str, Any] = {
+        "retire_reports_in": tuple(report_dirs),
         "passwords": pw_candidates,
         "isolate_host": isolate_host,
         "target_iface": target_iface,
@@ -3331,6 +3342,7 @@ def provision_openwrt(
 
     result = {
         "status": "OPENWRT_PROVISIONED",
+        "plan_sha256": plan_sha256,
         "board_id": board_id,
         "device_identity_verified": device_identity_verified,
         "rootfs_grow": grow_res,
