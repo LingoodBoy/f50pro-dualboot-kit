@@ -39,26 +39,45 @@ get_macs() {
 }
 
 acquire_lock() {
-    local tries=0
-    while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-        if [ -f "$LOCK_DIR/pid" ]; then
-            local oldpid
-            oldpid="$(cat "$LOCK_DIR/pid" 2>/dev/null)"
-            if [ -n "$oldpid" ] && ! kill -0 "$oldpid" 2>/dev/null; then
-                rm -rf "$LOCK_DIR" 2>/dev/null || true
+    local tries=0 owner pid
+    while [ "$tries" -lt 30 ]; do
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            # A concurrent cleaner can only rmdir an empty directory. Publish
+            # our PID atomically and back off if another creator got here too.
+            if mkdir "$LOCK_DIR/owner.$$" 2>/dev/null; then
+                set -- "$LOCK_DIR"/owner.*
+                if [ "$#" -eq 1 ] && [ "$1" = "$LOCK_DIR/owner.$$" ] && [ ! -e "$LOCK_DIR/pid" ]; then
+                    return 0
+                fi
+                rmdir "$LOCK_DIR/owner.$$" 2>/dev/null
+            fi
+        elif [ -d "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ]; then
+            # Keep compatibility with the original pid file during upgrades.
+            if [ -f "$LOCK_DIR/pid" ]; then
+                pid="$(cat "$LOCK_DIR/pid" 2>/dev/null)"
+                case "$pid" in
+                    ''|*[!0-9]*) [ "$tries" -lt 2 ] || rm -f "$LOCK_DIR/pid" ;;
+                    *) kill -0 "$pid" 2>/dev/null || rm -f "$LOCK_DIR/pid" ;;
+                esac
+            fi
+            for owner in "$LOCK_DIR"/owner.*; do
+                pid="${owner##*.}"
+                case "$pid" in ''|*[!0-9]*) continue ;; esac
+                kill -0 "$pid" 2>/dev/null || rmdir "$owner" 2>/dev/null
+            done
+            if [ "$tries" -ge 2 ] && rmdir "$LOCK_DIR" 2>/dev/null; then
+                tries=$((tries + 1))
                 continue
             fi
         fi
         tries=$((tries + 1))
-        [ "$tries" -ge 30 ] && return 1
         sleep 1
     done
-    echo "$$" > "$LOCK_DIR/pid"
-    return 0
+    return 1
 }
 
 release_lock() {
-    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    rmdir "$LOCK_DIR/owner.$$" 2>/dev/null && rmdir "$LOCK_DIR" 2>/dev/null || true
 }
 
 write_state() {

@@ -1260,6 +1260,9 @@ def test_multi_transport_reboot_and_delayed_webui_retry(
     with (
         patch("brom_backup.build_spd_invocation", return_value=([str(fake_exe)], {"mode": "direct"})),
         patch("brom_backup.subprocess.Popen", side_effect=_spawn_delayed),
+        patch("brom_backup._usb_port_snapshot", side_effect=lambda: [
+            ("port", 0x1782, 0x4D00, "") if webui_calls["n"] >= 3 else ("port", 0x19D2, 0x0246, "one")
+        ]),
         patch("brom_backup._attempt_zte_webui_reboot_once", side_effect=_delayed_webui),
         patch("brom_backup._try_openwrt_ssh_reboot_once", return_value=None),
         patch("brom_backup._try_adb_reboot_once", return_value=None),
@@ -1284,7 +1287,8 @@ def test_multi_transport_reboot_and_delayed_webui_retry(
     auth_proc = _DelayedBootProc(q_auth, rc=1)
     with (
         patch("brom_backup.build_spd_invocation", return_value=([str(fake_exe)], {"mode": "direct"})),
-        patch("brom_backup.subprocess.Popen", return_value=auth_proc),
+        patch("brom_backup._usb_port_snapshot", return_value=[("port", 0x19D2, 0x0246, "one")]),
+        patch("brom_backup.subprocess.Popen", side_effect=AssertionError("spawn before authentication")),
         patch("brom_backup._attempt_zte_webui_reboot_once", side_effect=brom_backup.WebUIAuthError("WebUI login failed")),
         patch("brom_backup.time.sleep"),
     ):

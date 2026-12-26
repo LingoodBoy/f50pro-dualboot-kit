@@ -2539,17 +2539,21 @@ def _cmd_status() -> dict[str, Any]:
 def _run_daemon() -> int:
     _ensure_private_runtime_dir()
     time.sleep(45)
-    last_check = 0.0
+    last_attempt = None
+    retry_delay = 0
     while True:
         cfg = load_config()
         if cfg["auto_check"]:
-            now = time.monotonic()
-            if last_check == 0.0 or (now - last_check) >= cfg["check_interval_hours"] * 3600.0:
-                last_check = now
+            interval = cfg["check_interval_hours"] * 3600
+            if last_attempt is None or time.monotonic() - last_attempt >= (retry_delay or interval):
                 try:
                     check_for_updates()
                 except Exception:
-                    pass
+                    # Back off during sustained outages, but never wait longer than the normal interval.
+                    retry_delay = min(3600, retry_delay * 2 or 300)
+                else:
+                    retry_delay = 0
+                last_attempt = time.monotonic()
         time.sleep(300)
 
 

@@ -27,6 +27,7 @@ from brom_backup import (
     CONFIRM_MU3356_HELP,
     FATAL_SPD_RE,
     SpdSession,
+    _DownloadGate,
     _explain_libusb_error,
     apply_model_confirmation,
     erase_partition_fenced,
@@ -1060,6 +1061,8 @@ class _SpdSession(SpdSession):
         log_mode: str = "w",
         webui_host: str = "auto",
         model_checked_before: bool = False,
+        download_gate: _DownloadGate | None = None,
+        reboot_timeout: float = 90.0,
     ):
         super().__init__(
             spd_dump,
@@ -1075,6 +1078,8 @@ class _SpdSession(SpdSession):
             popen_factory=subprocess.Popen,
             webui_host=webui_host,
             model_checked_before=model_checked_before,
+            download_gate=download_gate,
+            reboot_timeout=reboot_timeout,
         )
 
 

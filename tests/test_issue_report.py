@@ -395,3 +395,19 @@ def test_gui_failure_without_worker_exception_keeps_summary_and_last_line(monkey
         assert app._last_failure["message"] == "磁盘剩余空间不足：仅剩 3 GB"
 
     _run_gui_hook(monkeypatch, tmp_path, hook)
+
+
+@pytest.mark.parametrize("label", ["password: ", "wifi_password=", "PSK：", "--root-password "])
+def test_unquoted_multitoken_credentials_do_not_escape_reports(label):
+    from brom_backup import _sanitize_operational_log_line
+
+    raw = label + "SampleFirst SampleTail!\nnext diagnostic"
+    for scrub in (sanitize_diagnostic_text, ir.sanitize_public_text, _sanitize_operational_log_line):
+        result = scrub(raw)
+        assert "SampleFirst" not in result and "SampleTail" not in result
+        assert "next diagnostic" in result
+
+
+def test_diagnostic_json_with_freeform_password_stays_parseable():
+    raw = json.dumps({"error": "password: SampleFirst SampleTail", "ok": True})
+    assert json.loads(sanitize_diagnostic_text(raw)) == {"error": "password: <REDACTED>", "ok": True}

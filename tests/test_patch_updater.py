@@ -7282,7 +7282,17 @@ def test_unified_modular_openwrt_builder_and_provisioner(tmp_path: Path) -> None
     )
 
     # Verify provision_openwrt detects modular BSP and skips ALL legacy clobbering functions
+    registered = []
     def fake_ssh_run(_ssh, cmd, **_kw):
+        if "modules.builtin" in cmd:
+            return 0, ("installed=kmod-inet-diag\nkernel/drivers/net/tun.ko\n"
+                       "kernel/net/netfilter/nf_conntrack_netlink.ko\n"
+                       "kernel/net/ipv4/netfilter/nf_tproxy_ipv4.ko\n"
+                       "kernel/net/netfilter/not_nft_tproxy.ko\n"), ""
+        if "apk add" in cmd:
+            assert "--no-network" in cmd and "--no-scripts" in cmd and "apk info -e" in cmd
+            registered.append(cmd)
+            return 0, "", ""
         if "MISC_BCAB=" in cmd:
             return (0, _misc_probe_ok("b"), "")
         if "F50PRO_MODULAR=" in cmd:
@@ -7321,6 +7331,10 @@ def test_unified_modular_openwrt_builder_and_provisioner(tmp_path: Path) -> None
             allow_planless_dev=True,
         )
         assert res["modular_openwrt"]["is_modular"] is True
+        kmods = res["modular_openwrt"]["builtin_kmods"]
+        assert set(kmods["registered"]) == {"kmod-tun", "kmod-nf-conntrack-netlink"}
+        assert set(kmods["unverified"]) == {"kmod-nft-tproxy", "kmod-nf-tproxy"}
+        assert len(registered) == 2 and all("tproxy" not in cmd and "inet-diag" not in cmd for cmd in registered)
         assert m_b6.call_count == 0 and m_cap.call_count == 0 and m_btn.call_count == 0
         assert m_rep.call_count == 0 and m_upd.call_count == 0
         assert m_mod_pub.call_count == 1
@@ -7373,3 +7387,31 @@ def test_v124_shell_abi_v2_blocks_abi1_hot_patch_advertisement(tmp_path: Path) -
         assert chk["update_kind"] == "full_installer"
         with pytest.raises(RuntimeError, match="运行壳 ABI"):
             pm.install_signed_patch_archive(arc_p, kit_store_dir=tmp_path / "kits", pubkey_hex=pub_hex)
+
+
+def test_daemon_retries_outage_then_resumes_normal_interval(monkeypatch):
+    from types import SimpleNamespace
+
+    updater = _load_openwrt_updater_module()
+    now = 0
+    calls = []
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+        if now > 45 + 900 + 12 * 3600:
+            raise StopIteration
+
+    def check():
+        calls.append(now)
+        if len(calls) < 3:
+            raise OSError("offline")
+        return {"ok": True}
+
+    monkeypatch.setattr(updater, "time", SimpleNamespace(sleep=advance, monotonic=lambda: now))
+    monkeypatch.setattr(updater, "_ensure_private_runtime_dir", lambda: None)
+    monkeypatch.setattr(updater, "load_config", lambda: {"auto_check": True, "check_interval_hours": 12})
+    monkeypatch.setattr(updater, "check_for_updates", check)
+    with pytest.raises(StopIteration):
+        updater._run_daemon()
+    assert calls == [45, 345, 945, 945 + 12 * 3600]

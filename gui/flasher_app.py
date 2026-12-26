@@ -4069,7 +4069,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             if self.webui_pw_var.get() == "":
                 if not messagebox.askyesno(
                     "未填原厂后台密码",
-                    "未填写原厂后台密码时，脚本无法自动触发重启进下载口（需出现 Waiting for boot_diag 时手动进下载口）。\n请先确认机身标签上的型号是 MU3356：MU3353 / MU5353（焕新版）在等待期间插电会直接变砖。\n是否继续？",
+                    "未填写原厂后台密码时，脚本无法自动触发重启进下载口（提示「等待原 USB 端口」时请保持连接，在设备上手动重启）。\n请先确认机身标签上的型号是 MU3356：MU3353 / MU5353（焕新版）在等待期间插电会直接变砖。\n是否继续？",
                 ):
                     self.nb.select(self.tab_cfg)
                     return

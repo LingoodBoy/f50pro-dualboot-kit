@@ -375,7 +375,7 @@ def test_first_active_slot_write_failure_blocks_power_cycle(synthetic_env, tmp_p
     sess = Broken(Device(synthetic_env["backup_dir"]), out)
     with pytest.raises(RuntimeError, match="interrupted command"):
         _run_flash(plan, sess)
-    state = json.loads((out / "flash-run/flash_state.json").read_text())
+    state = json.loads((out / "flash-run/flash_state.json").read_text(encoding="utf-8"))
     assert state["boots_half_written"] and not sess.closed_reboot
 
 
@@ -404,7 +404,7 @@ def test_rescued_linux_needs_verified_unit_and_does_not_enable_android(tmp_path,
     from test_rollback_old_plan import _flash, PROFILE_3
     out = tmp_path / "s" / "build"
     path, _ = _flash(synthetic_env, out, PROFILE_3)
-    plan = json.loads(path.read_text())
+    plan = json.loads(path.read_text(encoding="utf-8"))
     run = out / "rescue-run"
     run.mkdir(exist_ok=True)
     block = build_slot_bcab_block("b", trial=False)

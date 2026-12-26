@@ -1156,6 +1156,41 @@ def _detect_modular_openwrt(ssh) -> dict[str, Any]:
     return info
 
 
+def _register_modular_builtin_kmods(ssh) -> dict[str, list[str]]:
+    """Mirror the modular sysupgrade virtual packages, only with proof from this running kernel."""
+    required = {
+        "kmod-tun": {"tun"},
+        "kmod-nf-conntrack-netlink": {"nf_conntrack_netlink"},
+        "kmod-nf-tproxy": {"nf_tproxy_ipv4", "nf_tproxy_ipv6"},
+        "kmod-nft-tproxy": {"nft_tproxy"},
+        "kmod-inet-diag": {"inet_diag", "tcp_diag", "udp_diag"},
+    }
+    _, output, _ = ssh_run(
+        ssh,
+        'command -v apk >/dev/null || exit 1; '
+        'MB="/lib/modules/$(uname -r)/modules.builtin"; '
+        'for pkg in ' + " ".join(required) + '; do '
+        'if apk info -e "$pkg" >/dev/null 2>&1; then echo "installed=$pkg"; fi; done; '
+        'if [ -r "$MB" ]; then cat "$MB"; fi',
+    )
+    lines = output.splitlines()
+    modules = {Path(line).stem for line in lines if line.startswith("kernel/") and line.endswith(".ko")}
+    result: dict[str, list[str]] = {"installed": [], "registered": [], "unverified": []}
+    for pkg, names in required.items():
+        if f"installed={pkg}" in lines:
+            result["installed"].append(pkg)
+        elif not names.issubset(modules):
+            result["unverified"].append(pkg)
+        else:
+            # apk -t creates an empty virtual package. Do not download vendor-incompatible kernel modules.
+            ssh_run(ssh, f"apk add --no-network --no-scripts --repositories-file /dev/null -t {pkg} "
+                         f"&& apk info -e {pkg} >/dev/null")
+            result["registered"].append(pkg)
+    if result["unverified"]:
+        print("[WARN] 未确认内核内置以下扩展依赖，已跳过登记：" + ", ".join(result["unverified"]), file=sys.stderr)
+    return result
+
+
 def _verify_remote_modular_store_ubus(ssh) -> None:
     """Verify `f50pro-addons store_status` responds cleanly with installed pubkey when unified store is present."""
     ssh_run(
@@ -2892,6 +2927,7 @@ def provision_openwrt(
         modular_info = _detect_modular_openwrt(ssh)
         updater_rb_ctx: dict[str, str] = {}
         if modular_info["is_modular"]:
+            modular_info["builtin_kmods"] = _register_modular_builtin_kmods(ssh)
             board6_sha = f"skipped_modular:{modular_info['rootfs_id']}"
             ui_res = {"skipped_modular": True, "rootfs_id": modular_info["rootfs_id"]}
             btn_res = {"skipped_modular": True, "rootfs_id": modular_info["rootfs_id"]}

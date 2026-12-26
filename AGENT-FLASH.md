@@ -63,7 +63,7 @@ Expected assertions before proceeding:
 Ask the user for:
 - Which profile they want: `1-android-ufi`, `2-dual-stock-openwrt`, or `3-dual-full` (default recommendation: `3-dual-full`)
 - Whether to include clean offline OpenClash (`--openclash`)
-- Stock ZTE WebUI password (if automated reboot-into-BROM is desired; otherwise instruct user to trigger BROM physically when `Waiting for boot_diag` appears)
+- Stock ZTE WebUI password (if automated reboot-into-BROM is desired; otherwise keep only the verified MU3356 connected and restart it in place at the host USB wait prompt. Never swap devices)
 
 Run read-only BROM dump (on macOS or Linux without udev rules run the whole command under `sudo`; on rooted Android Termux add `--spd-mode su`; on non-root Termux add `--spd-mode termux-usb --usb-dev /dev/bus/usb/XXX/YYY` with target already in `1782:4d00` autodloader):
 

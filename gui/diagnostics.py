@@ -2143,9 +2143,28 @@ def sanitize_diagnostic_text(
             out = out.replace(ps.replace("\\", "\\\\"), "<LOCAL_PATH_REDACTED>")
             out = out.replace(ps.replace("\\", "/"), "<LOCAL_PATH_REDACTED>")
 
+    # Unquoted passwords may contain spaces and punctuation. In a JSON report
+    # the end of the string, not the end of the line, bounds a free-form error.
+    def scrub_line(text: str) -> str:
+        return re.sub(
+            r"((?<![A-Za-z0-9])(?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key)"
+            r"[^\S\r\n]*[:：=][^\S\r\n]*|--(?:webui|wifi|root)-password[^\S\r\n]+)"
+            r"(?![\"'“”\s])[^\r\n]+",
+            r"\1<REDACTED>", text, flags=re.I,
+        )
+
+    if out.lstrip().startswith(("{", "[")):
+        try:
+            json.loads(out)
+        except (ValueError, RecursionError):
+            out = scrub_line(out)
+        else:
+            out = re.sub(r'"(?:\\.|[^"\\])*"', lambda m: '"' + scrub_line(m[0][1:-1]) + '"', out)
+    else:
+        out = scrub_line(out)
     # CLI flags & key=value / JSON credential and SSID forms
     out = re.sub(
-        r"(--(?:webui-password|wifi-password|root-password|wifi-ssid)\s+)(?:\"[^\"]*\"|'[^']*'|\S+)",
+        r"(--(?:webui-password|wifi-password|root-password|wifi-ssid)[^\S\r\n]+)(?:\"[^\"]*\"|'[^']*'|[^\s\"]+)",
         r"\1<REDACTED>",
         out,
         flags=re.I,

@@ -14,6 +14,7 @@ import pytest
 import brom_backup as bb
 from brom_backup import refuse_unsupported_model_before_spd_dump as real_guard  # bound before conftest stubs it
 from brom_backup import spd_candidate_usb_devices as _real_usb_devices
+from brom_backup import _usb_port_snapshot as _real_snapshot
 from gui.diagnostics import diagnose_failure, parse_pnp_usb_devices
 
 
@@ -175,6 +176,8 @@ def test_usb_device_list_has_devices_not_interfaces(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(bb, "detect_host_platform", lambda: "win64")
     monkeypatch.setattr(bb, "_present_usb_pnp_ids", lambda: ids)
     assert listed() == [stock]
+    monkeypatch.setattr(bb, "_windows_usb_location", lambda _instance: "hub-port")
+    assert _real_snapshot() == [("hub-port", *stock, ids[0].upper())]
     for vid, pid in ((0x19D2, 0x1405), (0x1D6B, 0x0104), (0x1782, 0x4D00)):
         monkeypatch.setattr(bb, "_present_usb_pnp_ids", lambda: [*ids, rf"USB\VID_{vid:04X}&PID_{pid:04X}\x"])  # noqa: B023
         assert listed() == [stock, (vid, pid)]
@@ -193,6 +196,9 @@ def test_usb_device_list_has_devices_not_interfaces(monkeypatch: pytest.MonkeyPa
     (tmp_path / "1-1_1.0").mkdir()  # an interface has no idVendor
     monkeypatch.setattr(bb, "_SYS_USB_DEVICES", tmp_path)
     assert sorted(listed()) == [stock, (0x1D6B, 0x0104)], "root hubs are 1D6B as well"
+    for name in ("1-1", "1-2"):
+        (tmp_path / name / "devnum").write_text("5\n", encoding="ascii")
+    assert sorted(_real_snapshot()) == [("1-1", *stock, "5"), ("1-2", 0x1D6B, 0x0104, "5")]
     monkeypatch.setattr(bb, "_SYS_USB_DEVICES", tmp_path / "missing")
     assert listed() is None
 
@@ -203,7 +209,11 @@ def test_usb_device_list_has_devices_not_interfaces(monkeypatch: pytest.MonkeyPa
     # agy review P1-1: one MU3356 counted once per interface locked every Mac out.
     interfaces = [{"idVendor": 0x19D2, "idProduct": 0x0246, "bInterfaceNumber": n} for n in range(4)]
     composite = {**zte, "IORegistryEntryChildren": [{"IORegistryEntryName": "driver", "IORegistryEntryChildren": interfaces}]}
-    assert bb._ioreg_usb_devices(plistlib.dumps([composite, {**hub, "IORegistryEntryChildren": [composite]}])) == [stock, (0x05E3, 1)]
+    xml = plistlib.dumps([composite, {**hub, "IORegistryEntryChildren": [composite]}])
+    assert bb._ioreg_usb_devices(xml) == [stock, (0x05E3, 1)]
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "macos")
+    monkeypatch.setattr(bb.subprocess, "run", lambda *a, **kw: bb.subprocess.CompletedProcess([], 0, xml))
+    assert _real_snapshot() == [("7", *stock, "")]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows device list")
@@ -773,3 +783,36 @@ def test_cli_still_offers_a_report_for_real_failures(capsys: pytest.CaptureFixtu
         kit._report_cli_failure(exc)
     err = capsys.readouterr().err
     assert "Traceback" in err and "ValueError" in err and "反馈问题" in err
+
+
+@pytest.mark.parametrize("backup", [True, False])
+@pytest.mark.parametrize("switch", ["different_port", "same_mode_replacement", "second_device", "unreadable"])
+def test_no_native_waiter_when_usb_target_changes_during_reboot(monkeypatch, tmp_path, backup, switch):
+    original = ("port-a", 0x19D2, 0x0246, "first")
+    changed = {
+        "different_port": [("port-b", 0x1782, 0x4D00, "")],
+        "same_mode_replacement": [("port-a", 0x19D2, 0x0246, "another")],
+        "second_device": [original, ("port-b", 0x1782, 0x4D00, "")],
+        "unreadable": None,
+    }
+    rebooted = []
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: changed[switch] if rebooted else [original], raising=False)
+    monkeypatch.setattr(bb, "trigger_online_reboot_once", lambda **kw: rebooted.append(True) or {"method": "test"})
+    monkeypatch.setattr(bb, "build_spd_invocation", lambda *a, **kw: (["fake"], {"mode": "direct"}))
+    monkeypatch.setattr(bb.subprocess, "Popen", _no_spawn)
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        if backup:
+            bb.run_brom_backup(tmp_path / "bak", authorize_device_reboot=True, wait_sec=2)
+        else:
+            bb.open_sprd4_session(tmp_path / "fake", tmp_path / "work", wait_sec=2)
+    assert rebooted == [True]
+
+
+@pytest.mark.parametrize("stage", ["initial", "before_spawn"])
+def test_replaced_download_instance_never_gets_kicked(tmp_path, monkeypatch, stage):
+    device = ("port", 0x1782, 0x4D03, "one")
+    changed = ("port", 0x1782, 0x4D03, "two")
+    snapshots = iter([[device], [changed if stage == "initial" else device], [changed]])
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        bb.SpdSession(tmp_path / "fake", tmp_path / "w", popen_factory=_no_spawn)

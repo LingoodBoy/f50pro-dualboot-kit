@@ -1495,6 +1495,130 @@ def spd_candidate_usb_devices() -> list[tuple[int, int]] | None:
     return [d for d in devices if _is_spd_candidate(*d)]
 
 
+def _windows_usb_location(instance: str) -> str:
+    """Physical controller/hub/port chain, independent of the current USB driver and product ID."""
+    import ctypes
+
+    cfg = ctypes.WinDLL("cfgmgr32")
+    node = ctypes.c_ulong()
+    if cfg.CM_Locate_DevNodeW(ctypes.byref(node), instance, 0):
+        raise OSError("USB node disappeared")
+    buf = ctypes.create_unicode_buffer(4096)
+    size = ctypes.c_ulong(ctypes.sizeof(buf))
+    # CM_DRP_LOCATION_PATHS (REG_MULTI_SZ). The first path is the full bus-specific location.
+    if cfg.CM_Get_DevNode_Registry_PropertyW(node, 0x24, None, buf, ctypes.byref(size), 0):
+        raise OSError("Cannot read USB location paths")
+    return buf.value.upper()
+
+
+# Physical port, VID, PID, OS instance. Never log these values or persist them in a plan.
+_UsbTarget = tuple[str, int, int, str]
+
+
+def _usb_port_snapshot() -> list[_UsbTarget] | None:
+    plat = detect_host_platform()
+    try:
+        found: list[_UsbTarget] = []
+        if plat == "win64":
+            for instance in _present_usb_pnp_ids():
+                m = _USB_DEVICE_PNP_RE.match(instance)
+                if m:
+                    vid, pid = int(m[1], 16), int(m[2], 16)
+                    if _is_spd_candidate(vid, pid):
+                        found.append((_windows_usb_location(instance), vid, pid, instance.upper()))
+        elif plat == "macos":
+            result = subprocess.run(["ioreg", "-r", "-c", "IOUSBHostDevice", "-a"],
+                                    capture_output=True, timeout=3, check=True)
+            ports: dict[int, _UsbTarget] = {}
+            nodes = list(plistlib.loads(result.stdout))
+            while nodes:
+                node = nodes.pop()
+                nodes.extend(node.get("IORegistryEntryChildren") or [])
+                if "bInterfaceNumber" in node:
+                    continue
+                vid, pid = node.get("idVendor"), node.get("idProduct")
+                if _is_spd_candidate(vid, pid):
+                    loc = node.get("locationID")
+                    if not loc:
+                        return None
+                    ports[loc] = (str(loc), vid, pid, str(node.get("IORegistryEntryID") or ""))
+            found = list(ports.values())
+        else:
+            for dev in _SYS_USB_DEVICES.iterdir():
+                if (dev / "idVendor").is_file():
+                    vid, pid = (int((dev / name).read_text(encoding="ascii").strip(), 16)
+                                for name in ("idVendor", "idProduct"))
+                    if _is_spd_candidate(vid, pid):
+                        found.append((dev.name, vid, pid, (dev / "devnum").read_text(encoding="ascii").strip()))
+        return found
+    except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
+        return None
+
+
+class _DownloadGate:
+    """Do the long wait in Python, before the native tool can kick an arbitrary download port."""
+
+    def __init__(self, **trigger_args: Any):
+        self.initial = _usb_port_snapshot()
+        self.download: _UsbTarget | None = None
+        self.trigger_args = trigger_args
+        self.reboot_info: dict[str, Any] | None = None
+        self.fd_only = False
+
+    def _current(self) -> _UsbTarget | None:
+        now = _usb_port_snapshot()
+        if now is None or not self.initial or len(self.initial) != 1 or not self.initial[0][0]:
+            raise UnsupportedDeviceModel("无法确认唯一的 USB 物理端口，请接好一台 MU3356 后重试。")
+        if len(now) > 1:
+            raise UnsupportedDeviceModel(SEVERAL_USB_DEVICES_MSG)
+        if not now:
+            return None
+        device = now[0]
+        original = self.initial[0]
+        # A reboot may change the USB product, but must not silently replace
+        # an instance in the same mode, even on the original physical port.
+        same_mode = device[1:3] == original[1:3]
+        if device[0] != original[0] or ((same_mode or device[1] != 0x1782) and device != original):
+            raise UnsupportedDeviceModel("等待下载期间 USB 端口或设备发生变化，已停止。请重新核对 MU3356。")
+        return device
+
+    def wait(self, mode: str, wait_sec: int, reboot_timeout: float = 90.0) -> None:
+        # Non-root Termux passes a single authorized fd, with both kick and discovery disabled.
+        self.fd_only = mode == "termux-usb"
+        if self.fd_only:
+            return
+        start = time.monotonic()
+        next_probe = start
+        self.reboot_info = None
+        print("等待原 USB 端口进入下载模式，请勿拔插或接入其他设备。", file=sys.stderr, flush=True)
+        while True:
+            device = self._current()
+            if device and device[1] == 0x1782:
+                self.download = device
+                self.check_download()
+                return
+            now = time.monotonic()
+            if now >= start + wait_sec:
+                raise TimeoutError("find port failed: 原 USB 端口未在规定时间内进入下载模式，未启动 spd_dump。")
+            if (device and self.trigger_args and self.reboot_info is None
+                    and next_probe <= now < start + reboot_timeout):
+                self.reboot_info = trigger_online_reboot_once(
+                    **self.trigger_args, timeout_budget=min(wait_sec, reboot_timeout) - (now - start))
+                next_probe = time.monotonic() + 1.5
+                continue
+            time.sleep(0.05)
+
+    def check_download(self, *, allow_gap: bool = False) -> None:
+        if self.fd_only:
+            return
+        device = self._current()
+        if not device and allow_gap:
+            return
+        if (not device or device[1] != 0x1782 or not self.download
+                or (device[2] == self.download[2] and device != self.download)):
+            raise UnsupportedDeviceModel("原 USB 下载端口已断开或设备已改变，已停止。")
+
+
 def _usb_probe_route(adapter: dict[str, Any], target: str) -> bool:
     """A source address alone does not select a Linux interface on overlapping networks."""
     source = adapter.get("source_ip")
@@ -2128,7 +2252,13 @@ def _sanitize_operational_log_line(line: str) -> str:
     out = re.sub(r"([A-Za-z]:[/\\]+Users[/\\]+)[^/\\\"'<>:|?*\r\n]+(?=[/\\])", r"\1<USER>", out, flags=re.I)  # may hold spaces
     out = re.sub(r"([A-Za-z]:[/\\]+Users[/\\]+)[^/\\\s\"']+", r"\1<USER>", out, flags=re.I)
     out = re.sub(r"(/(?:Users|home)/)[^/\s\"']+", r"\1<USER>", out)
-    out = re.sub(r"(--(?:webui-password|wifi-password|root-password)\s+)\S+", r"\1<REDACTED>", out)
+    # An unquoted password can contain spaces and punctuation. Never consume the next diagnostic line.
+    out = re.sub(
+        r"((?<![A-Za-z0-9])(?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key)"
+        r"[^\S\r\n]*[:：=][^\S\r\n]*|--(?:webui|wifi|root)-password[^\S\r\n]+)"
+        r"[^\r\n]+",
+        r"\1<REDACTED>", out, flags=re.I,
+    )
     return out
 
 
@@ -2196,7 +2326,10 @@ class SpdSession:
         popen_factory: Callable[..., Any] | None = None,
         webui_host: str = "auto",
         model_checked_before: bool = False,
+        download_gate: _DownloadGate | None = None,
+        reboot_timeout: float = 90.0,
     ):
+        self.download_gate = download_gate or _DownloadGate()
         if model_checked_before:
             refuse_unsupported_model_before_spd_dump(webui_host, checked_before=True)
         else:
@@ -2209,7 +2342,7 @@ class SpdSession:
         self.lines: queue.Queue[str | None] = queue.Queue()
         spd_args = [
             "--wait",
-            str(wait_sec),
+            str(max(1, min(wait_sec, 3))),
             "--kickto",
             "2",
             "--verbose",
@@ -2233,6 +2366,7 @@ class SpdSession:
         # The log first: once spd_dump runs, a failure here would leave it running with nobody to stop it.
         self.log = _open_tool_log(log_path or (self.work_dir / log_name), log_mode)
         try:
+            self.download_gate.wait(self.launch_meta.get("mode", "direct"), wait_sec, reboot_timeout)
             self.proc = spawn(
                 cmd,
                 cwd=run_cwd,
@@ -2294,25 +2428,12 @@ class SpdSession:
     def wait_for_handshake(
         self,
         *,
-        webui_password: str | None = None,
-        webui_host: str = "auto",
-        openwrt_host: str = "192.168.77.1",
-        auth_context: AuthContext | None = None,
-        adb_serial: str | None = None,
-        tools_dir: Path = DEFAULT_TOOLS_DIR,
         reboot_already_triggered: bool = False,
-        webui_timeout_sec: float = 90.0,
         handshake_timeout: int = 120,
-        webui_trigger_fn: Callable[..., dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
-        """Wait for SPRD4 FDL2 prompt while triggering online reboot cleanly when at boot_diag."""
-        boot_diag_seen = False
-        autod_seen = False
-        reboot_info: dict[str, Any] | None = {"method": "already_triggered"} if reboot_already_triggered else None
-        self.reboot_info: dict[str, Any] | None = None
-        reboot_deadline: float | None = None
-        last_probe_ts: float | None = None
-        deadline = time.monotonic() + max(handshake_timeout, int(webui_timeout_sec) + 45)
+        """The reboot has already been handled before spawning the native process."""
+        self.reboot_info = self.download_gate.reboot_info
+        deadline = time.monotonic() + handshake_timeout
         buf: list[str] = []
 
         while time.monotonic() < deadline:
@@ -2321,29 +2442,7 @@ class SpdSession:
             except queue.Empty:
                 if self.proc.poll() is not None:
                     raise RuntimeError(f"spd_dump exited early; tail={buf[-8:]}")
-                now = time.monotonic()
-                if (
-                    boot_diag_seen
-                    and not autod_seen
-                    and not self.handshake_seen
-                    and reboot_info is None
-                    and reboot_deadline is not None
-                    and now <= reboot_deadline
-                    and (last_probe_ts is None or now - last_probe_ts >= 1.5)
-                ):
-                    last_probe_ts = now
-                    reboot_info = trigger_online_reboot_once(
-                        webui_password=webui_password,
-                        webui_host=webui_host,
-                        openwrt_host=openwrt_host,
-                        auth_context=auth_context,
-                        adb_serial=adb_serial,
-                        tools_dir=tools_dir,
-                        webui_trigger_fn=webui_trigger_fn,
-                        timeout_budget=max(0.5, min(reboot_deadline - now, deadline - now)),
-                    )
-                    if reboot_info is not None:
-                        self.reboot_info = reboot_info
+                self.download_gate.check_download(allow_gap=True)
                 continue
 
             if line is None:
@@ -2351,12 +2450,6 @@ class SpdSession:
             stripped = line.strip()
             buf.append(stripped)
             self.tail = (self.tail + [stripped])[-25:]
-            if "Waiting for boot_diag" in line:
-                boot_diag_seen = True
-                if reboot_deadline is None:
-                    reboot_deadline = time.monotonic() + max(0.0, webui_timeout_sec)
-            if any(m in line for m in ("Waiting for dl_diag", "Try to convert termux transfered usb port fd.")):
-                autod_seen = True
             if any(m in line for m in ("BSL_REP_VER:", "save dir is", "Read Part Done")):
                 self.handshake_seen = True
             if FATAL_SPD_RE.search(line) and "Waiting" not in line:
@@ -2364,7 +2457,8 @@ class SpdSession:
                 raise RuntimeError(f"Fatal spd_dump output: {_explain_libusb_error(stripped, meta)}")
             if "save dir is" in line:
                 self._last_usb_cmd_ts = time.monotonic()
-                return reboot_info
+                self.download_gate.check_download()
+                return self.reboot_info
         raise TimeoutError(f"Timed out waiting for SPRD4 handshake ('save dir is'); tail={buf[-8:]}")
 
     def send_line(self, args: list[object]) -> None:
@@ -2629,10 +2723,9 @@ def open_sprd4_session(
     """Connect interactive SPRD4 FDL2 session with multi-transport reboot and pre-handshake race retries."""
     reboot_info: dict[str, Any] | None = None
     last_exc: Exception | None = None
-    # After a pre-handshake race (Windows libusb "Connection failed" missing the ~1.5s SPRD4:AutoD window) the unit
-    # boots back into its OS; allow attempt >= 2 to re-trigger an online reboot (only fires once boot_diag is
-    # waiting with no port and the device answers again over WebUI/SSH/ADB) instead of idling into "find port failed".
-    retrigger_after_race = False
+    gate = _DownloadGate(webui_password=webui_password, webui_host=webui_host,
+                         openwrt_host=openwrt_host, auth_context=auth_context, adb_serial=adb_serial,
+                         tools_dir=tools_dir, webui_trigger_fn=webui_trigger_fn)
     for attempt in range(1, 5):
         cand = session_cls(
             spd_dump,
@@ -2647,19 +2740,12 @@ def open_sprd4_session(
             log_mode="w" if attempt == 1 else "a",
             webui_host=webui_host,
             model_checked_before=attempt > 1,
+            download_gate=gate,
+            reboot_timeout=webui_timeout_sec,
         )
         try:
             rb = cand.wait_for_handshake(
-                webui_password=webui_password,
-                webui_host=webui_host,
-                openwrt_host=openwrt_host,
-                auth_context=auth_context,
-                adb_serial=adb_serial,
-                tools_dir=tools_dir,
-                reboot_already_triggered=reboot_info is not None and not retrigger_after_race,
-                webui_timeout_sec=webui_timeout_sec,
-                handshake_timeout=wait_sec + 30,
-                webui_trigger_fn=webui_trigger_fn,
+                reboot_already_triggered=gate.reboot_info is not None, handshake_timeout=wait_sec + 30,
             )
             if reboot_info is None and rb is not None:
                 reboot_info = rb
@@ -2678,13 +2764,11 @@ def open_sprd4_session(
             )
             cand.close(reboot=False)
             if pre_race and attempt < 4:
-                retrigger_after_race = True
                 time.sleep(0.4)
                 continue
             raise
         except BaseException:
-            # Ctrl+C. On Windows spd_dump has no console and does not notice: it would go on waiting for up to two
-            # minutes and kick whatever is plugged in next, without any check of the model.
+            # Ctrl+C does not reach a console-less Windows child. Never leave it scanning USB.
             cand.close(reboot=False)
             raise
     raise RuntimeError(f"Failed to connect to F50 Pro SPRD4/BROM port: {last_exc}")
@@ -2803,6 +2887,9 @@ def run_brom_backup(
     _refuse_unencodable_path(output_dir)
     if unfinished_partitions(output_dir.parent / "build" / "flash-run"):
         raise RuntimeError("上次写入没有完成，普通备份会自动重启。请先在原工作目录核查并补写完整。")
+    gate = _DownloadGate(webui_password=webui_password, webui_host=webui_host,
+                         openwrt_host=openwrt_host, auth_context=auth_context, adb_serial=adb_serial,
+                         tools_dir=tools_dir, webui_trigger_fn=trigger_zte_webui_reboot)
     refuse_unsupported_model_before_spd_dump(webui_host)
     _ensure_clean_backup_dir(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2810,7 +2897,7 @@ def run_brom_backup(
 
     spd_args = [
         "--wait",
-        str(wait_sec),
+        str(max(1, min(wait_sec, 3))),
         "--kickto",
         "2",
         "--verbose",
@@ -2833,6 +2920,8 @@ def run_brom_backup(
             refuse_unsupported_model_before_spd_dump(webui_host, checked_before=True)
         log_fh = _open_tool_log(log_path, "w" if attempt == 1 else "a")
         try:
+            gate.wait(launch_meta.get("mode", "direct"), wait_sec)
+            reboot_info = gate.reboot_info or reboot_info
             proc = subprocess.Popen(
                 cmd,
                 cwd=output_dir,
@@ -2860,11 +2949,7 @@ def run_brom_backup(
                 daemon=True,
             )
             reader_thread.start()
-            boot_diag_seen = False
-            autod_seen = False
             handshake_seen = False
-            reboot_deadline: float | None = None
-            last_probe_ts: float | None = None
             deadline = time.monotonic() + wait_sec + 900
             tail = []
             while time.monotonic() < deadline:
@@ -2873,40 +2958,17 @@ def run_brom_backup(
                 except queue.Empty:
                     if proc.poll() is not None:
                         break
-                    now = time.monotonic()
-                    if (
-                        boot_diag_seen
-                        and not autod_seen
-                        and not handshake_seen
-                        and reboot_info is None
-                        and reboot_deadline is not None
-                        and now <= reboot_deadline
-                        and (last_probe_ts is None or now - last_probe_ts >= 1.5)
-                    ):
-                        last_probe_ts = now
-                        reboot_info = trigger_online_reboot_once(
-                            webui_password=webui_password,
-                            webui_host=webui_host,
-                            openwrt_host=openwrt_host,
-                            auth_context=auth_context,
-                            adb_serial=adb_serial,
-                            tools_dir=tools_dir,
-                            webui_trigger_fn=trigger_zte_webui_reboot,
-                        )
+                    if not handshake_seen:
+                        gate.check_download(allow_gap=True)
                     continue
                 if item is None:
                     break
                 tail.append(item.strip())
                 if len(tail) > 25:
                     tail.pop(0)
-                if "Waiting for dl_diag" in item:
-                    autod_seen = True
-                if any(m in item for m in ("BSL_REP_VER:", "save dir is", "Read Part Done")):
+                if not handshake_seen and any(m in item for m in ("BSL_REP_VER:", "save dir is", "Read Part Done")):
+                    gate.check_download()
                     handshake_seen = True
-                if not boot_diag_seen and "Waiting for boot_diag" in item:
-                    boot_diag_seen = True
-                    if reboot_deadline is None:
-                        reboot_deadline = time.monotonic() + 90.0
                 if FATAL_SPD_RE.search(item) and "Waiting" not in item:
                     reason = _explain_libusb_error(item.strip(), launch_meta)
                     if "find port failed" in item:

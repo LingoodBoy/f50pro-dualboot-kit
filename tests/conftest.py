@@ -176,6 +176,7 @@ def _no_live_model_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     """Never probe a real stock WebUI before a mocked spd_dump; test_unsupported_models.py covers the real guard."""
     import brom_backup
 
+    monkeypatch.setattr(brom_backup, "_usb_port_snapshot", lambda: [("test-port", 0x1782, 0x4D00, "")])
     monkeypatch.setattr(brom_backup, "refuse_unsupported_model_before_spd_dump", lambda *_a, **_k: "MU3356")
 
 
