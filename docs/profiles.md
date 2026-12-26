@@ -32,7 +32,7 @@
 
 ---
 
-源码用户执行方案 2 或 3 前，请先按 README 配置发布方公钥 `F50PRO_PATCH_PUBKEY_HEX`。没有公钥时，可在下方命令的 `--execute` 前添加 `--skip-openwrt-updater`，跳过设备端更新器安装。
+当前源码版为方案 2 和 3 内置了官方更新公钥。旧版 v1.4.1 源码用户请按 README 设置 `F50PRO_PATCH_PUBKEY_HEX`。不需要设备端在线更新时，可在下方命令的 `--execute` 前添加 `--skip-openwrt-updater`。
 
 ### 配置 2：`2-dual-stock-openwrt`（原厂安卓 + OpenWrt）
 

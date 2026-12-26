@@ -21,7 +21,7 @@ This document defines the strict deterministic execution protocol for any AI cod
 - **`MU3353` (F50 Pro 焕新版) and `MU5353` (U30 Pro 焕新版) are never supported.** They use the Unisoc V610, do not run Android, and brick when `spd_dump` kicks them into download mode. Never start `spd_dump` next to one, never relax the model check, and never retry with other flashing tools.
 - If the kit stops with `the device model is unverified`, ask the human to read the model on the device label. The kit accepts only a model read over the USB cable from a device booted into Android; a model read over Wi-Fi or the LAN may belong to another device. The label is the only way on macOS and Termux, and when the device runs OpenWrt or Profile 3 Android, or is already in download mode. A changed WebUI address needs `--webui-host` (HTTP, not HTTPS). Pass `--confirm-mu3356` **only** after they confirm it says `MU3356`; never on your own judgement, and ask again for every command after a device may have been swapped.
 - If it stops with `more than one device it could catch`, have the human unplug every other ZTE / OpenWrt device. There is no flag to skip this.
-- Source checkouts need `F50PRO_PATCH_PUBKEY_HEX` (the Release `pubkey.usign` key) for `provision-openwrt` / `auto --execute`, or `--skip-openwrt-updater`.
+- This checkout pins the official Release `pubkey.usign` public key for OpenWrt provisioning. Older v1.4.1 source checkouts need `F50PRO_PATCH_PUBKEY_HEX` as documented in the README.
 - After a standalone `kit.py backup`, continue with `kit.py auto --reuse-backup` on the same `--work-dir`; `auto` without it refuses to back up into a non-empty directory.
 - If all partitions were written and verified but a later step failed, boot the device into OpenWrt (Profile 1: Android) and repeat the same `kit.py auto … --execute` with `--reuse-backup --resume`: it keeps the plan that was flashed and does not write the partitions again.
 
@@ -136,7 +136,7 @@ Confirm output reports `"status": "FLASH_AND_READBACK_VERIFIED"`. Every written 
 
 ### If Profile `2-dual-stock-openwrt` or `3-dual-full` (OpenWrt on `_{openwrt_slot}`):
 
-- OpenWrt in-device patch updater installation (`provision-openwrt`, as well as `auto` on Profiles `2` & `3`) requires a 64-hex Ed25519 publisher public key (`$env:F50PRO_PATCH_PUBKEY_HEX` or a key embedded in release builds). For keyless source-tree testing, explicitly pass `--skip-openwrt-updater`.
+- For `provision-openwrt` and `auto` on Profiles 2 and 3, keep the built-in Ed25519 publisher key unless you maintain your own signing keys. Source users can override it with `F50PRO_PATCH_PUBKEY_HEX` (64 hex characters). An empty or malformed override stops installation.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py provision-openwrt `
@@ -146,7 +146,7 @@ Confirm output reports `"status": "FLASH_AND_READBACK_VERIFIED"`. Every written 
   --generate-password `
   --out-dir build\device-session\build `
   --openclash   # include only if requested
-  # add --skip-openwrt-updater if running from a source checkout without F50PRO_PATCH_PUBKEY_HEX
+  # --skip-openwrt-updater omits in-device updates
 ```
 
 Confirm:

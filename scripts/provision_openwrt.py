@@ -1109,6 +1109,10 @@ def _check_remote_newer_core_version(ssh, base_version: str | None = None) -> st
     return None
 
 
+# Official Release pubkey.usign (raw Ed25519 public key). Never fetch trust material at install time.
+OPENWRT_RELEASE_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058"
+
+
 def _assert_openwrt_updater_pubkey_ready(patch_pubkey_hex: str | None = None) -> bytes:
     """Ensure publisher Ed25519 signing pubkey is available BEFORE mutating target flash or OpenWrt state."""
     if not any(getattr(f, "_f50_verified_mem_finder", False) for f in sys.meta_path):
@@ -1117,11 +1121,15 @@ def _assert_openwrt_updater_pubkey_ready(patch_pubkey_hex: str | None = None) ->
     pm_mod = sys.modules.get("_f50_shell_pm")
     if pm_mod is None:
         from gui import patch_manager as pm_mod  # type: ignore[no-redef]
-    pub_bytes = pm_mod.resolve_patch_signing_pubkey(patch_pubkey_hex)
+
+        pub_bytes = pm_mod.resolve_patch_signing_pubkey(patch_pubkey_hex, source_default=OPENWRT_RELEASE_PUBKEY_HEX)
+    else:
+        # The sealed GUI shell owns its trust policy, including older versions without source_default.
+        pub_bytes = pm_mod.resolve_patch_signing_pubkey(patch_pubkey_hex)
     if pub_bytes is None:
         raise RuntimeError(
             "未配置发布者 Ed25519 公钥（F50PRO_PATCH_PUBKEY_HEX / 内置构建公钥），拒绝安装缺少验签锚点的 OpenWrt 补丁更新器。"
-            "从源码运行时，请先按 docs/beginner-guide.md 步骤 A3 设置环境变量 F50PRO_PATCH_PUBKEY_HEX，"
+            "源码版请移除空的 F50PRO_PATCH_PUBKEY_HEX 或按 docs/beginner-guide.md 步骤 A3 指定公钥，"
             "或在命令后加 --skip-openwrt-updater（以后不能在 OpenWrt 后台在线更新）。设备还没有被写入。"
         )
     return pm_mod.ed25519_pubkey_to_usign(pub_bytes.hex())
@@ -1191,17 +1199,25 @@ def _register_modular_builtin_kmods(ssh) -> dict[str, list[str]]:
     return result
 
 
-def _verify_remote_modular_store_ubus(ssh) -> None:
-    """Verify `f50pro-addons store_status` responds cleanly with installed pubkey when unified store is present."""
-    ssh_run(
-        ssh,
-        'if ubus -S list f50pro-addons >/dev/null 2>&1; then '
-        "if ubus -v list f50pro-addons | grep -q 'store_status'; then "
-        "ubus call f50pro-addons store_status | /usr/bin/python3 -c "
-        "'import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"ok\") in (1, True) and d.get(\"pubkey_installed\") is True'; "
-        "fi; fi",
-        timeout=20,
+def _verify_remote_modular_store_ubus(ssh, *, required: bool = False) -> bool:
+    """Older images may lack the unified store. An observed store must return after rpcd restarts."""
+    wait = (
+        'i=0; while ! has_store && [ "$i" -lt 10 ]; do i=$((i+1)); sleep 1; done; '
+        if required else ""
     )
+    _, out, _ = ssh_run(
+        ssh,
+        "has_store() { ubus -v list f50pro-addons 2>/dev/null | grep -q 'store_status'; }; "
+        + wait + "if has_store; then "
+        "ubus call f50pro-addons store_status | /usr/bin/python3 -c "
+        "'import json,sys; d=json.load(sys.stdin); sys.exit(0 if isinstance(d, dict) and d.get(\"ok\") in (1, True) "
+        "and d.get(\"pubkey_installed\") is True else 1)' && echo store_verified; fi",
+        timeout=30 if required else 20,
+    )
+    verified = out.strip() == "store_verified"
+    if required and not verified:
+        raise RuntimeError("rpcd 重启后未能验证扩展商店 store_status。")
+    return verified
 
 
 def _ensure_modular_store_pubkey(
@@ -1273,7 +1289,7 @@ def _ensure_modular_store_pubkey(
                 timeout=15,
             )
             mut_done = True
-            _verify_remote_modular_store_ubus(ssh)
+            store_verified = _verify_remote_modular_store_ubus(ssh)
         except BaseException as exc:
             if not mut_done and not isinstance(exc, RuntimeError):
                 preserve_stage = True
@@ -1294,6 +1310,7 @@ def _ensure_modular_store_pubkey(
         return {
             "installed": False,
             "modular_store_pubkey_synced": True,
+            "store_verified": store_verified,
             "pubkey_installed": True,
             "usign_selftest": True,
             "luci_path": "admin/system/f50pro-addons",
@@ -1954,6 +1971,35 @@ def _reconnect_after_reboot(host: str, old_boot_id: str, **wait_kw: Any):
         if tries <= 0:
             raise TimeoutError("无法确认 OpenWrt 已重启，请检查设备状态。 / OpenWrt reboot not confirmed.")
         time.sleep(3)
+
+
+def _reconnect_for_updater_check(
+    host: str, wait_kw: dict[str, Any], pin: str | None, boot_id: str, before: dict[str, str],
+):
+    """A stage under /tmp belongs only to the original device and boot."""
+    if not pin or not boot_id:
+        raise RuntimeError("缺少 SSH 指纹或 boot_id，无法安全重连。")
+    print(
+        "SSH 已中断，正在重连原设备。通过 Wi-Fi 配置时，请重新连接这台设备的热点。"
+        "如已保存新密码，请查看本次工作目录中的 openwrt-credentials.json，不要公开该文件。",
+        file=sys.stderr, flush=True,
+    )
+    opts = dict(wait_kw, pinned_host_key=pin, timeout=90, auto_recover_broken_ncm_serial=False)
+    ssh = wait_for_openwrt_ssh(host, **opts)
+    try:
+        if _extract_ssh_host_key(ssh) != pin or _boot_id(ssh) != boot_id:
+            raise RuntimeError("SSH 指纹或 boot_id 已改变，设备可能已重启或更换。")
+        after = _probe_remote_identity_and_usb_mode(ssh)
+        if any(after.get(k) != before.get(k) for k in ("board_id", "host_hash", "linux_slot")):
+            raise RuntimeError("重连后设备身份或运行槽位发生变化。")
+        if opts["expected_plan"] is not None:
+            verify_openwrt_target_identity(
+                ssh, opts["expected_plan"], confirm_weak_identity=opts["confirm_weak_identity"],
+            )
+        return ssh
+    except BaseException:
+        ssh.close()
+        raise
 
 
 def _remove_remote_stage(ssh, stage_q: str) -> None:
@@ -2890,6 +2936,7 @@ def provision_openwrt(
         else:
             expected_ow_slot = runtime_ow_slot
         session_host_key = _extract_ssh_host_key(ssh) or session_host_key
+        setup_boot_id = _boot_id(ssh) if session_host_key and not skip_openwrt_updater else ""
         if session_host_key is not None and host_key_dir is not None:
             host_key_dir.mkdir(parents=True, exist_ok=True)
             write_json(host_key_dir / "openwrt-host-key.json", {"host": openwrt_host, "ssh_host_key_sha256": session_host_key})
@@ -3018,11 +3065,40 @@ def provision_openwrt(
                     if not _read_credentials(ct.with_suffix(".pending.json")).get("password"):
                         ct.with_suffix(".pending.json").unlink(missing_ok=True)
             if not skip_openwrt_updater:
-                if modular_info["is_modular"]:
-                    _verify_remote_modular_store_ubus(ssh)
-                else:
-                    _verify_remote_openwrt_updater_ubus(ssh)
+                def verify(session):
+                    if modular_info["is_modular"]:
+                        _verify_remote_modular_store_ubus(session, required=bool(updater_res.get("store_verified")))
+                    else:
+                        _verify_remote_openwrt_updater_ubus(session)
+
+                try:
+                    verify(ssh)
+                except Exception as exc:
+                    if not _is_ssh_transport_drop(exc):
+                        raise
+                    # wifi reload may strand the old transport. Only retry the read-only check.
+                    rb_preserve = True
+                    ssh.close()
+                    ssh = _reconnect_for_updater_check(
+                        openwrt_host, wait_kw, session_host_key, setup_boot_id, remote_pre,
+                    )
+                    try:
+                        verify(ssh)
+                    except RuntimeError:
+                        # A remote non-zero exit on the verified session still requires rollback.
+                        rb_preserve = False
+                        raise
+                    rb_preserve = False
+                    sftp = None
         except BaseException as outer_exc:
+            if rb_preserve:
+                if isinstance(outer_exc, Exception):
+                    stage = updater_rb_ctx.get("stage_remote", "")
+                    raise RuntimeError(
+                        f"OpenWrt 验收时 SSH 中断，未能安全完成复查，已停止。未回滚或清理原设备上的临时目录"
+                        f" {stage}，请勿重刷。{outer_exc}"
+                    ) from outer_exc
+                raise
             if not outer_cmd_done and not outer_remote_exited:
                 rb_preserve = True
                 raise
@@ -3064,6 +3140,8 @@ def provision_openwrt(
 
         oc_res = None
         if include_openclash:
+            if sftp is None:
+                sftp = open_remote_fs(ssh)
             oc_res = _install_openclash_offline(ssh, sftp, cache_dir=cache_dir, tools_dir=tools_dir)
 
         cred_path: str | None = None

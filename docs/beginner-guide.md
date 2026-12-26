@@ -150,7 +150,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ### 方法 A：稳妥三步走（强烈推荐零基础小白）
 
 #### 步骤 A1：全量只读备份原厂闪存（约 2～5 分钟）
-把下面命令里的 `<你的WebUI密码>` 替换成你登录 `192.168.0.1:8080` 的密码（保留英文双引号）：
+运行下面的命令后，在隐藏输入提示中填写这台设备的原厂后台登录密码。不要把密码写进命令或问题报告。
 
 ```powershell
 .\.venv\Scripts\python.exe -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .\.venv\Scripts\python.exe scripts\kit.py backup `
@@ -160,7 +160,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ```
 
 - **期间发生了什么**：脚本会调用原厂 WebUI 接口自动重启设备进入 `SPRD4:AutoD` 模式，并读取全部原厂分区到 `build\my-f50pro\backup\`，然后自动重启回原系统。
-- **未填写原厂后台密码时**，在隐藏输入提示处直接按回车。若需要手动进入下载模式，请先核实机身标签为 MU3356，并确认启动槽完整。
+- **未填写原厂后台密码时**，在隐藏输入提示处直接按回车。若程序提示手动重启，请先核实机身标签为 MU3356、系统可正常启动且只接着这一台设备，再从设备后台重启一次。保持 USB 连接，不要拔插或恢复出厂设置。
 - **成功标志**：输出 JSON 显示 **`"checks_passed": true`**。
 - **⚠️ 重要动作**：备份完成后，把 `D:\f50pro-kit\f50pro-dualboot-kit\build\my-f50pro\backup` 整个文件夹**复制一份存到 D 盘其他位置或网盘**作为保底备份！
 
@@ -183,13 +183,15 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 - 也可以打开 `build\my-f50pro\build\flash_plan.json` 看一眼写入清单，确认被禁止分区（`FORBIDDEN_PARTITIONS`）写入数为 0。
 
 #### 步骤 A3：正式开始刷机与自动配网（加 `--execute`）
-**方案 2 和方案 3 要先设置发布者公钥**：OpenWrt 后台的在线更新靠它核对更新包，图形版已内置，命令行版要自己设置一次（只对当前 PowerShell 窗口有效，关掉窗口要重新设置）：
+**当前源码版和正式图形版已内置官方更新公钥**，方案 2 和 3 可直接使用。源码版如设置过空值，请在 PowerShell 执行 `Remove-Item Env:F50PRO_PATCH_PUBKEY_HEX -ErrorAction SilentlyContinue` 来恢复默认值。
+
+**仅使用旧版 v1.4.1 源码时**，请先对照正式发布包里的 `pubkey.usign` 核对公钥，再在当前 PowerShell 窗口设置：
 
 ```powershell
 $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058"
 ```
 
-*(没有设置会提示「未配置发布者 Ed25519 公钥」并在写入设备前停下。不需要在线更新的，可以不设置，改在命令后加 `--skip-openwrt-updater`。macOS / Linux 用 `export F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058`。)*
+旧版 macOS / Linux 使用 `export F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058`。使用 `sudo` 时要把变量传给运行 `kit.py` 的进程。不需要设备端在线更新时，可加 `--skip-openwrt-updater`。
 
 确认预览没问题后，执行正式刷入命令。**注意这里强烈建议加上 `--wifi-password` 和 `--generate-password`**，自己定好 OpenWrt 的 Wi-Fi 密码并随机生成安全的管理员 root 密码：
 
@@ -331,9 +333,9 @@ $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25
    - macOS 占用 USB 刷机口必须有管理员权限，所以 `backup`、`flash`、`auto --execute` 要**整条命令用 `sudo` 运行**（会提示输入 Mac 开机密码）。不要只加 `--spd-mode sudo`：那样读回的文件归 `root` 所有，后面会报 `Errno 13: Permission denied`。
    - Mac 读不到 USB 线那头的型号，请先看机身标签，**确认写的是 `MU3356`** 才能加 `--confirm-mu3356`；`MU3353` / `MU5353`（焕新版）一进刷机模式就变砖。例：
      ```bash
-     sudo F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058 \
-       .venv/bin/python -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .venv/bin/python scripts/kit.py auto --profile 3-dual-full --work-dir build/my-f50pro --confirm-mu3356 --secrets-stdin --generate-password --execute
+     sudo .venv/bin/python scripts/kit.py backup --output-dir build/my-f50pro/backup --authorize-device-reboot --confirm-mu3356
      ```
+   - 当前版本在交互式终端会单独提示输入设备后台密码。请先确认可访问接在 USB 上的这台设备的原厂后台。Mac 需要时可连它的原厂 Wi-Fi 来访问后台，仍须核对机身标签。后续计划和刷写见 [macOS 分步说明](multi-platform-host.md)。
 
 3. **安卓手机 / 平板 OTG（Termux）**：
    - 请务必从 **F-Droid** 安装 `Termux` 和 `Termux:API`（勿用 Google Play 旧版）。

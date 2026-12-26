@@ -1957,6 +1957,22 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "去核对并验证原厂密码",
         }
 
+    if not written and usb_port_failed and any(token in low for token in (
+        "no reboot command was sent: stock webui model_name=mu3356", "未提供原厂后台密码", "未确认自动重启",
+    )):
+        return {
+            "code": "BROM_HANDSHAKE_FAILED",
+            "title": "未确认设备重启，未等到下载端口",
+            "cause": "检测到后台或输入设备型号后，仍需单独触发重启才能开始备份。",
+            "steps": [
+                "确认机身标签为 MU3356，电脑上只连接这一台设备。通过网络读到的型号不能代替标签。",
+                "检查这台设备的原厂后台地址和登录密码。Mac 上可连设备的 Wi-Fi 访问后台。",
+                "仅在备份程序提示手动重启时，从设备后台重启一次。保持 USB 连接，不要恢复出厂设置。",
+            ],
+            "fix_action": "focus_webui_password",
+            "fix_label": "检查后台地址和密码",
+        }
+
     if (
         "stock webui unreachable" in low
         or "invalid webui host" in low
@@ -2147,6 +2163,8 @@ def sanitize_diagnostic_text(
     # the end of the string, not the end of the line, bounds a free-form error.
     def scrub_line(text: str) -> str:
         return re.sub(
+            # The quote closes a field label in this validation message. Any trailing value must still be masked.
+            r"(?!(?<=“)(?:密码|口令)[:：]”也?不能为空[。！!]?(?=[\r\n]|$))"
             r"((?<![A-Za-z0-9])(?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|密码|口令)[\"'”]?"
             r"[^\S\r\n]*[:：=][^\S\r\n]*|--(?:webui|wifi|root)-password[^\S\r\n]+)"
             # Logs may contain smart quotes, escaped delimiters or a truncated

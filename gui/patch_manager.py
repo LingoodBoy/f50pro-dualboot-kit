@@ -55,7 +55,7 @@ def _load_build_embedded_pubkey_meta() -> tuple[str, bool]:
         return "", False
 
 
-def resolve_patch_signing_pubkey(pubkey_hex: str | None = None) -> bytes | None:
+def resolve_patch_signing_pubkey(pubkey_hex: str | None = None, *, source_default: str = "") -> bytes | None:
     """Resolve 32-byte Ed25519 public key. Frozen builds lock strictly to the build-time embedded key."""
     mod_embedded = (PATCH_SIGNING_PUBLIC_KEY_HEX or "").strip()
     build_embedded, frozen_flag = _load_build_embedded_pubkey_meta()
@@ -88,7 +88,7 @@ def resolve_patch_signing_pubkey(pubkey_hex: str | None = None) -> bytes | None:
             raise ValueError("Invalid embedded Ed25519 public key hex")
         return bytes.fromhex(embedded)
 
-    env_val = os.environ.get("F50PRO_PATCH_PUBKEY_HEX", "").strip()
+    env_val = os.environ.get("F50PRO_PATCH_PUBKEY_HEX", source_default).strip()
     if not env_val:
         return None
     if not _HEX64_RE.match(env_val):

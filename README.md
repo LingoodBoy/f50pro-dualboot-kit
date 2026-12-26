@@ -156,7 +156,7 @@ This creates `.venv`, installs `paramiko`, `pyserial`, and `pytest`, downloads &
 
 > Windows PowerShell: use `.\.venv\Scripts\python.exe` and end continued lines with a backtick `` ` `` instead of `\`.
 >
-> **Source checkout prerequisite:** `provision-openwrt` and `auto --execute` install the signed in-device patch updater and need the publisher key, which only the GUI build embeds. Set `F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058` (the same key as `pubkey.usign` in the Release; compare before use), or pass `--skip-openwrt-updater` to go without in-device updates.
+> **OpenWrt updates** use the official publisher key included in this checkout. For v1.4.1 source checkouts, set `F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058` after comparing it with the Release `pubkey.usign`. The current CLI still accepts an explicit publisher key. An empty or malformed override stops installation. Use `--skip-openwrt-updater` to omit in-device updates.
 >
 > **`the device model is unverified`:** the kit will not start `spd_dump` unless the stock WebUI reports `MU3356` over the USB cable, because MU3353 / MU5353 brick on entering download mode. It cannot be read when the device is off, already in download mode, running OpenWrt, or running Profile 3 Android (its USB network is off by default), nor from macOS (no RNDIS driver) or Termux. A model read over Wi-Fi, the LAN or HTTPS does not count, because it may belong to another device. If the WebUI address was changed, pass `--webui-host`. Otherwise read the model on the device label. Only if it says `MU3356`, rerun with `--confirm-mu3356`; every command needs its own confirmation.
 >

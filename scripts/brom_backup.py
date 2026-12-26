@@ -1598,7 +1598,7 @@ class _DownloadGate:
             raise UnsupportedDeviceModel("等待下载期间 USB 端口或设备发生变化，已停止。请重新核对 MU3356。")
         return device
 
-    def wait(self, mode: str, wait_sec: int, reboot_timeout: float = 90.0) -> None:
+    def wait(self, mode: str, wait_sec: int, reboot_timeout: float = 90.0, *, backup: bool = False) -> None:
         # Non-root Termux passes a single authorized fd, with both kick and discovery disabled.
         self.fd_only = mode == "termux-usb"
         if self.fd_only:
@@ -1606,6 +1606,7 @@ class _DownloadGate:
         start = time.monotonic()
         next_probe = start
         self.reboot_info = None
+        manual_prompted = False
         print("等待原 USB 端口进入下载模式，请勿拔插或接入其他设备。", file=sys.stderr, flush=True)
         while True:
             device = self._current()
@@ -1619,7 +1620,20 @@ class _DownloadGate:
                 return
             now = time.monotonic()
             if now >= start + wait_sec:
-                raise TimeoutError("find port failed: 原 USB 端口未在规定时间内进入下载模式，未启动 spd_dump。")
+                if self.reboot_info:
+                    detail = "已请求重启，请确认设备是否重启及 USB 数据连接是否稳定。"
+                elif not self.trigger_args.get("webui_password"):
+                    detail = "未提供原厂后台密码，也未确认其他方式触发重启。请按教程步骤 A1 检查重启方式。"
+                else:
+                    detail = "未确认自动重启。请检查这台设备的原厂后台能否登录，地址改过时请指定 --webui-host。"
+                raise TimeoutError("find port failed: 原 USB 端口未在规定时间内进入下载模式，未启动 spd_dump。" + detail)
+            if (backup and device and device[1] == 0x19D2 and not manual_prompted and not self.reboot_info
+                    and not self.trigger_args.get("webui_password") and now >= start + reboot_timeout):
+                # Keep the full automatic window for slow ADB starts. No blocking probes during manual restart.
+                manual_prompted = True
+                print("未提供原厂后台密码。仅当标签是 MU3356 且系统可正常启动时，"
+                      "请保持 USB 连接，现在从这台设备的后台手动重启一次。不要拔插或恢复出厂设置。",
+                      file=sys.stderr, flush=True)
             if (device and self.trigger_args and self.reboot_info is None
                     and next_probe <= now < start + reboot_timeout):
                 self.reboot_info = trigger_online_reboot_once(
@@ -2957,10 +2971,12 @@ def run_brom_backup(
     for attempt in range(1, 5):
         if attempt > 1:
             refuse_unsupported_model_before_spd_dump(webui_host, checked_before=True)
+        # A wait or login failure must leave an empty backup directory usable on retry.
+        gate.wait(launch_meta.get("mode", "direct"), wait_sec, backup=True)
+        reboot_info = gate.reboot_info or reboot_info
         log_fh = _open_tool_log(log_path, "w" if attempt == 1 else "a")
         try:
-            gate.wait(launch_meta.get("mode", "direct"), wait_sec)
-            reboot_info = gate.reboot_info or reboot_info
+            gate.check_download()
             proc = subprocess.Popen(
                 cmd,
                 cwd=output_dir,

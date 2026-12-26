@@ -1273,6 +1273,18 @@ def main(argv: list[str] | None = None) -> int:
             out = verify_backup_dir(odir, require_complete_table=True, require_existing_manifest=True)
         else:
             assert_preflight_ready(operation="backup", tools_dir=args.tools_dir)
+            if (args.authorize_device_reboot and args.confirm_mu3356 and args.webui_password is None
+                    and not args.secrets_stdin and detect_host_platform() == "macos"
+                    and sys.stdin is not None and sys.stdin.isatty()):
+                import getpass
+                import warnings
+
+                # Never let getpass fall back to echoing the password on the terminal.
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    args.webui_password = getpass.getpass(
+                        "仅在已连接这台 MU3356 的原厂后台时输入后台密码以自动重启，其他情况按回车跳过："
+                    )
             out = run_brom_backup(
                 odir,
                 tools_dir=args.tools_dir,
