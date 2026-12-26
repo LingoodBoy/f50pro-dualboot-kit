@@ -1221,6 +1221,10 @@ def provision_android(
         )
         _su(adb_exe, "ln -sf /data/adb/magisk/magisk /data/adb/magisk/resetprop", serial=serial)
 
+        # The boot timer grants another pause window only on actual progress.
+        # /dev is volatile, so a previous boot cannot renew this one.
+        if dual_boot:
+            _su(adb_exe, "echo packages > /dev/.f50pro-provision-step", serial=serial)
         # 2. Install Magisk manager & UFI-TOOLS APKs
         pkgs_dir = tools_dir / "android-pkgs"
         _adb(adb_exe, ["install", "-r", str(pkgs_dir / "Magisk-canary-28103.apk")], serial=serial, timeout=120)
@@ -1241,6 +1245,8 @@ def provision_android(
                 serial=serial,
             )
 
+        if dual_boot:
+            _su(adb_exe, "echo services > /dev/.f50pro-provision-step", serial=serial)
         # 4. Deploy service.d boot automation, daemon, and hardened zero-backdoor ttyd login script
         scr_dir = ASSETS_DIR / "android-scripts"
         s90 = read_verified_asset_bytes(scr_dir / "90-ufi-tools.sh").decode("utf-8").replace("\r\n", "\n")
@@ -1325,6 +1331,7 @@ def provision_android(
 
         trial_rearm_res: dict[str, Any] | None = None
         if dual_boot and trial_bcab is not None:
+            _su(adb_exe, "echo trial > /dev/.f50pro-provision-step", serial=serial)
             # Re-arm the identical Android trial BCAB (tries=3, OpenWrt successful=1) so the cold-boot re-test below
             # still has U-Boot hardware fallback to OpenWrt even though this first boot consumed trial tries.
             trial_rearm_res = _android_write_bcab_verified(

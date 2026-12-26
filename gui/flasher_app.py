@@ -187,7 +187,7 @@ def _format_super_slot_note(super_slots: dict[str, Any] | None, android_slot: st
     if not isinstance(super_slots, dict) or not super_slots.get("present"):
         return ""
     if not super_slots.get("lp_parsed"):
-        return "\n• ℹ️ super 动态分区：备份中的 super 未能解析为 liblp 元数据，已跳过空槽位检测。"
+        return "\n• ⛔ super 动态分区：备份中的 super 未能解析为 liblp 元数据，无法确认安卓槽可启动，已禁止构建或刷写。"
     slots = super_slots.get("slots") or {}
     parts: list[str] = []
     for s in ("a", "b"):
@@ -2108,7 +2108,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             checks = [
                 ("admin", "管理员权限"),
                 ("path", "目录路径字符兼容性"),
-                ("disk", "磁盘剩余空间 (需 >= 15 GB)"),
+                ("disk", "磁盘剩余空间 (需 >= 15 GiB)"),
                 ("kit", "刷机脚本与受保护工具包"),
                 ("driver", "展锐 WinUSB 驱动 (1782:4D00 & 4D03)"),
                 ("adbkey", "本机 ADB RSA 密钥 (adbkey.pub)"),
@@ -2376,12 +2376,12 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             for key, _label in FAULT_SCENARIOS:
                 self.fault_frames[key] = tk.Frame(self.fault_detail_container, bg=PALETTE["card"])
 
-            # 1. USB bootloop -> backup-less boot slot rescue
+            # 1. USB bootloop -> backup-bound boot slot rescue
             f1 = self.fault_frames["usb_bootloop"]
             self._fault_desc(
                 f1,
                 "适用：刷机后或切换系统后设备反复重启、电脑上 USB 设备不停地出现又消失。\n"
-                "无需原厂备份或 flash_plan.json，不重刷 system / boot / rootfs 和用户数据，只改 misc+2048 共 32 字节的启动控制块。\n"
+                "只读检测无需备份。执行修复必须有本机完整备份（工作目录下的 backup），只改 misc+2048 共 32 字节的启动控制块。\n"
                 "步骤：① 只读检测 —— 设备会在下一次重启经过下载口时被自动抓住，读取分区头和本机身份分区来判断 _a / _b 哪个能启动；"
                 "② 从列表中选择标记为「有效」的槽位再执行修复（空槽/不可启动的槽位无法选择）。",
             )
@@ -2750,7 +2750,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self.wifi_pw_entry.configure(state="disabled" if self.auto_wifi_pw_var.get() else "normal")
 
         def _choose_session_dir(self) -> None:
-            chosen = filedialog.askdirectory(initialdir=str(self.workspace_dir), title="选择备份与工作目录（建议纯英文路径且预留 >= 15 GB）")
+            chosen = filedialog.askdirectory(initialdir=str(self.workspace_dir), title="选择备份与工作目录（建议纯英文路径且预留 >= 15 GiB）")
             if chosen:
                 chosen_p = Path(chosen)
                 if _has_reparse_in_ancestry(chosen_p):
@@ -2904,7 +2904,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 fg=PALETTE["ok_fg"] if path_ok else PALETTE["err_fg"],
             )
             self.env_labels["disk"].configure(
-                text=f"{'通过' if disk['ok'] else '空间不足'}：当前剩余 {disk['free_gb']} GB",
+                text=f"{'通过' if disk['ok'] else '空间不足'}：当前剩余 {disk['free_gb']} GiB",
                 fg=PALETTE["ok_fg"] if disk["ok"] else PALETTE["err_fg"],
             )
             self.env_labels["kit"].configure(
@@ -3365,7 +3365,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
 
                 disk = check_disk_space(cfg["session_dir"])
                 if not disk["ok"]:
-                    raise RuntimeError(f"磁盘剩余空间不足：仅剩 {disk['free_gb']} GB，至少需要 15 GB。")
+                    raise RuntimeError(f"磁盘剩余空间不足：仅剩 {disk['free_gb']} GiB，至少需要 15 GiB。")
 
                 pm = _verifier_pm()
                 kit_root = cfg["kit_root"]
@@ -4822,7 +4822,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 f"• 仅修改 misc+2048 共 32 字节，不动任何系统分区与用户数据\n"
                 f"• 检测摘要 (preview_sha256)：{preview_sha[:16]}...\n"
                 f"• 控制块摘要 (bcab_sha256)：{bcab_sha[:16]}...\n\n"
-                f"执行时会在同一下载口会话内重新检测槽位、核对写前 misc 状态，写入后读回校验通过才发送重启。\n"
+                f"先校验本机完整备份和分区表，再重新检测槽位、核对写前 misc 状态。写入后读回校验通过才发送重启。\n"
                 f"期间窗口将锁定，切勿拔线。确认执行吗？",
                 icon="warning",
             )

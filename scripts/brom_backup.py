@@ -1495,7 +1495,7 @@ def spd_candidate_usb_devices() -> list[tuple[int, int]] | None:
     return [d for d in devices if _is_spd_candidate(*d)]
 
 
-def _windows_usb_location(instance: str) -> str:
+def _windows_usb_location(instance: str) -> tuple[str, str]:
     """Physical controller/hub/port chain, independent of the current USB driver and product ID."""
     import ctypes
 
@@ -1508,7 +1508,19 @@ def _windows_usb_location(instance: str) -> str:
     # CM_DRP_LOCATION_PATHS (REG_MULTI_SZ). The first path is the full bus-specific location.
     if cfg.CM_Get_DevNode_Registry_PropertyW(node, 0x24, None, buf, ctypes.byref(size), 0):
         raise OSError("Cannot read USB location paths")
-    return buf.value.upper()
+    # An instance ID can be reused after replugging into the same port. Bind
+    # it to DEVPKEY_Device_LastArrivalDate (FILETIME, devpkey.h) as well.
+    import uuid
+
+    key = ctypes.create_string_buffer(uuid.UUID("83da6326-97a6-4088-9453-a1923f573b29").bytes_le
+                                      + (102).to_bytes(4, "little"), 20)
+    stamp = ctypes.c_uint64()
+    kind = ctypes.c_ulong()
+    size = ctypes.c_ulong(ctypes.sizeof(stamp))
+    rc = cfg.CM_Get_DevNode_PropertyW(node, key, ctypes.byref(kind), ctypes.byref(stamp), ctypes.byref(size), 0)
+    if rc or kind.value != 0x10 or size.value != 8 or not stamp.value:
+        raise OSError("Cannot verify USB arrival time")
+    return buf.value.upper(), f"{instance.upper()}:{stamp.value}"
 
 
 # Physical port, VID, PID, OS instance. Never log these values or persist them in a plan.
@@ -1525,7 +1537,8 @@ def _usb_port_snapshot() -> list[_UsbTarget] | None:
                 if m:
                     vid, pid = int(m[1], 16), int(m[2], 16)
                     if _is_spd_candidate(vid, pid):
-                        found.append((_windows_usb_location(instance), vid, pid, instance.upper()))
+                        port, arrival = _windows_usb_location(instance)
+                        found.append((port, vid, pid, arrival))
         elif plat == "macos":
             result = subprocess.run(["ioreg", "-r", "-c", "IOUSBHostDevice", "-a"],
                                     capture_output=True, timeout=3, check=True)
@@ -1561,6 +1574,7 @@ class _DownloadGate:
     def __init__(self, **trigger_args: Any):
         self.initial = _usb_port_snapshot()
         self.download: _UsbTarget | None = None
+        self.disconnected = False
         self.trigger_args = trigger_args
         self.reboot_info: dict[str, Any] | None = None
         self.fd_only = False
@@ -1572,13 +1586,15 @@ class _DownloadGate:
         if len(now) > 1:
             raise UnsupportedDeviceModel(SEVERAL_USB_DEVICES_MSG)
         if not now:
+            self.disconnected = True
             return None
         device = now[0]
         original = self.initial[0]
         # A reboot may change the USB product, but must not silently replace
         # an instance in the same mode, even on the original physical port.
         same_mode = device[1:3] == original[1:3]
-        if device[0] != original[0] or ((same_mode or device[1] != 0x1782) and device != original):
+        if (device[0] != original[0] or (same_mode and self.disconnected)
+                or ((same_mode or device[1] != 0x1782) and device != original)):
             raise UnsupportedDeviceModel("等待下载期间 USB 端口或设备发生变化，已停止。请重新核对 MU3356。")
         return device
 
@@ -1594,8 +1610,12 @@ class _DownloadGate:
         while True:
             device = self._current()
             if device and device[1] == 0x1782:
+                if self.download is not None and device != self.download:
+                    raise UnsupportedDeviceModel("重试时下载设备已变化，请重新核对 MU3356。")
                 self.download = device
-                self.check_download()
+                self.disconnected = False
+                if self._current() != device:
+                    raise UnsupportedDeviceModel("启动前下载端口发生变化，已停止。")
                 return
             now = time.monotonic()
             if now >= start + wait_sec:
@@ -1612,10 +1632,14 @@ class _DownloadGate:
         if self.fd_only:
             return
         device = self._current()
-        if not device and allow_gap:
-            return
-        if (not device or device[1] != 0x1782 or not self.download
-                or (device[2] == self.download[2] and device != self.download)):
+        # Only the native boot_diag -> dl_diag transition may re-enumerate.
+        if self.download and self.download[2] == 0x4D03:
+            if not device and allow_gap:
+                return
+            if device and device[1:3] == (0x1782, 0x4D00):
+                self.download = device
+                self.disconnected = False
+        if not device or self.disconnected or device != self.download:
             raise UnsupportedDeviceModel("原 USB 下载端口已断开或设备已改变，已停止。")
 
 
@@ -1843,6 +1867,19 @@ def _parse_sha256sums(sums_path: Path) -> dict[str, str]:
         seen.add(name.casefold())
         expected[name] = m.group(1).lower()
     return expected
+
+
+def _require_backup_space(output_dir: Path) -> None:
+    # Same budget as the GUI and setup guide: full dump plus derived images.
+    probe = output_dir.absolute()
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        free = shutil.disk_usage(probe).free
+    except OSError as exc:
+        raise RuntimeError("无法查询备份盘剩余空间，已停止备份。") from exc
+    if free < 15 << 30:
+        raise RuntimeError(f"备份盘剩余空间不足 15 GiB（可用 {free / (1 << 30):.3f} GiB），已停止备份。")
 
 
 def _ensure_clean_backup_dir(output_dir: Path) -> None:
@@ -2254,7 +2291,7 @@ def _sanitize_operational_log_line(line: str) -> str:
     out = re.sub(r"(/(?:Users|home)/)[^/\s\"']+", r"\1<USER>", out)
     # An unquoted password can contain spaces and punctuation. Never consume the next diagnostic line.
     out = re.sub(
-        r"((?<![A-Za-z0-9])(?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key)"
+        r"((?<![A-Za-z0-9])(?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|密码|口令)[\"'”]?"
         r"[^\S\r\n]*[:：=][^\S\r\n]*|--(?:webui|wifi|root)-password[^\S\r\n]+)"
         r"[^\r\n]+",
         r"\1<REDACTED>", out, flags=re.I,
@@ -2803,6 +2840,7 @@ def run_brom_backup_session(
         )
     for folder in (output_dir, flash_run_dir):  # the second one is only named to spd_dump after the whole backup
         _refuse_unencodable_path(folder)
+    _require_backup_space(output_dir)
     _ensure_clean_backup_dir(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     flash_run_dir.mkdir(parents=True, exist_ok=True)
@@ -2885,6 +2923,7 @@ def run_brom_backup(
             "pass authorize_device_reboot=True / --authorize-device-reboot (or --verify-only for offline check)."
         )
     _refuse_unencodable_path(output_dir)
+    _require_backup_space(output_dir)
     if unfinished_partitions(output_dir.parent / "build" / "flash-run"):
         raise RuntimeError("上次写入没有完成，普通备份会自动重启。请先在原工作目录核查并补写完整。")
     gate = _DownloadGate(webui_password=webui_password, webui_host=webui_host,

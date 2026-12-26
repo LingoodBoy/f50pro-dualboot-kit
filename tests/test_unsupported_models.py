@@ -176,8 +176,8 @@ def test_usb_device_list_has_devices_not_interfaces(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(bb, "detect_host_platform", lambda: "win64")
     monkeypatch.setattr(bb, "_present_usb_pnp_ids", lambda: ids)
     assert listed() == [stock]
-    monkeypatch.setattr(bb, "_windows_usb_location", lambda _instance: "hub-port")
-    assert _real_snapshot() == [("hub-port", *stock, ids[0].upper())]
+    monkeypatch.setattr(bb, "_windows_usb_location", lambda instance: ("hub-port", instance.upper() + ":42"))
+    assert _real_snapshot() == [("hub-port", *stock, ids[0].upper() + ":42")]
     for vid, pid in ((0x19D2, 0x1405), (0x1D6B, 0x0104), (0x1782, 0x4D00)):
         monkeypatch.setattr(bb, "_present_usb_pnp_ids", lambda: [*ids, rf"USB\VID_{vid:04X}&PID_{pid:04X}\x"])  # noqa: B023
         assert listed() == [stock, (vid, pid)]
@@ -816,3 +816,61 @@ def test_replaced_download_instance_never_gets_kicked(tmp_path, monkeypatch, sta
     monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
     with pytest.raises(bb.UnsupportedDeviceModel):
         bb.SpdSession(tmp_path / "fake", tmp_path / "w", popen_factory=_no_spawn)
+
+
+@pytest.mark.parametrize("start", [(0x1782, 0x4D00), (0x19D2, 0x0246)])
+def test_observed_unplug_invalidates_identical_usb_instance(monkeypatch, tmp_path, start):
+    original = ("port", *start, "same-id")
+    snapshots = iter([[original], [], [original], [("port", 0x1782, 0x4D00, "other")]])
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        bb.SpdSession(tmp_path / "fake", tmp_path / "w", popen_factory=_no_spawn)
+
+
+def test_same_port_reboot_to_download_still_works_and_binds_final_instance(monkeypatch):
+    stock = ("port", 0x19D2, 0x0246, "os")
+    boot = ("port", 0x1782, 0x4D03, "boot")
+    dl = ("port", 0x1782, 0x4D00, "download")
+    snapshots = iter([[stock], [stock], [], [boot], [boot], [], [dl], [dl], [("port", *dl[1:3], "new")]])
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
+    monkeypatch.setattr(bb, "trigger_online_reboot_once", lambda **kw: {"method": "mock"})
+    gate = bb._DownloadGate(webui_host="auto")
+    gate.wait("direct", 2)
+    gate.check_download(allow_gap=True)
+    gate.check_download(allow_gap=True)
+    gate.check_download()
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        gate.check_download()
+
+
+def test_windows_replug_same_pnp_id_gets_distinct_arrival_stamp(monkeypatch):
+    import ctypes
+    import uuid
+
+    class Cfg:
+        stamp = 101
+        def CM_Locate_DevNodeW(self, node, instance, flags):
+            return 0
+
+        def CM_Get_DevNode_Registry_PropertyW(self, node, prop, typ, buf, size, flags):
+            buf.value = "USBROOT(0)#USB(5)"
+            return 0
+
+        def CM_Get_DevNode_PropertyW(self, node, key, kind, stamp, size, flags):
+            assert bytes(key)[:16] == uuid.UUID("83da6326-97a6-4088-9453-a1923f573b29").bytes_le
+            assert int.from_bytes(bytes(key)[16:], "little") == 102
+            ctypes.cast(kind, ctypes.POINTER(ctypes.c_ulong))[0] = 0x10
+            ctypes.cast(stamp, ctypes.POINTER(ctypes.c_uint64))[0] = self.stamp
+            return 0
+
+    cfg = Cfg()
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name: cfg, raising=False)
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "win64")
+    monkeypatch.setattr(bb, "_present_usb_pnp_ids", lambda: [r"USB\VID_1782&PID_4D00\TEST"])
+    first = _real_snapshot()
+    cfg.stamp += 1
+    next_device = _real_snapshot()
+    assert first and next_device and first[0][:3] == next_device[0][:3]
+    assert first[0][3] != next_device[0][3]
+    cfg.stamp = 0
+    assert _real_snapshot() is None

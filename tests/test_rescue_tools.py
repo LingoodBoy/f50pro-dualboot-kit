@@ -1,4 +1,4 @@
-"""Offline fault-injection tests for backup-less boot-slot rescue (rescue_tools) and the kit.py rescue / reconcile CLI."""
+"""Offline fault-injection tests for backup-bound boot-slot rescue (rescue_tools) and the kit.py rescue / reconcile CLI."""
 from __future__ import annotations
 
 import json
@@ -70,11 +70,11 @@ def _with_byte(bcab: bytes, idx: int, val: int) -> bytes:
 
 
 def _table() -> dict[str, int]:
-    t = {p: 4 * MIB for p in sorted(set(CORE_PARTITIONS) | set(rt.RESCUE_REQUIRED_PARTITIONS))}
-    t["super"] = 64 * MIB
+    t = {p: MIB for p in sorted(set(CORE_PARTITIONS) | set(rt.RESCUE_REQUIRED_PARTITIONS))}
+    t["super"] = 13 * MIB
     t["misc"] = MIB
     t["userdata"] = 0
-    t.update(ztecfg=8192, persist=8192)  # the unit identity every rescue is bound to
+    t.update(ztecfg=MIB, persist=MIB)  # the unit identity every rescue is bound to
     return t
 
 
@@ -178,7 +178,28 @@ class FakeSess:
                 self.on_reset_written()
 
 
+def _seed_verified_backup(dev: FakeDevice, folder: Path) -> None:
+    from brom_backup import verify_backup_dir
+
+    folder.mkdir(parents=True)
+    rows = []
+    for part, size in dev.table.items():
+        rows.append(f'<Partition id="{part}" size="{size or 0xffffffff}"/>')
+        if size:
+            # Model an earlier, good backup even when live misc is damaged.
+            data = _misc(FACTORY_B_LOOP_BCAB) if part == "misc" else dev.images.get(part, b"")
+            with (folder / part).open("wb") as f:
+                f.write(data)
+                f.truncate(size)
+    (folder / "splloader").write_bytes(bytes(4096))
+    (folder / "partition_list.xml").write_text("<Partitions>" + "".join(rows) + "</Partitions>", encoding="utf8")
+    verify_backup_dir(folder, require_complete_table=True)
+
+
 def _preview(dev: FakeDevice, work: Path, *, target: str = "auto", mode: str = "auto") -> tuple[dict[str, Any], FakeSess]:
+    backup = (work.parent if work.name == "build" else work) / "backup"
+    if not backup.exists():
+        _seed_verified_backup(dev, backup)
     sess = FakeSess(dev)
     return rt.execute_rescue_slot(work, target=target, mode=mode, active_session=sess), sess
 
@@ -1012,3 +1033,29 @@ def test_unlocking_compares_the_digest_only_after_it_holds_the_lock(tmp_path: Pa
     with pytest.raises(ValueError, match="mismatch"):
         rt.reconcile_workspace_state(tmp_path, clear_locks=True, expected_report_sha256=rep["report_sha256"])
     assert (run / "active_write_intent.json").is_file()
+
+
+@pytest.mark.parametrize("fault", ["absent", "missing_manifest", "tampered", "foreign_unit", "changed_gpt"])
+def test_rescue_read_only_without_backup_but_write_needs_verified_matching_backup(tmp_path, fault):
+    dev = _factory_device()
+    work = tmp_path / "build"
+    prev = rt.execute_rescue_slot(work, active_session=FakeSess(dev))
+    assert prev["targets"] and not dev.writes
+    folder = tmp_path / "backup"
+    if fault != "absent":
+        source = _factory_device()
+        if fault == "foreign_unit":
+            source.images["persist"] = b"another"
+        _seed_verified_backup(source, folder)
+        if fault == "missing_manifest":
+            (folder / "SHA256SUMS.txt").unlink()
+        elif fault == "tampered":
+            (folder / "boot_a").write_bytes(b"changed")
+        elif fault == "changed_gpt":
+            dev.table["calinv"] += MIB
+    dev.reads.clear()
+    with pytest.raises((ValueError, RuntimeError), match="备份|Backup|GPT"):
+        _execute(dev, work, prev, target="a")
+    assert not dev.writes and not dev.reads
+    if fault == "missing_manifest":
+        assert not (folder / "SHA256SUMS.txt").exists()

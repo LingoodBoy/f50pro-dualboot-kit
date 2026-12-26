@@ -2299,7 +2299,7 @@ def test_v1210_diagnostics_super_trial_fallback_usb_bounce_and_super_preview(
     assert "_b system 0.0 MiB / vendor 0.0 MiB（空槽）" in note_ok and "✅ 目标安卓 _a 槽数据完整" in note_ok
     note_bad = _format_super_slot_note(parsed_ok, "b")
     assert "⛔ 目标安卓 _b 槽为空" in note_bad and "疯狂跳 USB" in note_bad
-    assert "已跳过空槽位检测" in _format_super_slot_note({"present": True, "lp_parsed": False, "slots": {}, "bootable_slots": []}, "a")
+    assert "无法确认安卓槽可启动，已禁止构建或刷写" in _format_super_slot_note({"present": True, "lp_parsed": False, "slots": {}, "bootable_slots": []}, "a")
     assert _format_super_slot_note({"present": False, "lp_parsed": False, "slots": {}, "bootable_slots": []}, "a") == ""
     assert _format_super_slot_note(None, "a") == ""
 

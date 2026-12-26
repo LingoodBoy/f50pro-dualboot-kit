@@ -66,21 +66,19 @@ def test_rollback_uid_required_misc_toctou_and_initial_state(
     }
     write_json(plan_path, plan_obj)
 
-    with (
-        patch("inspect_backup.inspect_backup_dir", return_value={"android_slot": "a", "openwrt_slot": "b", "device_identity": {"unit_identity_sha256": "aa" * 32}}),
-        pytest.raises(ValueError, match="without verified plan and backup device identities"),
-    ):
+    from inspect_backup import inspect_backup_dir
+
+    with pytest.raises(ValueError, match="without verified plan and backup device identities"):
         fi.execute_rollback_a(plan_path, tools_dir=synthetic_env["tools_dir"], execute=True)
 
-    # Now supply matching UID, verify stale rollback_state.json gets overwritten with ROLLBACK_STARTED if session open fails
-    plan_obj["device_identity"] = {"unit_identity_sha256": "aa" * 32}
+    # Use the real verified synthetic backup, including super metadata.
+    plan_obj["device_identity"] = inspect_backup_dir(bdir)["device_identity"]
     write_json(plan_path, plan_obj)
     run_dir = out_dir / "rollback-run"
     run_dir.mkdir(parents=True)
     write_json(run_dir / "rollback_state.json", {"status": "ROLLBACK_A_VERIFIED", "stale": True})
 
     with (
-        patch("inspect_backup.inspect_backup_dir", return_value={"android_slot": "a", "openwrt_slot": "b", "device_identity": {"unit_identity_sha256": "aa" * 32}}),
         patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"),
         patch("flash_images.open_sprd4_session", side_effect=RuntimeError("session failed early")),
         pytest.raises(RuntimeError, match="session failed early"),
@@ -89,6 +87,19 @@ def test_rollback_uid_required_misc_toctou_and_initial_state(
 
     st = json.loads((run_dir / "rollback_state.json").read_text(encoding="utf-8"))
     assert st["status"] == "ROLLBACK_STARTED" and "stale" not in st
+
+    # Even a legacy plan with matching checksums cannot select an unknown Android slot.
+    from test_non_fresh_and_slots import _rehash_backup
+
+    (bdir / "super").write_bytes(bytes(1 << 20))
+    _rehash_backup(bdir)
+    plan_obj["backup_sha256sums_sha256"] = fi.sha256_file(bdir / "SHA256SUMS.txt")
+    write_json(plan_path, plan_obj)
+    with (
+        patch("flash_images.open_sprd4_session", side_effect=AssertionError("device touched")),
+        pytest.raises(ValueError, match="super.*liblp"),
+    ):
+        fi.execute_rollback_a(plan_path, tools_dir=synthetic_env["tools_dir"], execute=True)
 
 
 def test_build_images_rescue_nonstandalone_braces_and_token_validation(tmp_path: Path) -> None:

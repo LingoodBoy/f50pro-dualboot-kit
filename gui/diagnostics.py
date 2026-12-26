@@ -82,7 +82,7 @@ def check_disk_space(target_path: Path, *, min_gb: float = 15.0) -> dict[str, An
     usage = shutil.disk_usage(probe)
     free_gb = round(usage.free / (1024**3), 2)
     return {
-        "ok": free_gb >= min_gb,
+        "ok": usage.free >= min_gb * (1024**3),
         "path": str(probe),
         "free_gb": free_gb,
         "required_gb": min_gb,
@@ -2004,7 +2004,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "steps": [
                 "保持 USB 线插在电脑主板后置口，不要在重试过程中拔线；工具会自动重新抢握下载口。",
                 "如设备处于开机无限重启循环：到「④ 故障修复与急救中心 → 1. 疯狂跳 USB 连接」先只读检测槽位，"
-                "下一次重启经过 BROM 时会被自动抓住；修复只改写 misc+2048 的 32 字节启动控制块并读回核验，无需原厂备份。",
+                "执行修复前必须核验本机完整备份、分区表与设备身份。仅改写 misc+2048 的 32 字节启动控制块并读回核验。",
                 "仍然抓不到时先点下方「一键安装/修复展锐驱动」确认 1782:4D00 / 1782:4D03 为 WinUSB，"
                 "并更换数据线 / USB 口；必要时彻底断电 5 秒以上后再插回重试。",
             ],
@@ -2147,9 +2147,11 @@ def sanitize_diagnostic_text(
     # the end of the string, not the end of the line, bounds a free-form error.
     def scrub_line(text: str) -> str:
         return re.sub(
-            r"((?<![A-Za-z0-9])(?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key)"
+            r"((?<![A-Za-z0-9])(?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|密码|口令)[\"'”]?"
             r"[^\S\r\n]*[:：=][^\S\r\n]*|--(?:webui|wifi|root)-password[^\S\r\n]+)"
-            r"(?![\"'“”\s])[^\r\n]+",
+            # Logs may contain smart quotes, escaped delimiters or a truncated
+            # closing quote. Do not guess where such a credential ends.
+            r"[^\r\n]+",
             r"\1<REDACTED>", text, flags=re.I,
         )
 
@@ -2170,7 +2172,7 @@ def sanitize_diagnostic_text(
         flags=re.I,
     )
     out = re.sub(
-        r'("(?:password|webui_password|wifi_password|root_password|wifi_ssid|ssid|passphrase|secret|token|api_key|authorization|cookie|imei|iccid|imsi|sn|serial|pnp_id|pnpdeviceid|instanceid)"\s*:\s*)"(?:\\.|[^"\\])*"',
+        r'("(?:password|webui_password|wifi_password|root_password|wifi_ssid|ssid|passwd|pwd|psk|wifi_key|密码|口令|passphrase|secret|token|api_key|authorization|cookie|imei|iccid|imsi|sn|serial|pnp_id|pnpdeviceid|instanceid)"\s*:\s*)"(?:\\.|[^"\\])*"',
         r'\1"<REDACTED>"',
         out,
         flags=re.I,

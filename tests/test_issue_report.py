@@ -411,3 +411,24 @@ def test_unquoted_multitoken_credentials_do_not_escape_reports(label):
 def test_diagnostic_json_with_freeform_password_stays_parseable():
     raw = json.dumps({"error": "password: SampleFirst SampleTail", "ok": True})
     assert json.loads(sanitize_diagnostic_text(raw)) == {"error": "password: <REDACTED>", "ok": True}
+
+
+@pytest.mark.parametrize("value", [r'"demo\"part SampleTail"', '"demo SampleTail', '“demo SampleTail”',
+                                   "'demo SampleTail", "”demo SampleTail”"])
+def test_local_diagnostic_quoted_password_does_not_leak_tail(value):
+    for label in ("password: ", "--root-password ", "wifi_password="):
+        message = label + value + "\nnext diagnostic"
+        for scrub in (sanitize_diagnostic_text, ir.sanitize_public_text):
+            clean = scrub(message)
+            assert "SampleTail" not in clean and "demo" not in clean
+            assert "next diagnostic" in clean
+
+
+@pytest.mark.parametrize("message", ['{"password":"demo SampleTail', "{'wifi_password': 'demo SampleTail",
+                                     '"password": “demo SampleTail”', "密码：”demo SampleTail”"])
+def test_incomplete_log_record_masks_the_entire_credential(message):
+    from brom_backup import _sanitize_operational_log_line
+
+    for scrub in (sanitize_diagnostic_text, _sanitize_operational_log_line, ir.sanitize_public_text):
+        clean = scrub(message + "\nnext diagnostic")
+        assert "SampleTail" not in clean and "next diagnostic" in clean

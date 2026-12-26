@@ -25,7 +25,7 @@ from common import (
     parse_boot_control,
     parse_newc_cpio,
 )
-from conftest import make_synthetic_boot_v4, make_synthetic_misc, make_synthetic_vendor_boot_v4
+from conftest import _make_liblp_super, make_synthetic_boot_v4, make_synthetic_misc, make_synthetic_vendor_boot_v4
 from flash_images import _is_expected_openwrt_boot_log_drift, execute_flash, execute_rollback_a, validate_plan_safety
 from inspect_backup import inspect_backup_dir, inspect_super_slots
 
@@ -1966,47 +1966,6 @@ def test_v127_adb_transient_transport_retry_and_postreboot_identity_recovery(tmp
     m_wait_wrong.assert_not_called()
 
 
-def _make_liblp_super(
-    parts: dict[str, int | tuple[int, int]],
-    *,
-    total_size: int = 1 << 20,
-    geometry_offsets: tuple[int, ...] = (4096, 8192),
-    metadata_max_size: int = 65536,
-) -> bytes:
-    """Build a minimal Android liblp super image: LpMetadataGeometry + primary LpMetadataHeader @12288.
-
-    parts maps logical partition name -> bytes (one LINEAR extent, none when 0) or (bytes, target_type).
-    """
-    buf = bytearray(total_size)
-    geo = bytearray(52)
-    struct.pack_into("<II", geo, 0, 0x616C4467, 52)
-    struct.pack_into("<III", geo, 40, metadata_max_size, 2, 4096)
-    for g_off in geometry_offsets:
-        buf[g_off : g_off + 52] = geo
-    part_tbl = b""
-    ext_tbl = b""
-    n_ext = 0
-    sector = 1024
-    for name, spec in parts.items():
-        size, target_type = spec if isinstance(spec, tuple) else (spec, 0)
-        cnt = 1 if size > 0 else 0
-        part_tbl += name.encode("ascii").ljust(36, b"\x00") + struct.pack("<IIII", 0, n_ext, cnt, 0)
-        if cnt:
-            ext_tbl += struct.pack("<QIQI", size // 512, target_type, sector, 0)
-            sector += size // 512
-            n_ext += 1
-    header_size = 128
-    tables = part_tbl + ext_tbl
-    hdr = bytearray(header_size)
-    struct.pack_into("<IHHI", hdr, 0, 0x414C5030, 10, 0, header_size)
-    struct.pack_into("<I", hdr, 44, len(tables))
-    struct.pack_into("<III", hdr, 80, 0, len(parts), 52)
-    struct.pack_into("<III", hdr, 92, len(part_tbl), n_ext, 24)
-    buf[12288 : 12288 + header_size] = hdr
-    buf[12288 + header_size : 12288 + header_size + len(tables)] = tables
-    return bytes(buf)
-
-
 def test_v1210_inspect_super_slots_liblp_parse_and_safe_degrade(tmp_path: Path) -> None:
     """inspect_super_slots parses liblp per-slot system/vendor bytes and degrades safely on missing/small/corrupt super."""
     from inspect_backup import inspect_super_slots
@@ -2119,14 +2078,15 @@ def test_v1210_build_profile_refuses_empty_super_android_slot(synthetic_env: dic
     assert plan["non_fresh_detected"]["android_super_slot_empty"] is False
     validate_plan_safety(plan)
 
-    # Synthetic fixture super (all zeros, not liblp) keeps building exactly as before.
-    plan_legacy = build_profile(
-        backup_dir=synthetic_env["backup_dir"],
-        profile_id="2-dual-stock-openwrt",
-        out_dir=tmp_path / "out_legacy",
-        tools_dir=synthetic_env["tools_dir"],
-    )
-    assert plan_legacy["super_slots_summary"] == {"lp_parsed": False, "bootable_slots": [], "slots": {}}
+    # A valid digest does not make an unparseable super safe to flash.
+    (bdir / "super").write_bytes(bytes(1 << 20))
+    _rehash_backup(bdir)
+    assert not inspect_backup_dir(bdir)["super_slots"]["lp_parsed"]
+    with pytest.raises(ValueError, match="super.*liblp"):
+        build_profile(backup_dir=bdir, profile_id="2-dual-stock-openwrt", out_dir=tmp_path / "legacy",
+                      tools_dir=synthetic_env["tools_dir"])
+    with pytest.raises(ValueError, match="super.*liblp"):
+        validate_plan_safety(plan_disk)
 
 
 def test_v1210_android_trial_bcab_layout_crc_and_variants() -> None:

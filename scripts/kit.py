@@ -1042,9 +1042,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rs = sub.add_parser(
         "rescue-slot",
-        help="Backup-less boot-slot rescue: read-only live slot triage, then write ONLY 32 bytes at misc+2048",
+        help="Read-only boot-slot triage. Writing misc+2048 requires a verified full backup of this device.",
     )
     p_rs.add_argument("--work-dir", type=Path, required=True, help="Session build directory (rescue-run/ is created inside)")
+    p_rs.add_argument("--backup-dir", type=Path, help="Full BROM backup directory (default: session/backup)")
     p_rs.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     p_rs.add_argument("--target", choices=list(RESCUE_TARGETS), default="auto")
     p_rs.add_argument("--mode", choices=list(RESCUE_MODES), default="auto")
@@ -1385,6 +1386,7 @@ def main(argv: list[str] | None = None) -> int:
             assert_preflight_ready(operation="backup", tools_dir=args.tools_dir)
         out = execute_rescue_slot(
             rs_work,
+            backup_dir=_rel(args.backup_dir) if args.backup_dir else None,
             tools_dir=args.tools_dir,
             target=args.target,
             mode=args.mode,

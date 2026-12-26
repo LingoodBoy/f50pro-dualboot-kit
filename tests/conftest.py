@@ -153,6 +153,47 @@ def make_synthetic_vendor_boot_v4(dtb: bytes, *, total_size: int = 0x200000) -> 
     return bytes(out)
 
 
+def _make_liblp_super(
+    parts: dict[str, int | tuple[int, int]],
+    *,
+    total_size: int = 1 << 20,
+    geometry_offsets: tuple[int, ...] = (4096, 8192),
+    metadata_max_size: int = 65536,
+) -> bytes:
+    """Build a minimal Android liblp super image: LpMetadataGeometry + primary LpMetadataHeader @12288.
+
+    parts maps logical partition name -> bytes (one LINEAR extent, none when 0) or (bytes, target_type).
+    """
+    buf = bytearray(total_size)
+    geo = bytearray(52)
+    struct.pack_into("<II", geo, 0, 0x616C4467, 52)
+    struct.pack_into("<III", geo, 40, metadata_max_size, 2, 4096)
+    for g_off in geometry_offsets:
+        buf[g_off : g_off + 52] = geo
+    part_tbl = b""
+    ext_tbl = b""
+    n_ext = 0
+    sector = 1024
+    for name, spec in parts.items():
+        size, target_type = spec if isinstance(spec, tuple) else (spec, 0)
+        cnt = 1 if size > 0 else 0
+        part_tbl += name.encode("ascii").ljust(36, b"\x00") + struct.pack("<IIII", 0, n_ext, cnt, 0)
+        if cnt:
+            ext_tbl += struct.pack("<QIQI", size // 512, target_type, sector, 0)
+            sector += size // 512
+            n_ext += 1
+    header_size = 128
+    tables = part_tbl + ext_tbl
+    hdr = bytearray(header_size)
+    struct.pack_into("<IHHI", hdr, 0, 0x414C5030, 10, 0, header_size)
+    struct.pack_into("<I", hdr, 44, len(tables))
+    struct.pack_into("<III", hdr, 80, 0, len(parts), 52)
+    struct.pack_into("<III", hdr, 92, len(part_tbl), n_ext, 24)
+    buf[12288 : 12288 + header_size] = hdr
+    buf[12288 + header_size : 12288 + header_size + len(tables)] = tables
+    return bytes(buf)
+
+
 def make_synthetic_misc(active_slot: str = "_a", total_size: int = 0x100000) -> bytes:
     """Create a 1 MiB misc image with valid CRC32 BCAB at offset 2048."""
     blk = bytearray(32)
@@ -269,9 +310,11 @@ def synthetic_env(tmp_path: Path) -> dict[str, Path]:
     xml_rows.append(("prodnv", 1))
     (backup_dir / "miscdata").write_bytes((b"SYNTH_UNIT_A_MISC!" * ((mib // 18) + 1))[:mib])
     xml_rows.append(("miscdata", 1))
-    for core_extra in ("calinv", "super"):
-        (backup_dir / core_extra).write_bytes(b"\x00" * mib)
-        xml_rows.append((core_extra, 1))
+    (backup_dir / "calinv").write_bytes(bytes(mib))
+    (backup_dir / "super").write_bytes(_make_liblp_super({
+        "system_a": 65536, "vendor_a": 32768, "system_b": 65536, "vendor_b": 32768,
+    }))
+    xml_rows.extend([("calinv", 1), ("super", 1)])
 
     for src, dst in BSP_SYNC_PAIRS_F50PRO:
         if src == "sml_a":

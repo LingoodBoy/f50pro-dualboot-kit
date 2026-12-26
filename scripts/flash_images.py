@@ -726,9 +726,10 @@ def _validate_plan_safety_impl(plan: dict[str, Any]) -> None:
         if xml_p.is_file():
             part_caps = parse_partition_xml(xml_p)
         from build_images import derive_own_trustos_noavb
-        from inspect_backup import inspect_backup_dir, inspect_init_boot, inspect_vendor_boot
+        from inspect_backup import inspect_backup_dir, inspect_init_boot, inspect_vendor_boot, require_bootable_super
 
         hw = inspect_backup_dir(bdir_p)
+        require_bootable_super(hw.get("super_slots") or {}, android_slot)
         hw_and_slot = str(hw["android_slot"])
         hw_ow_slot = str(hw["openwrt_slot"])
         if android_slot != hw_and_slot or openwrt_slot != hw_ow_slot:
@@ -2338,7 +2339,7 @@ def execute_rollback_a(
             raise ValueError("Flash plan missing backup_sha256sums_sha256; cannot authorize controlled rollback.")
 
         from brom_backup import _parse_sha256sums, verify_backup_dir
-        from inspect_backup import inspect_backup_dir
+        from inspect_backup import inspect_backup_dir, require_bootable_super
 
         rb_held_hb = session_heartbeat(active_session)
         bak_rep = verify_backup_dir(
@@ -2351,6 +2352,7 @@ def execute_rollback_a(
             hw_rb = inspect_backup_dir(backup_dir)
         android_slot = str(plan.get("android_slot") or "a")
         openwrt_slot = str(plan.get("openwrt_slot") or opposite_slot(android_slot))
+        require_bootable_super(hw_rb.get("super_slots") or {}, android_slot)
         if android_slot != hw_rb["android_slot"] or openwrt_slot != hw_rb["openwrt_slot"]:
             raise ValueError(
                 f"Rollback plan slot roles (android=_{android_slot}, openwrt=_{openwrt_slot}) mismatch verified backup "

@@ -558,3 +558,29 @@ def test_patch_download_rejects_short_body(monkeypatch):
     monkeypatch.setattr(updater.urllib.request, "urlopen", lambda *a, **kw: response)
     with pytest.raises(ValueError, match="长度不符"):
         updater._http_get_bytes("https://example.invalid/")
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_low_disk_space_stops_before_brom_reboot(tmp_path, monkeypatch, held):
+    from types import SimpleNamespace
+    import brom_backup as bb
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("low disk space must stop before USB/launch")
+
+    checked = []
+    def disk_usage(folder):
+        checked.append(folder)
+        return SimpleNamespace(free=(15 << 30) - 1)
+
+    monkeypatch.setattr(bb.shutil, "disk_usage", disk_usage)
+    monkeypatch.setattr(bb, "_usb_port_snapshot", forbidden)
+    monkeypatch.setattr(bb, "resolve_tool", forbidden)
+    monkeypatch.setattr(bb, "open_sprd4_session", forbidden)
+    output = tmp_path / "new" / "backup"
+    with pytest.raises(RuntimeError, match="15 GiB"):
+        if held:
+            bb.run_brom_backup_session(output, tmp_path / "run", authorize_device_reboot=True)
+        else:
+            bb.run_brom_backup(output, authorize_device_reboot=True)
+    assert checked == [tmp_path] and not output.exists()

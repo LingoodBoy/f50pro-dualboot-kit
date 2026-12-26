@@ -1,7 +1,7 @@
-"""Backup-less fault rescue tools for ZTE F50 Pro (MU3356): live slot triage, 32-byte BCAB slot rescue, write-lock reconciliation.
+"""Backup-bound fault rescue tools for ZTE F50 Pro (MU3356): live slot triage, 32-byte BCAB slot rescue, write-lock reconciliation.
 
 Designed for the "疯狂跳 USB 连接" (endless reboot / USB re-enumeration) failure mode, where the unit keeps
-booting an empty or broken A/B slot and no verified backup / flash_plan.json is available.
+booting an empty or broken A/B slot and a read-only diagnosis is needed before choosing a recovery action.
 
 Safety model:
 - ``classify_live_slots`` reads ONLY lightweight partition heads (~1.03 MiB total) and the two small identity
@@ -9,7 +9,7 @@ Safety model:
   and writes nothing. Each slot is classified as OpenWrt, Android, or empty/unbootable; an Android slot whose
   ``super`` (liblp) system/vendor extents are empty is never offered as a target.
 - ``execute_rescue_slot`` is two-phase. Phase 1 (read-only preview) persists ``rescue_preview.json`` with a
-  canonical SHA-256. Phase 2 re-verifies that digest, re-classifies the LIVE device in a fresh session, recomputes
+  canonical SHA-256. Phase 2 verifies a complete same-unit backup and that digest, re-classifies the LIVE device in a fresh session, recomputes
   the target BCAB, checks that the unit has the identity seen by the preview (digests of ``ztecfg`` / ``persist``) and
   the live ``misc`` preimage (only U-Boot tries/priority progression tolerated), then writes exactly 32 bytes at
   ``misc+2048`` and reads all of ``misc`` back before sending reset. A preview without an identity never writes. No system, boot,
@@ -32,7 +32,9 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from brom_backup import CORE_PARTITIONS, open_sprd4_session, trigger_zte_webui_reboot, unlink_retrying
+from brom_backup import (
+    CORE_PARTITIONS, open_sprd4_session, parse_partition_xml, trigger_zte_webui_reboot, unlink_retrying, verify_backup_dir,
+)
 from common import (
     ANDROID_SLOT_WRITTEN,
     ANDROID_STAGE_STATE,
@@ -44,6 +46,10 @@ from common import (
     VENDOR_BOOT_MAGIC,
     AuthContext,
     build_android_trial_bcab_with_openwrt_fallback,
+    build_backup_identity_record,
+    heartbeat_scope,
+    session_heartbeat,
+    sha256_file,
     build_slot_bcab_block,
     has_link_or_reparse_in_ancestry,
     hash_identity_partition_bytes,
@@ -422,10 +428,13 @@ def _read_unit_identity(sess: Any, table: dict[str, int], masks: dict[str, Any] 
 
 
 def _classify_with_session(
-    sess: Any, work_dir: Path, *, identity_masks: dict[str, Any] | None = None
+    sess: Any, work_dir: Path, *, identity_masks: dict[str, Any] | None = None,
+    expected_table: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     """Run the zero-write head inspection inside an already-open session. Returns (report, raw_misc_head)."""
     table = dict(sess.table("live_partition_list.xml"))
+    if expected_table is not None and list(table.items()) != list(expected_table.items()):
+        raise RuntimeError("当前设备 GPT 与全量备份的分区表不一致，拒绝写入。")
     missing_req = [p for p in RESCUE_REQUIRED_PARTITIONS if p not in table]
     missing_core = sorted(p for p in CORE_PARTITIONS if p not in table)
     if missing_req or missing_core:
@@ -815,6 +824,7 @@ def _load_verified_preview(run_dir: Path, expected_preview_sha256: str) -> dict[
 def execute_rescue_slot(
     work_dir: Path,
     *,
+    backup_dir: Path | None = None,
     tools_dir: Path = DEFAULT_TOOLS_DIR,
     target: str = "auto",
     mode: str = "auto",
@@ -831,7 +841,7 @@ def execute_rescue_slot(
     reset_after_preview: bool = True,
     active_session: Any = None,
 ) -> dict[str, Any]:
-    """Two-phase, backup-less boot-slot rescue writing ONLY 32 bytes at misc+2048.
+    """Two-phase, backup-bound boot-slot rescue writing ONLY 32 bytes at misc+2048.
 
     Phase 1 (``execute=False``): read-only live classification -> ``rescue-run/rescue_preview.json`` + preview_sha256.
     Phase 2 (``execute=True``): requires an explicit target plus the approved preview and BCAB digests; re-verifies
@@ -877,8 +887,10 @@ def execute_rescue_slot(
             )
         ws_locks = _acquire_workspace_locks([work_dir])
         try:
+            default_backup = (work_dir.parent if work_dir.name == "build" else work_dir) / "backup"
             return _rescue_execute_phase(
                 run_dir,
+                backup_dir=backup_dir or default_backup,
                 target=target,
                 mode=mode,
                 exp_prev=exp_prev,
@@ -987,9 +999,36 @@ def _rescue_preview_phase(
     }
 
 
+def _verified_rescue_backup(
+    folder: Path, preview_identity: dict[str, Any], active_session: Any,
+) -> tuple[dict[str, int], str]:
+    """Verify before opening a fresh device session. Never create missing checksums here."""
+    _assert_safe_path(folder, "rescue backup directory")
+    sums = folder / "SHA256SUMS.txt"
+    _assert_safe_path(sums, "rescue backup manifest")
+    if not sums.is_file():
+        raise ValueError("启动槽修复需要本机完整 BROM 备份和 SHA256SUMS.txt，当前仅支持只读检测。")
+    heartbeat = session_heartbeat(active_session)
+    digest = sha256_file(sums)
+    report = verify_backup_dir(
+        folder, require_complete_table=True, require_existing_manifest=True, heartbeat_fn=heartbeat,
+    )
+    if not report.get("checks_passed") or not report.get("backup_coverage", {}).get("flashed_targets_and_boot_slots_covered"):
+        raise ValueError("启动槽修复所需的完整备份未通过校验。")
+    with heartbeat_scope(heartbeat):
+        identity = build_backup_identity_record(folder)
+        table = parse_partition_xml(folder / "partition_list.xml")
+    if identity["identity_strength"] != "strong" or identity["unit_identity_partitions"] != preview_identity:
+        raise ValueError("全量备份和只读检测的设备身份不一致，拒绝写入。")
+    if identity["backup_manifest_sha256"] != digest:
+        raise ValueError("备份校验期间清单发生变化。")
+    return table, digest
+
+
 def _rescue_execute_phase(
     run_dir: Path,
     *,
+    backup_dir: Path,
     target: str,
     mode: str,
     exp_prev: str,
@@ -1034,6 +1073,7 @@ def _rescue_execute_phase(
             # Cut off after this preview: the approved bytes would boot, or fall back to, a half-written slot.
             refuse_unfinished_slot(run_dir.parent, slot, str(rec.get("os")))
 
+    backup_table, manifest_sha = _verified_rescue_backup(backup_dir, prev_identity, active_session)
     allow_abort_reset = not _incomplete_systems(run_dir.parent)
     earlier = unresolved_write(run_dir / "rescue_state.json")
     write_json(
@@ -1071,7 +1111,9 @@ def _rescue_execute_phase(
         snapshot: dict[str, Any] | None = None
         try:
             masks = {part: rec.get("volatile_mask") for part, rec in prev_identity.items()}
-            live, before_misc = _classify_with_session(sess, run_dir, identity_masks=masks)
+            live, before_misc = _classify_with_session(
+                sess, run_dir, identity_masks=masks, expected_table=backup_table,
+            )
             _block_unfinished_slots(live, run_dir.parent)
 
             failed_stage = "verify_identity"
@@ -1124,6 +1166,9 @@ def _rescue_execute_phase(
                 staged = stage_dir / f"{secrets.token_hex(8)}_misc_2048_rescue.bin"
                 try:
                     _write_bytes_checked(staged, bcab)
+                    failed_stage = "verify_backup_manifest"
+                    if sha256_file(backup_dir / "SHA256SUMS.txt") != manifest_sha:
+                        raise ValueError("备份清单在写入前发生变化，拒绝修复。")
                     failed_stage = "offset_write:misc+2048"
                     any_write_attempted = True
                     # On disk before the write: a power cut here must not read as "nothing was written".
@@ -1183,6 +1228,7 @@ def _rescue_execute_phase(
 
         summary: dict[str, Any] = {
             "status": "RESCUE_SLOT_VERIFIED",
+            "backup_sha256sums_sha256": manifest_sha,
             "target": target,
             "target_slot": target_slot,
             "target_os": meta["os"],

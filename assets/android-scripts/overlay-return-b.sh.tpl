@@ -21,9 +21,22 @@ while :; do
     sleep 480 || exit 1
     is_disarmed && exit 0
     [ -e "$KEEP" ] || break
+    # A dead host cannot remove KEEP. Only progress recorded by the root
+    # provisioner on this boot may extend the pause beyond another 480s.
+    STEP=/dev/.f50pro-provision-step
+    last=
+    idle=0
     while [ -e "$KEEP" ]; do
         is_disarmed && exit 0
+        step=
+        if [ -f "$STEP" ]; then read -r step < "$STEP"; fi
+        if [ "$step" != "$last" ]; then
+            last=$step
+            idle=0
+        fi
+        [ "$idle" -lt 480 ] || break 2
         sleep 5 || exit 1
+        idle=$((idle + 5))
     done
 done
 is_disarmed && exit 0

@@ -52,7 +52,7 @@ from common import (
     write_json,
     xz_compress_crc32,
 )
-from inspect_backup import inspect_backup_dir
+from inspect_backup import inspect_backup_dir, require_bootable_super
 
 MAGISK_ENV_SOURCES = {
     "magisk": ("lib/arm64-v8a/libmagisk.so", "0755"),
@@ -1620,21 +1620,8 @@ def build_profile(
         raise ValueError(f"Invalid android_slot {android_slot!r}; expected 'auto', 'a', or 'b'")
     effective_openwrt_slot = opposite_slot(effective_android_slot)
 
-    # Never target an Android slot whose super (liblp) system/vendor logical partitions are empty (0 extents):
-    # it cannot mount system/vendor and boot-loops forever (endless USB re-enumeration).
     super_slots = hw.get("super_slots") or {}
-    if super_slots.get("lp_parsed") and not (super_slots.get("slots") or {}).get(effective_android_slot, {}).get("bootable"):
-        s = effective_android_slot
-        slot_meta = (super_slots.get("slots") or {}).get(s) or {}
-        bootable_slots = list(super_slots.get("bootable_slots") or [])
-        raise ValueError(
-            f"Refusing build: super dynamic partition (liblp) has an empty target Android slot _{s}: "
-            f"system_{s}={int(slot_meta.get('system_bytes') or 0)} B, vendor_{s}={int(slot_meta.get('vendor_bytes') or 0)} B "
-            f"(super_bootable_slots={bootable_slots}). Flashing would make Android fail to mount system/vendor at boot "
-            f"and reboot endlessly (USB bouncing). "
-            f"拒绝构建：super 动态分区在目标安卓 _{s} 槽缺失 system_{s} / vendor_{s}（0 字节，"
-            f"可用的 super 槽位：{bootable_slots or '无'}），继续刷机必然导致安卓开机挂载失败并无限重启（疯狂跳 USB）。"
-        )
+    require_bootable_super(super_slots, effective_android_slot)
 
     stage3 = out_dir / "stage3"
     stage3.mkdir(parents=True, exist_ok=True)

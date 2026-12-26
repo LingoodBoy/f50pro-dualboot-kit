@@ -21,8 +21,8 @@ def run_shell(tmp_path, script):
                           capture_output=True, timeout=45, check=True).stdout.splitlines()
 
 
-@pytest.mark.parametrize("completed", [False, True])
-def test_rollback_paused_at_timeout_resumes_unless_completed(tmp_path, completed):
+@pytest.mark.parametrize("outcome", ["completed", "failed", "disconnected", "renewed"])
+def test_rollback_paused_at_timeout_resumes_unless_completed(tmp_path, outcome):
     source = (ASSETS / "android-scripts/overlay-return-b.sh.tpl").read_text(encoding="utf8")
     # Stop before any block-device operations. Model an active provisioner at 480s.
     prefix, boundary, _ = source.partition("MISC=/dev/block/by-name/misc")
@@ -37,15 +37,18 @@ touch f50pro-keep-android-test
 ticks=0
 sleep() {
     ticks=$((ticks+1))
-    [ "$ticks" -lt 10 ] || exit 3
-    if [ "$ticks" = 2 ]; then
-        rm -f f50pro-keep-android-test
-        COMPLETE
-    fi
+    [ "$ticks" -lt 220 ] || exit 3
+    ACTION
 }
-""".replace("COMPLETE", "echo sample > f50pro-android-test-complete" if completed else ":")
+""".replace("ACTION", {
+        "completed": "if [ $ticks = 2 ]; then rm -f f50pro-keep-android-test; echo sample > f50pro-android-test-complete; fi",
+        "failed": "if [ $ticks = 2 ]; then rm -f f50pro-keep-android-test; fi",
+        "disconnected": ":",
+        "renewed": """if [ $ticks = 80 ]; then echo trial > .f50pro-provision-step; fi
+                     if [ $ticks = 110 ]; then echo sample > f50pro-android-test-complete; fi""",
+    }[outcome])
     result = run_shell(tmp_path, script + prefix + "echo rollback\n")
-    assert result == ([] if completed else ["rollback"])
+    assert result == ([] if outcome in ("completed", "renewed") else ["rollback"])
 
 
 @pytest.mark.parametrize("stale", ["empty", "empty_pid", "dead_owner", "live", "legacy_live"])
