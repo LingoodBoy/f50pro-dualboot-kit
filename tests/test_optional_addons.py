@@ -1,0 +1,462 @@
+"""Offline coverage for opt-in signed modules; no SSH, network or device access."""
+from copy import deepcopy
+import hashlib
+import io
+import json
+from pathlib import Path
+import tarfile
+from unittest.mock import Mock
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, PublicFormat, NoEncryption
+import pytest
+
+from gui import patch_manager as pm
+import kit
+import optional_addons as oa
+from test_full_audit_core import flashed, _no_device
+
+PROFILE = "2-dual-stock-openwrt"
+
+
+def test_old_index_and_prerequisite():
+    assert len(oa.CATALOG) == 16
+    assert oa.resolve(["bt-pan", "bt-extras", "bt-pan"]) == ["bluetooth", "bt-pan", "bt-extras"]
+    assert oa.resolve([]) == []
+    for name in ("unknown", "../frpc", "addon-ui", "kernel", "frpc;reboot"):
+        with pytest.raises(ValueError):
+            oa.resolve([name])
+
+
+def test_without_selection_no_external_io():
+    args = kit.build_parser().parse_args(["auto", "--profile", "2-dual-stock-openwrt"])
+    assert oa.from_args(args) == []
+    with pytest.raises(ValueError, match="OpenWrt"):
+        oa.from_args(kit.build_parser().parse_args(["auto", "--profile", "1-android-ufi", "--addon", "frpc"]))
+
+
+def test_wrong_package_before_fetch(tmp_path, monkeypatch):
+    monkeypatch.setattr(kit, "fetch_and_extract", lambda **kw: pytest.fail("started base download"))
+    with pytest.raises(ValueError, match="frpc"):
+        kit.main(["auto", "--execute", "--work-dir", str(tmp_path), "--profile", "2-dual-stock-openwrt",
+                  "--addon", "frpc", "--addon-dir", str(tmp_path), "--offline-only"])
+
+
+@pytest.fixture
+def bundle(tmp_path, monkeypatch):
+    private = Ed25519PrivateKey.generate()
+    pub = private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    priv = private.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()).hex()
+    monkeypatch.setattr(oa.po, "OPENWRT_RELEASE_PUBKEY_HEX", pub)
+    monkeypatch.setenv("F50PRO_PATCH_PUBKEY_HEX", pub)
+
+    def sign(data):
+        return pm.sign_usign_ed25519(priv, pub, data)
+
+    def create(name="frpc", fault=None):
+        version = oa.CATALOG[name].version
+        payload = b"example"
+        path = "/usr/libexec/" + name
+        entry = dict(path=path, mode="0755", size=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+        doc = dict(schema_version=1, addon=name, version=version, requires_model="f50pro", default_in_base=False,
+                   files=[entry], file_count=1, total_bytes=len(payload), requires_paths=["/usr/bin/python3"],
+                   requires_addons=["bluetooth"] if name in oa.BT else [])
+        if fault == "dependency":
+            doc["requires_addons"].append("unknown")
+        if fault == "version":
+            doc["version"] = "2.0.0"
+        raw = json.dumps(doc).encode()
+        buf = io.BytesIO()
+        with tarfile.open(mode="w:gz", fileobj=buf) as tf:
+            def add(label, data):
+                item = tarfile.TarInfo(label)
+                item.mode, item.size = 0o755, len(data)
+                tf.addfile(item, io.BytesIO(data))
+            add("pack-manifest.json", raw)
+            add("pack-manifest.json.sig", sign(b"" if fault == "inner" else raw))
+            add("files" + path, b"changed" if fault == "payload" else payload)
+            if fault == "extra":
+                add("../elsewhere", payload)
+            if fault == "duplicate":
+                add("files" + path, payload)
+        archive = buf.getvalue()
+        sha = hashlib.sha256(archive).hexdigest()
+        monkeypatch.setitem(oa.CATALOG, name, oa.Pin(version, len(archive), sha))
+        local = tmp_path / f"f50pro-addon-{name}-{version}.tar.gz"
+        local.write_bytes(archive)
+        Path(str(local) + ".sha256").write_text("0" * 64 if fault == "checksum" else sha)
+        Path(str(local) + ".sig").write_bytes(sign(b"" if fault == "outer" else archive))
+        return local
+    return create
+
+
+@pytest.mark.parametrize("fault", ["inner", "outer", "dependency", "version", "payload", "extra", "duplicate", "checksum"])
+def test_approved_archive_still_requires_manifest_and_payload(bundle, tmp_path, fault):
+    bundle(fault=fault)
+    with pytest.raises(ValueError):
+        oa.load_package(tmp_path, "frpc")
+
+
+def test_no_untrusted_key_or_version_substitution(bundle, tmp_path, monkeypatch):
+    local = bundle()
+    oa.load_package(tmp_path, "frpc")
+    with monkeypatch.context() as mp:
+        mp.setattr(oa.po, "OPENWRT_RELEASE_PUBKEY_HEX", "00" * 32)
+        with pytest.raises(ValueError, match="签名"):
+            oa.load_package(tmp_path, "frpc")
+    body = bytearray(local.read_bytes())
+    body[-1] ^= 1
+    local.write_bytes(body)
+    Path(str(local) + ".sha256").write_text(hashlib.sha256(body).hexdigest())
+    with pytest.raises(ValueError, match="SHA-256"):
+        oa.load_package(tmp_path, "frpc")
+
+
+def test_cli_offline_preview_and_dependency(bundle, tmp_path, monkeypatch, capsys):
+    bundle("bt-pan")
+    args = ["addons", "--addon", "bt-pan", "--addon-dir", str(tmp_path)]
+    monkeypatch.setattr(oa.po, "wait_for_openwrt_ssh", lambda *a, **kw: pytest.fail("SSH during preview"))
+    with pytest.raises(ValueError, match="bluetooth"):
+        kit.main(args)
+    bundle("bluetooth")
+    assert kit.main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [x["id"] for x in report["packages"]] == ["bluetooth", "bt-pan"]
+    assert report["network_downloads"] == [] and not report["activation_requested"] and not report["runtime_verified"]
+    with pytest.raises(ValueError, match="--plan"):
+        kit.main([*args, "--execute"])
+    with pytest.raises(ValueError, match="OpenWrt"):
+        kit.main([*args, "--profile", "1-android-ufi"])
+
+
+def _runtime(packages, count=268):
+    image, btf, modules = oa.KERNEL_BUILDS[count]
+    return dict(arch="aarch64", kernel=oa.KERNEL, release=True, count=count, btf=btf, modules=modules,
+                udc=True, image=image, store=list(oa.STORE_LIMITS)[-1], manager=sorted(oa.MANAGERS)[0], missing=[],
+                key=hashlib.sha256(oa._publisher()).hexdigest(), root="root", boot="boot", enabled="f"*64,
+                items={p.name: dict(active=False, floor="", pack=None) for p in packages},
+                free=[100 * oa.MIB, 100 * oa.MIB])
+
+
+def _existing(p):
+    return dict(version=p.pin.version, payload=oa._payload_digest(p.manifest["files"]),
+                requires=p.manifest["requires_addons"], paths=p.manifest["requires_paths"])
+
+
+def _packages(bundle, folder, *names):
+    for name in names:
+        bundle(name)
+    return [oa.load_package(folder, n) for n in names]
+
+
+def test_same_release_old_kernel_and_store_limits(bundle, tmp_path, monkeypatch):
+    hw, bt, dae = _packages(bundle, tmp_path, "hw-lab", "bluetooth", "dae-proxy")
+    monkeypatch.setattr(oa, "sha256_file", lambda p: oa.OLD_BASE_IMAGE)
+    for p in (hw, bt):
+        with pytest.raises(ValueError, match="模块"):
+            oa.check_base([p], tmp_path)
+    oa._check_runtime(_runtime([bt], 256), [bt])
+    with pytest.raises(ValueError, match="268"):
+        oa._check_runtime(_runtime([hw], 256), [hw])
+    with pytest.raises(ValueError, match="20 MiB"):
+        oa.check_base([dae._replace(unpacked=21 * oa.MIB)], tmp_path)
+    legacy = dict(_runtime([dae], 248), btf="", modules=oa.LEGACY_MODULES)
+    with pytest.raises(ValueError, match="268"):
+        oa._check_runtime(legacy, [dae])
+    oa._check_runtime(_runtime([hw]), [hw])
+
+
+@pytest.mark.parametrize("change", [
+    dict(arch="arm"), dict(kernel="6.12"), dict(count=248), dict(btf="other"), dict(modules="other"),
+    dict(store="other"), dict(manager="other"), dict(key="unknown"), dict(udc=False), dict(release=False),
+    dict(missing=["/usr/bin/python3"]), dict(free=[0, 0]), dict(image="different"),
+])
+def test_runtime_refusals_before_upload(bundle, tmp_path, monkeypatch, change):
+    packs = _packages(bundle, tmp_path, "hw-lab")
+    monkeypatch.setattr(oa, "_probe", lambda *a: dict(_runtime(packs), **change))
+    monkeypatch.setattr(oa, "_transfer", lambda *a: pytest.fail("uploaded"))
+    with pytest.raises((RuntimeError, ValueError)):
+        oa.install(None, packs, tmp_path / "report.json", PROFILE, "1"*64, "b")
+
+
+@pytest.mark.parametrize("problem", ["higher", "modified", "floor", "inconsistent", "paths"])
+def test_conflict_in_last_item_blocks_whole_selection(bundle, tmp_path, monkeypatch, problem):
+    packs = _packages(bundle, tmp_path, "frpc", "vpn-mesh")
+    info = _runtime(packs)
+    item = info["items"]["vpn-mesh"]
+    item["pack"] = _existing(packs[1])
+    if problem == "floor":
+        item["floor"] = "2.0.0"
+    elif problem == "inconsistent":
+        item.update(active=True, pack=None)
+    else:
+        item["pack"][{"higher":"version", "modified":"payload", "paths":"paths"}[problem]] = "changed"
+    monkeypatch.setattr(oa, "_probe", lambda *a: info)
+    monkeypatch.setattr(oa, "_transfer", lambda *a: pytest.fail("partial upload"))
+    with pytest.raises(RuntimeError):
+        oa.install(None, packs, tmp_path / "report.json", PROFILE, "1"*64, "b")
+
+
+@pytest.mark.parametrize("lost_ack", [False, True])
+def test_restart_after_failed_import_no_overwrite(bundle, tmp_path, monkeypatch, lost_ack):
+    packs = _packages(bundle, tmp_path, "frpc", "task-scheduler")
+    info = _runtime(packs)
+    calls = []
+    report = tmp_path / "report.json"
+
+    def put(ssh, p, initial):
+        calls.append(p.name)
+        if len(calls) != 2 or lost_ack:
+            info["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
+        if len(calls) == 2:
+            raise TimeoutError("simulated")
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    with pytest.raises(TimeoutError):
+        oa.install(None, packs, report, PROFILE, "1"*64, "b")
+    result = json.loads(report.read_bytes())
+    assert result["status"] == "INCOMPLETE" and result["pending"] == ["task-scheduler"]
+    info["boot"] = "after reboot"
+    info["items"]["frpc"]["active"] = True
+    final = oa.install(None, packs, report, PROFILE, "1"*64, "b")
+    assert final["status"] == "ADDONS_IMPORTED" and final["previously_active"] == ["frpc"]
+    assert calls == (["frpc", "task-scheduler"] if lost_ack else ["frpc", "task-scheduler", "task-scheduler"])
+    assert final["pending"] == [] and not final["activation_requested"]
+
+
+@pytest.mark.parametrize("fault", ["missing", "boot", "root", "enabled", "active", "floor"])
+def test_no_success_on_ambiguous_readback(bundle, tmp_path, monkeypatch, fault):
+    packs = _packages(bundle, tmp_path, "frpc", "vpn-mesh")
+    info = _runtime(packs)
+    def put(ssh, p, initial):
+        assert p.name == "frpc"
+        if fault != "missing":
+            info["items"][p.name].update(pack=_existing(p), active=fault == "active",
+                                         floor="" if fault == "floor" else p.pin.version)
+        if fault in ("root", "boot", "enabled"):
+            info[fault] = "other"
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    with pytest.raises(RuntimeError, match="读回"):
+        oa.install(None, packs, tmp_path / "report.json", PROFILE, "1"*64, "b")
+
+
+@pytest.mark.parametrize("failure", ["", "resync", "changed", "failed", "unsafe"])
+def test_store_protocol_never_activates_or_falls_back_online(bundle, tmp_path, monkeypatch, failure):
+    p, = _packages(bundle, tmp_path, "frpc")
+    calls = []
+    put = Mock()
+    fs = Mock()
+    def run(ssh, cmd, **kw):
+        calls.append(cmd)
+        if "mktemp" in cmd:
+            return 0, ("/tmp/../elsewhere" if failure == "unsafe" else "/tmp/f50pro-addon.1234567890"), ""
+        if " apply " in cmd:
+            assert "--file /tmp/f50pro-addon.1234567890/pack.tar.gz" in cmd
+            assert "apply --pack frpc" in cmd and p.pin.sha256 in cmd
+            assert "allow-unsigned" not in cmd and " enable " not in cmd and "reboot" not in cmd
+            return int(failure == "failed"), json.dumps(dict(
+                ok=1, id="frpc", action="upgraded_pack", previous_version="old" if failure=="changed" else "",
+                version=p.pin.version, active_resynced=failure=="resync")), ""
+        assert cmd.startswith("rm -f ") and "rmdir" in cmd
+        return 0, "", ""
+    monkeypatch.setattr(oa.po, "ssh_run", run)
+    monkeypatch.setattr(oa.po, "open_remote_fs", lambda s: fs)
+    monkeypatch.setattr(oa.po, "sftp_put_bytes", put)
+    if failure:
+        with pytest.raises(RuntimeError):
+            oa._transfer(None, p, _runtime([p]))
+    else:
+        oa._transfer(None, p, _runtime([p]))
+    if failure == "unsafe":
+        assert len(calls) == 1 and not put.called
+    else:
+        put.assert_called_once_with(fs, p.archive, "/tmp/f50pro-addon.1234567890/pack.tar.gz", mode=0o600)
+        fs.close.assert_called_once()
+        assert len(calls) == 3
+
+
+def test_probe_read_only(monkeypatch, bundle, tmp_path):
+    packs = _packages(bundle, tmp_path, "frpc")
+    compile(oa._PROBE, "<remote-probe>", "exec")
+    run = Mock(return_value=(1, "", "raw detail"))
+    monkeypatch.setattr(oa.po, "ssh_run", run)
+    with pytest.raises(RuntimeError, match="商店") as error:
+        oa._probe(None, packs, True)
+    assert "raw detail" not in str(error.value)
+    cmd = run.call_args.args[1]
+    assert "python3 -B -c" in cmd and "pack-switch.json" in cmd and "frpc" in cmd
+    assert " enable " not in cmd and " apply " not in cmd and "subprocess" not in cmd
+
+
+def test_gui_binds_dependency_and_digest(bundle, tmp_path):
+    from gui.flasher_app import _OPTIONAL_ADDONS, _addon_args, _addon_approval
+    assert set(_OPTIONAL_ADDONS["Stage 3"]) == set(oa.STAGE3)
+    assert set(_OPTIONAL_ADDONS["Stage 2"]) == set(oa.CATALOG) - set(oa.STAGE3) - {"bluetooth"}
+    cfg = dict(profile=PROFILE, addons=["bt-extras"], addon_dir=str(tmp_path))
+    packages = _packages(bundle, tmp_path, "bluetooth", "bt-extras")
+    data = oa.preview(packages, PROFILE, "a"*64)
+    ap = _addon_approval(cfg, {"optional_addons": data})
+    assert "bluetooth" in ap["addon_note"]
+    cli = _addon_args(cfg, ap)
+    assert cli == ["--addon-dir", str(tmp_path), "--addon", "bt-extras",
+                   "--expected-addons-sha256", data["addons_sha256"]]
+    for new in (dict(addons=[]), dict(addon_dir="changed")):
+        with pytest.raises(ValueError):
+            _addon_args({**cfg, **new}, ap)
+    data["packages"].pop(0)
+    with pytest.raises(ValueError):
+        _addon_approval(cfg, {"optional_addons": data})
+
+
+def test_gui_default_and_reapproval(monkeypatch, tmp_path):
+    from test_gui_flasher import _run_gui_hook
+
+    def hook(app):
+        cfg = app._snapshot_config(strict=False)
+        assert not cfg["addons"] and cfg["addon_dir"] == "" and len(app.addon_vars) == 15
+        app.addon_dir_var.set(str(tmp_path))
+        app.addon_vars["vpn-mesh"].set(True)
+        current = app._snapshot_config(strict=False)
+        assert current["addons"] == ["vpn-mesh"] and current["addon_dir"] == str(tmp_path)
+        current.update(session_dir=str(current["session_dir"]), kit_root=str(current["kit_root"]))
+        assert app._matches_selection(current)
+        app._approved_plan = current
+        app.addon_vars["vpn-mesh"].set(False)
+        assert not app._matches_selection(current) and app._approved_plan is None
+    _run_gui_hook(monkeypatch, tmp_path, hook)
+
+
+def test_auto_resume_unchanged_old_plan_and_reordered_approval(monkeypatch, bundle, tmp_path, flashed):
+    session, sha, argv = flashed
+    done = _no_device(monkeypatch)
+    monkeypatch.setenv("F50PRO_PATCH_PUBKEY_HEX", oa.po.OPENWRT_RELEASE_PUBKEY_HEX)
+    bundle()
+    opts = ["--addon-dir", str(tmp_path), "--addon", "frpc"]
+    assert kit.main([*argv, *opts]) == 0
+    preview = json.loads((session / "auto_dry_run_report.json").read_bytes())
+    assert preview["already_flashed"] and preview["build"]["plan_sha256"] == sha
+    args = [*argv, "--execute", "--resume", "--expected-plan-sha256", sha, *opts]
+    monkeypatch.setattr(kit, "execute_flash", lambda *a, **k: pytest.fail("flashed again"))
+    monkeypatch.setattr(kit, "build_profile", lambda **k: pytest.fail("replaced plan"))
+    with pytest.raises(ValueError, match="--expected-addons"):
+        kit.main(args)
+    assert not done
+    confirmed = [*args, "--expected-addons-sha256", preview["optional_addons"]["addons_sha256"]]
+    bundle("task-scheduler")
+    with pytest.raises(ValueError, match="批准"):
+        kit.main([*confirmed, "--addon", "task-scheduler"])
+    assert not done
+    def install(args, packages, path, digest, auth):
+        assert [p.name for p in packages] == ["frpc"] and digest == sha
+        assert kit._check_addon_plan(args, path, digest)["profile"] == args.profile
+        done.append("addons")
+        return {"imported": ["frpc"]}
+    monkeypatch.setattr(kit, "_install_addons", install)
+    assert kit.main(confirmed) == 0
+    assert done == ["openwrt", "android", "addons"]
+    assert kit._plan_digest(session / "build/flash_plan.json") == sha
+    monkeypatch.setattr(kit, "verify_environment", lambda **kw: {"overall_status": "FAIL"})
+    with pytest.raises(RuntimeError, match="基础系统"):
+        kit.main(confirmed)
+    assert done.count("addons") == 1
+
+
+@pytest.mark.parametrize("slot", ["a", "b"])
+def test_standalone_rechecks_original_device_and_slot(monkeypatch, bundle, tmp_path, flashed, slot):
+    session, sha, _ = flashed
+    packages = _packages(bundle, tmp_path, "frpc")
+    path = session / "build/flash_plan.json"
+    profile = json.loads(path.read_bytes())["profile"]
+    digest = oa.preview(packages, profile, sha)["addons_sha256"]
+    argv = ["addons", "--profile", profile, "--plan", str(path), "--addon-dir", str(tmp_path), "--addon", "frpc",
+            "--expected-plan-sha256", sha, "--expected-addons-sha256", digest, "--execute"]
+    ssh = Mock()
+    connect = Mock(return_value=ssh)
+    monkeypatch.setattr(oa.po, "wait_for_openwrt_ssh", connect)
+    monkeypatch.setattr(oa.po, "verify_openwrt_target_identity", Mock())
+    monkeypatch.setattr(oa.po, "_probe_remote_identity_and_usb_mode", lambda *a, **k: {"linux_slot":slot})
+    monkeypatch.setattr(oa.po, "_detect_modular_openwrt", lambda s: {"is_modular": True})
+    call = Mock(return_value={"status":"ADDONS_IMPORTED"})
+    monkeypatch.setattr(oa, "install", call)
+    with pytest.raises(ValueError, match="SSH"):
+        kit.main(argv)
+    assert not connect.called
+    argv += ["--ssh-host-key-sha256", "7"*64]
+    if slot == json.loads(path.read_bytes())["openwrt_slot"]:
+        assert kit.main(argv) == 0 and call.call_count == 1
+    else:
+        with pytest.raises(RuntimeError, match="slot"):
+            kit.main(argv)
+        assert not call.called
+    ssh.close.assert_called_once()
+    assert connect.call_args.kwargs["pinned_host_key"] == "7"*64
+    assert not connect.call_args.kwargs["auto_recover_broken_ncm_serial"]
+
+
+@pytest.mark.parametrize("name", oa.STAGE3)
+def test_all_stage3_need_signed_reference_and_268(name, tmp_path, bundle):
+    packs = _packages(bundle, tmp_path, *oa.resolve([name]))
+    with pytest.raises(ValueError, match="内核参考包"):
+        kit.main(["addons", "--addon", name, "--addon-dir", str(tmp_path)])
+    for count in (248, 256):
+        with pytest.raises(ValueError, match="268"):
+            oa._check_runtime(_runtime(packs, count), packs)
+    oa._check_runtime(_runtime(packs), packs)
+    assert oa.preview(packs, PROFILE)["packages"][-1]["kernel_reference_sha256"] == oa.KERNEL_SHA
+
+
+@pytest.mark.parametrize("problem", ["btf", "image", "modules", "release", "abi", "ok"])
+def test_signed_kernel_reference_in_memory(monkeypatch, tmp_path, problem):
+    def sha(data):
+        return hashlib.sha256(data).hexdigest()
+    image = b"reference"
+    btf = "0" * 64
+    data = b"\x7fELF\x02\x01" + b"\x00"*12 + b"\xb7\x00" + f"vermagic={oa.KERNEL} SMP mod_unload aarch64\x00".encode()
+    mods = {f"sample{i}.ko":sha(data) for i in range(268)}
+    monkeypatch.setitem(oa.KERNEL_BUILDS, 268, (sha(image), btf, oa._modules_digest(mods)))
+    archive = io.BytesIO()
+    with tarfile.open(mode="w:gz", fileobj=archive) as tf:
+        def add(path, raw):
+            t = tarfile.TarInfo("./" + path)
+            t.size = len(raw)
+            tf.addfile(t, io.BytesIO(raw))
+        add("Image", image if problem != "image" else b"wrong")
+        add("btf.sha256", btf.encode() if problem != "btf" else b"wrong")
+        add("kernel.release", oa.KERNEL.encode() if problem != "release" else b"other")
+        for name in mods:
+            add("modules/" + name, b"missing" if problem=="abi" else data + (b"extra" if problem=="modules" else b""))
+    monkeypatch.setattr(oa, "_archive", lambda *a: archive.getvalue())
+    if problem == "ok":
+        oa.verify_kernel_reference(tmp_path)
+    else:
+        with pytest.raises(ValueError, match="内核"):
+            oa.verify_kernel_reference(tmp_path)
+
+
+def test_reflash_unavailable_before_preflight_or_backup(monkeypatch, tmp_path, bundle):
+    bundle("adguardhome")
+    monkeypatch.setattr(kit, "fetch_and_extract", lambda **kw: {})
+    monkeypatch.setattr(kit, "assert_preflight_ready", lambda **kw: pytest.fail("started device work"))
+    monkeypatch.setattr(oa, "sha256_file", lambda p: "unrecognized")
+    args = ["auto", "--profile", PROFILE, "--execute", "--work-dir", str(tmp_path),
+            "--addon-dir", str(tmp_path), "--addon", "adguardhome"]
+    with pytest.raises(ValueError, match="内核"):
+        kit.main(args)
+    with pytest.raises(ValueError, match="公钥"):
+        kit.main([*args, "--skip-openwrt-updater"])
+    with pytest.raises(ValueError, match="OpenWrt"):
+        kit.main([*args, "--stay-android"])
+
+
+def test_key_override_and_old_store_refusal(tmp_path, bundle):
+    oa.check_updater(pm.ed25519_pubkey_to_usign(oa.po.OPENWRT_RELEASE_PUBKEY_HEX))
+    with pytest.raises(ValueError, match="公钥"):
+        oa.check_updater(pm.ed25519_pubkey_to_usign("11" * 32))
+    packs = _packages(bundle, tmp_path, "frpc", "cloudflared")
+    info = dict(_runtime(packs, 248), modules=oa.LEGACY_MODULES, store=list(oa.STORE_LIMITS)[0])
+    oa._check_runtime(info, packs[:1])
+    with pytest.raises(ValueError, match="20 MiB"):
+        oa._check_runtime(info, [packs[1]._replace(unpacked=21 * oa.MIB)])
+    with pytest.raises(RuntimeError, match="BTF"):
+        oa._check_runtime(dict(info, btf="other"), packs[:1])

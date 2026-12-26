@@ -490,6 +490,7 @@ _KIT_SCRIPT_MODULES = frozenset(
         "flash_images",
         "host_network",
         "inspect_backup",
+        "optional_addons",
         "kit",
         "provision_android",
         "provision_openwrt",

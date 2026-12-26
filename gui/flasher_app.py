@@ -969,6 +969,61 @@ def _snapshot_worker_runtime_assets(kit_root: Path) -> dict[str, bytes]:
     return blobs
 
 
+_OPTIONAL_ADDONS = {
+    "Stage 3": ("dae-proxy", "vpn-mesh", "bt-extras", "usb-peripherals", "storage-pro", "hw-lab"),
+    "Stage 2": ("task-scheduler", "terminal-qos", "bt-pan", "nfc-writer", "nas-share",
+                "net-toolkit", "adguardhome", "frpc", "cloudflared"),
+}
+
+
+def _addon_args(cfg: dict, approved: dict | None = None) -> list[str]:
+    names = cfg.get("addons") or []
+    if approved is not None and (approved.get("addons", []) != names
+                                 or approved.get("addon_dir", "") != cfg.get("addon_dir", "")):
+        raise ValueError("扩展选择已更改，请重新预览")
+    if not names:
+        return []
+    if cfg["profile"] not in ("2-dual-stock-openwrt", "3-dual-full") or not cfg.get("addon_dir"):
+        raise ValueError("可选扩展需要方案 2 或 3 和本地签名包目录")
+    args = ["--addon-dir", cfg["addon_dir"]]
+    for name in names:
+        args.extend(["--addon", name])
+    if approved is not None:
+        if not approved.get("addons_sha256"):
+            raise ValueError("扩展缺少预览摘要")
+        args.extend(["--expected-addons-sha256", approved["addons_sha256"]])
+    return args
+
+
+def _addon_approval(cfg: dict, parsed: dict) -> dict:
+    names = cfg.get("addons") or []
+    if not names:
+        return {}
+    preview = parsed.get("optional_addons") or {}
+    expected = []
+    for name in names:
+        if name in ("bt-pan", "bt-extras") and "bluetooth" not in expected:
+            expected.append("bluetooth")
+        expected.append(name)
+    rows = preview.get("packages") or []
+    digest = str(preview.get("addons_sha256") or "")
+    if ([r["id"] for r in rows] != expected or preview.get("activation_requested") is not False
+            or preview.get("install_only") is not True or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)):
+        raise ValueError("预览未确认扩展包、依赖或摘要，请核对工具版本")
+    note = "仅导入商店，不启用或注册菜单。运行时兼容性待核验。\n" + "、".join(expected) + "\n"
+    for row in rows:
+        if row.get("requirements"):
+            note += f"{row['id']} {row['requirements']}\n"
+        if not row["legacy_store_supported"]:
+            note += f"{row['id']} 超过旧商店解包上限\n"
+    if any(row["stage"] == 3 for row in rows):
+        note += "Stage 3 候选包要求已匹配的 268 模块内核。不会换内核。\n"
+    elif "bluetooth" in expected:
+        note += "蓝牙需要 256 或 268 模块。不会换内核。\n"
+    return dict(addons=names, addon_dir=cfg["addon_dir"], addons_sha256=digest, addon_note=note)
+
+
 _WORKER_KIT_SCRIPT_MODULES = frozenset(
     {
         "brom_backup",
@@ -978,6 +1033,7 @@ _WORKER_KIT_SCRIPT_MODULES = frozenset(
         "flash_images",
         "host_network",
         "inspect_backup",
+        "optional_addons",
         "kit",
         "provision_android",
         "provision_openwrt",
@@ -1681,6 +1737,10 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self.auto_check_updates_var = tk.BooleanVar(value=bool(prefs.get("auto_check_updates", True)))
             self.profile_var = tk.StringVar(value="3-dual-full")
             self.openclash_var = tk.BooleanVar(value=True)
+            self.addon_dir_var = tk.StringVar(value="")
+            self.addon_vars = {name: tk.BooleanVar(value=False) for ids in _OPTIONAL_ADDONS.values() for name in ids}
+            for var in [self.addon_dir_var, *self.addon_vars.values()]:
+                var.trace_add("write", lambda *_: self._invalidate_approved_plan())
             self.webui_host_var = tk.StringVar(value="auto")
             self._detected_webui_host = ""
             self._webui_host_edit_seq = 0
@@ -1761,6 +1821,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 "offline": offline,
                 "profile": self.profile_var.get(),
                 "openclash": bool(self.openclash_var.get()),
+                "addons": [name for name, var in self.addon_vars.items() if var.get()],
+                "addon_dir": self.addon_dir_var.get().strip() if any(v.get() for v in self.addon_vars.values()) else "",
                 "webui_host": webui_host,
                 "webui_pw": webui_pw,
                 "wifi_ssid": wifi_ssid,
@@ -2154,6 +2216,34 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 style="Card.TCheckbutton",
                 command=self._invalidate_approved_plan,
             ).pack(anchor="w", pady=(4, 0))
+
+            panel = tk.Frame(c1.inner, bg=PALETTE["card"])
+
+            def toggle_addons() -> None:
+                if panel.winfo_manager():
+                    panel.pack_forget()
+                else:
+                    panel.pack(fill="x", pady=4)
+
+            def choose_addons() -> None:
+                path = filedialog.askdirectory(title="选择本地签名扩展目录", mustexist=True)
+                if path:
+                    self.addon_dir_var.set(path)
+
+            ttk.Button(c1.inner, text="展开或收起离线扩展选择（默认全关）",
+                       command=toggle_addons).pack(anchor="w", pady=4)
+            ttk.Label(panel, text="仅方案 2 / 3，收起保留勾选。导入后不启用。蓝牙自动补依赖，Stage 3 需 268 模块。",
+                      style="Muted.TLabel").pack(anchor="w")
+            location = tk.Frame(panel, bg=PALETTE["card"])
+            location.pack(fill="x", pady=4)
+            ttk.Button(location, text="签名包目录", command=choose_addons).pack(side="left")
+            ttk.Entry(location, textvariable=self.addon_dir_var).pack(side="left", fill="x", expand=True)
+            for stage, ids in _OPTIONAL_ADDONS.items():
+                group = ttk.LabelFrame(panel, text=stage)
+                group.pack(fill="x", pady=2)
+                for i, name in enumerate(ids):
+                    ttk.Checkbutton(group, text=name, variable=self.addon_vars[name],
+                                    style="Card.TCheckbutton").grid(row=i // 3, column=i % 3, sticky="w", padx=8)
 
             c2 = self._make_card(pad)
             c2.pack(fill="x", pady=(0, 10))
@@ -4141,6 +4231,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 ]
                 if cfg["openclash"] and prof in ("2-dual-stock-openwrt", "3-dual-full"):
                     args.append("--openclash")
+                args.extend(_addon_args(cfg))
                 self.log_from_worker("正在执行 100% 离线干跑预览（不接触设备、不联网）...", "INFO")
                 rc, out = self._run_subprocess_streaming(
                     build_worker_command("--run-kit", cfg["kit_root"], args), cfg=cfg, timeout_sec=180.0
@@ -4194,6 +4285,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if resume_only and prof == "3-dual-full" and (len(resume_sha) != 64 or any(c not in "0123456789abcdef" for c in resume_sha)):
                     raise RuntimeError("旧计划预览缺少新版安卓镜像摘要，无法授权。")
                 approved = {
+                    **_addon_approval(cfg, parsed),
                     "profile": prof,
                     "session_dir": str(cfg["session_dir"]),
                     "openclash": cfg["openclash"],
@@ -4223,6 +4315,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     f"• BROM 写入分区清单：\n{op_lines or '  (无 BROM 写入)'}"
                     f"{a_stage_txt}\n"
                 )
+                summary += approved.get("addon_note", "")
                 if resume_only:
                     summary += "\n旧计划仅可续跑。上面的 BROM 操作已经完成，不会再次执行。\n"
                     if resume_sha:
@@ -4308,6 +4401,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 plan.get("profile") == self.profile_var.get()
                 and plan.get("session_dir") == str(Path(self.session_dir_var.get()))
                 and plan.get("openclash") == bool(self.openclash_var.get())
+                and plan.get("addons", []) == [n for n, v in self.addon_vars.items() if v.get()]
+                and (not plan.get("addons") or plan.get("addon_dir") == self.addon_dir_var.get().strip())
                 and plan.get("kit_root") == str(self.active_kit_root)
             )
 
@@ -4330,7 +4425,9 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             ops = ap.get("operations") or []
             op_names = ", ".join(str(o.get("partition")) for o in ops) or "(仅配网)"
             a_stage_note = ap.get("android_a_stage_summary") or ""
+            addon_note = ap.get("addon_note", "")
             confirm_msg = (
+                f"{addon_note}"
                 f"即将按已批准的干跑计划正式刷入，请核对最终绑定信息：\n\n"
                 f"• 刷机方案：{cur_prof}\n"
                 f"• 槽位布局：{ap.get('slot_note', '自动按本机备份槽位映射')}\n"
@@ -4355,6 +4452,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 ) if resume_sha else ""
                 if not messagebox.askyesno(
                     "继续完成旧计划",
+                    f"{addon_note}"
                     f"方案 {cur_prof} 的 BROM 写入和读回校验已经完成，不会重刷。\n\n{note}"
                     "请保持 USB 连接和供电。确认继续吗？", icon="warning",
                 ):
@@ -4367,6 +4465,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 }.get(cur_prof, ("OpenWrt 的设置", " OpenWrt"))
                 choice = messagebox.askyesnocancel(
                     "分区上次已经写好",
+                    f"{addon_note}"
                     f"上次已经按这份计划写完全部分区并核对通过，只差后面的步骤（{rest}）。\n\n"
                     f"选「是」：接着完成后面的步骤，不重写分区（推荐）。设备要先开机进入{system}。\n"
                     "选「否」：重新写入全部分区。设备开过机后，通常要先用新的空目录重新备份才能重写。\n\n"
@@ -4404,6 +4503,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                         args.extend(["--expected-resume-init-boot-sha256", resume_sha])
                 if cfg["offline"]:
                     args.append("--offline-only")
+                args.extend(_addon_args(cfg, ap))
                 secrets_payload: dict[str, str] = {}
                 if cfg["webui_pw"] != "":
                     secrets_payload["webui_password"] = cfg["webui_pw"]
@@ -4420,7 +4520,9 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                         secrets_payload["root_password"] = cfg["custom_root_pw"]
                     if cfg["openclash"]:
                         args.append("--openclash")
-                    if _verifier_pm().resolve_patch_signing_pubkey(None) is None:
+                    # When importing, the verified worker must check its own
+                    # publisher/key binding. Never silently opt out of that check.
+                    if not cfg.get("addons") and _verifier_pm().resolve_patch_signing_pubkey(None) is None:
                         args.append("--skip-openwrt-updater")
                         self.log_from_worker(
                             "[WARN] 当前构建未内置发布者 Ed25519 公钥，已自动附加 --skip-openwrt-updater，避免无签名公钥导致配网阻断。",
@@ -4452,6 +4554,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     raise _DiagnosedTaskError(f"刷机流程中断（exit={rc}）：{diag['title']}", diag)
 
                 lock.release()
+                if cfg.get("addons"):
+                    self.log_from_worker("[OK] 已核对扩展商店内容，保留原启用状态。详见 build/optional-addons.json。", "OK")
                 self.log_from_worker("[OK] 恭喜！一键刷机、自动配网与端到端验收全部通过！", "OK")
                 self._post_ui(
                     "call", lambda sdir=cfg["session_dir"], prof=cfg["profile"]: self._show_success_credentials_popup(sdir, prof)

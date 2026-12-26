@@ -1,0 +1,563 @@
+"""Optional F50 Pro store packages. Local publisher-signed inputs only.
+
+The release catalog is part of the verified tool code. The legacy store index,
+the local directory and adjacent checksum files cannot add trust anchors.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shlex
+import sys
+import tarfile
+from typing import Any, NamedTuple
+
+import provision_openwrt as po
+from common import PROFILES, has_link_or_reparse_in_ancestry, sha256_file, write_json
+
+MIB = 1 << 20
+KERNEL = "6.12.94-u30pro-p1"
+STAGE3 = ("dae-proxy", "vpn-mesh", "bt-extras", "usb-peripherals", "storage-pro", "hw-lab")
+BT = ("bt-extras", "bt-pan")
+OLD_BASE_IMAGE = "e16a720662e551192317d35edcf85889c086a20a64436b92e42d1f171b1bf846"
+KERNEL_ARCHIVE = "f50pro-kernel-6.12.94-u30pro-p1-btf-bt-independent.tar.gz"
+KERNEL_SHA = "5aa9d36ee4a498c0a78bb82352c9e5d2aca3433154fb4d9bcd462920f4e2759a"
+REQUIREMENTS = {
+    "dae-proxy": "需匹配 BTF，实际 bpffs 挂载和 tc 分流未验收",
+    "vpn-mesh": "IPsec、Mesh、SCTP 及外部 bat0 归属未验收",
+    "bt-extras": "需 BlueZ、适配器和供电。仅 GATT 客户端，未提供配网服务或实际输入处理",
+    "usb-peripherals": "需 Host 模式与外部供电。无输入处理，串口、打印和备用网络未验收",
+    "storage-pro": "文件系统、挂载、加密及共享服务需独立验收",
+    "hw-lab": "需 USB 控制器。未提供完整 ADB/MTP、A2DP 或硬件加速证明",
+    "bluetooth": "需 BlueZ、D-Bus 和适配器。256 模块缺少板载射频驱动",
+    "bt-pan": "需要蓝牙适配器与已配对的 PAN 对端",
+    "task-scheduler": "依赖 cron",
+    "terminal-qos": "依赖 nftables 和 tc",
+    "nfc-writer": "依赖 I2C 总线和兼容标签",
+    "nas-share": "需专用共享路径",
+    "net-toolkit": "需可用 LAN 接口",
+    "adguardhome": "需可用监听端口",
+    "frpc": "需另配 FRP 服务端",
+    "cloudflared": "需另配隧道凭据",
+}
+
+
+class Pin(NamedTuple):
+    version: str
+    size: int
+    sha256: str
+
+
+# Pinned subset of the modular docs/optional-addons.json (SHA-256
+# 4988d15b495f7daa9dd728ef8f91fe5926bd7c8f6f41763d48b834b18d8778e7).
+# Do not select a historical package if a current candidate is missing.
+CATALOG = {
+    "task-scheduler": Pin("1.0.0-hardened", 21140, "8b4e0c4a19cf6f78e44be83bfb3ec3c718c7bf6245667a4ae6fe8b5111a8f451"),
+    "terminal-qos": Pin("1.0.0-hardened", 18186, "670f612b7227be55652cc8d0d6d122bdefe11a8fd6d0e9ad5c77f4d3079fc0bf"),
+    "bt-pan": Pin("1.0.0-hardened", 12361, "a274f0bb880059ca808f9416d4f0f0fc08fca351a7795fb0f0a1060e901a6fe2"),
+    "nfc-writer": Pin("1.0.0-hardened", 12712, "a9b9d6cd9b6861def0f110d3b2c342ac41b5901ebff2641ed7661f63b5d8e4eb"),
+    "nas-share": Pin("1.0.0-hardened", 194365, "b23d0ba51385d9b3f368da0a2dbc1ec2d253b87cfe06355d036232e1d79162e8"),
+    "net-toolkit": Pin("1.0.0-hardened", 578798, "ed43b395fa4b6a249acaec5cadcdd6f682960190e42d2b94d01baa4b5dbf192c"),
+    "adguardhome": Pin("1.0.0-hardened", 11712171, "c71c0dcabb316a3868e4aff095dda795a221a61ca24c1d27688d459232c2b9c1"),
+    "frpc": Pin("1.0.0-hardened", 5701393, "1db2a7f2b976db74c9602a4d25117fa86ae44526899a278947e07d70211fd839"),
+    "cloudflared": Pin("1.0.0-hardened", 9207820, "a3b3a2abd2ca5a6e5757653b8e9f58d261b7cea14a570f41676c085a7ffa04ae"),
+    "dae-proxy": Pin("1.0.1-hardened", 12378803, "e9010bd8a42c1b4552320c752ca069b72372d526fcab5dc79954c0a0e30f876c"),
+    "vpn-mesh": Pin("1.0.1-hardened", 1091746, "cba6813e6abb98899d6bc07f839d95bd4e00633637398d87dbaa9c64b104cfb9"),
+    "bt-extras": Pin("1.0.2-hardened", 16275, "862332706ddea7f1571f526e6fc8d567ca69af44f46eb5727913c38c8bc329ac"),
+    "usb-peripherals": Pin("1.0.2-hardened", 668099, "f99abe9d19052b3c0e9ae0d0545c021f22ee1bdd28333d120604fb9b39073464"),
+    "storage-pro": Pin("1.0.1-hardened", 4095179, "93a5493536faeaa0af3e80ec8a8a5d19a736b85a3f36b32b64c527ae7dc6572f"),
+    "hw-lab": Pin("1.0.1-hardened", 542216, "2623d9ceea7a78a12da50fc149c09a46b8d373909498908be56e57699db3ab50"),
+    "bluetooth": Pin("1.0.2-hardened", 2665303, "9cb65a42ca3b97fbf4e3dd430a752d49078d300431cecdfa8ed8359225004bcc"),
+}
+
+# Wrapped image, full BTF digest, and digest of every module basename and SHA-256.
+KERNEL_BUILDS = {
+    248: (
+        "218914f494bde25349a73ef8e4590bfdcb87eea8072cc2e3f617c78e0330c252",
+        "c6c35c910cbf612e1328957e64eca37367cbba000a09df6755140f5f5fc809e2",
+        "35272151d9f1353f8a4c24cca02e110b1bddce85433940bf23f9baa431fed4c3",
+    ),
+    256: (
+        "6caeab0f570bc874411151fca248da95dc0db0a0a65cbde69cacd78ca4e06b93",
+        "c6c35c910cbf612e1328957e64eca37367cbba000a09df6755140f5f5fc809e2",
+        "847c909aebc53feea1bed16e2f76e537f2ce7e1e5a825a2bea58090e40103ae0",
+    ),
+    268: (
+        "38d91dd2d5377f308fe3267ae4be0d6741c8bf0cbb8e41651f378957cf3a1378",
+        "649edbd7cb8e1786f2791169448be9faa15c44a265440ffe9e603fb4526df9f9",
+        "de2756dee8a3f3282bdfd07422b92be1b6ce417d787c79096417dfa484f6c0ec",
+    ),
+}
+LEGACY_MODULES = "3c6a719365f7cd059f02ba64fb2f18ccb160c44ab22fdfad17bfe1b9d675b9c1"
+
+
+class Package(NamedTuple):
+    name: str
+    pin: Pin
+    archive: bytes
+    manifest: dict[str, Any]
+    unpacked: int
+
+
+def resolve(names: list[str]) -> list[str]:
+    ordered = []
+    for name in names:
+        if name not in CATALOG:
+            raise ValueError(f"未知扩展 {name!r}，仅接受内置受信清单中的 ID。")
+        for dep in (["bluetooth", name] if name in BT else [name]):
+            if dep not in ordered:
+                ordered.append(dep)
+    return ordered
+
+
+def _read(path: Path, limit: int) -> bytes:
+    if has_link_or_reparse_in_ancestry(path) or not path.is_file() or path.stat().st_size > limit:
+        raise ValueError(f"缺少普通文件、链接不安全或大小超限 {path.name}")
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if not raw or len(raw) > limit:
+        raise ValueError(f"无效的文件大小 {path.name}")
+    return raw
+
+
+def _verify(data: bytes, signature: bytes, label: str) -> None:
+    pm = sys.modules.get("_f50_shell_pm")
+    if pm is None:
+        if not any(getattr(f, "_f50_verified_mem_finder", False) for f in sys.meta_path):
+            if str(po.REPO_ROOT) not in sys.path:
+                sys.path.insert(0, str(po.REPO_ROOT))
+        from gui import patch_manager as pm
+    key = bytes.fromhex(po.OPENWRT_RELEASE_PUBKEY_HEX)
+    if (len(signature.splitlines()) != 2 or not pm.verify_usign_ed25519_bytes(key, data, signature)):
+        raise ValueError(f"{label} usign 签名不匹配")
+
+
+def _unpack(name: str, pin: Pin, raw: bytes) -> tuple[dict[str, Any], int]:
+    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+        body = gz.read(64 * MIB + 1)
+    if len(body) > 64 * MIB:
+        raise ValueError("扩展解包大小超过 64 MiB")
+    with tarfile.open(fileobj=io.BytesIO(body), mode="r:") as tf:
+        entries = {}
+        for item in tf:
+            p = PurePosixPath(item.name)
+            if (not item.isfile() or item.name in entries or item.name != str(p) or p.is_absolute()
+                    or ".." in p.parts or "\\" in item.name or len(entries) >= 2048):
+                raise ValueError("扩展归档成员不安全或重复")
+            entries[item.name] = item
+
+        def take(key: str, limit: int) -> bytes:
+            item = entries.pop(key, None)
+            if item is None or not 0 <= item.size <= limit:
+                raise ValueError(f"缺少或超限的扩展文件 {key}")
+            with tf.extractfile(item) as fh:
+                return fh.read()
+
+        manifest = take("pack-manifest.json", 256 * 1024)
+        _verify(manifest, take("pack-manifest.json.sig", 4096), name + " manifest")
+        doc = json.loads(manifest)
+        if (doc.get("schema_version") != 1 or doc.get("addon") != name or doc.get("version") != pin.version
+                or doc.get("requires_model") != "f50pro" or doc.get("default_in_base") is not False
+                or doc.get("requires_addons") != (["bluetooth"] if name in BT else [])
+                or doc.get("overrides_base_files") or doc.get("restart_services") or doc.get("reload_services")
+                or not doc.get("files") or len(doc["files"]) != doc.get("file_count")):
+            raise ValueError(f"{name} 清单、版本、机型或依赖不匹配")
+        count = 0
+        for f in doc["files"]:
+            key = "files" + f["path"]
+            if (not key.startswith("files/") or key not in entries
+                    or entries[key].mode & 0o7777 != int(f["mode"], 8)):
+                raise ValueError(f"{name} 载荷路径或权限不匹配")
+            data = take(key, f["size"])
+            if len(data) != f["size"] or hashlib.sha256(data).hexdigest() != f["sha256"]:
+                raise ValueError(f"{name} 载荷摘要或长度不匹配")
+            count += len(data)
+        if entries or count != doc.get("total_bytes"):
+            raise ValueError(f"{name} 载荷清单不完整")
+    return doc, len(body)
+
+
+def _archive(root: Path, folder: str, file: str, name: str, expected: str, size: int | None = None) -> bytes:
+    paths = [root / folder / file, root / file]
+    found = [p for p in paths if os.path.lexists(p)]
+    if len(found) != 1:
+        raise ValueError(f"{name} 缺包或来源重复。请仅提供 {folder}/{file} 或根目录同名文件和对应 .sig、.sha256")
+    path = found[0]
+    raw = _read(path, min(size or 20 * MIB, 20 * MIB))
+    digest = hashlib.sha256(raw).hexdigest()
+    checksum = _read(Path(str(path) + ".sha256"), 1024).decode("utf-8-sig").split()
+    if ((size is not None and len(raw) != size) or digest != expected
+            or checksum not in ([digest], [digest, file], [digest, "*" + file])):
+        raise ValueError(f"{name} 版本或 SHA-256 与受信归档不一致")
+    _verify(raw, _read(Path(str(path) + ".sig"), 4096), name)
+    return raw
+
+
+def load_package(root: Path, name: str) -> Package:
+    pin = CATALOG[name]
+    base = f"{name}-{pin.version}"
+    file = f"f50pro-addon-{base}.tar.gz"
+    folder = "rel-25.12.6-independent-kernel-p0" if name == "bluetooth" else base
+    raw = _archive(root, folder, file, name, pin.sha256, pin.size)
+    manifest, unpacked = _unpack(name, pin, raw)
+    return Package(name, pin, raw, manifest, unpacked)
+
+
+def _modules_digest(modules: dict[str, str]) -> str:
+    return hashlib.sha256("".join(f"{n} {modules[n]}\n" for n in sorted(modules)).encode()).hexdigest()
+
+
+def verify_kernel_reference(root: Path) -> None:
+    """Read-only evidence. Never stage this file for transfer or flashing."""
+    raw = _archive(root, "kernel-6.12.94-btf-bt-independent", KERNEL_ARCHIVE, "Stage 3 内核参考包", KERNEL_SHA)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+        image = hashlib.sha256(tf.extractfile("./Image").read()).hexdigest()
+        btf = tf.extractfile("./btf.sha256").read().decode().strip()
+        release = tf.extractfile("./kernel.release").read().decode().strip()
+        modules = {}
+        for member in tf:
+            if member.name.endswith(".ko"):
+                name = PurePosixPath(member.name).name
+                data = tf.extractfile(member).read()
+                if (name in modules or data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\xb7\x00"
+                        or f"vermagic={KERNEL} SMP mod_unload aarch64\x00".encode() not in data):
+                    raise ValueError("内核模块架构或 ABI 不一致")
+                modules[name] = hashlib.sha256(data).hexdigest()
+        if release != KERNEL or len(modules) != 268 or (image, btf, _modules_digest(modules)) != KERNEL_BUILDS[268]:
+            raise ValueError("Stage 3 内核参考包的镜像、BTF 或模块不一致")
+
+
+def add_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--addon", action="append", metavar="ID", help="导入签名扩展，不启用。可重复，默认不选")
+    parser.add_argument("--addon-dir", type=Path, help="包含归档、.sig 和 .sha256 的离线目录")
+    parser.add_argument("--expected-addons-sha256", help="预览确认的扩展及计划组合摘要")
+
+
+def from_args(args) -> list[Package]:
+    selected = resolve(getattr(args, "addon", None) or [])
+    if not selected:
+        if getattr(args, "expected_addons_sha256", None):
+            raise ValueError("缺少已批准的扩展选择")
+        return []
+    if not PROFILES[args.profile]["openwrt"] or getattr(args, "stay_android", False):
+        raise ValueError("可选扩展要求方案 2 或 3 最终进入 OpenWrt")
+    if getattr(args, "skip_openwrt_updater", False):
+        raise ValueError("可选扩展需要可信商店公钥，不能同时跳过更新器")
+    if not getattr(args, "addon_dir", None):
+        raise ValueError("请用 --addon-dir 指定离线签名包目录。v1.4.1 未随附这些独立扩展。")
+    root = Path(os.path.abspath(args.addon_dir))
+    packages = [load_package(root, name) for name in selected]
+    if any(name in STAGE3 for name in selected):
+        verify_kernel_reference(root)
+    targets = set()
+    for p in packages:
+        paths = {row["path"] for row in p.manifest["files"]}
+        if targets.intersection(paths):
+            raise ValueError(f"{p.name} 与其他扩展的文件路径冲突")
+        targets.update(paths)
+    return packages
+
+
+def preview(packages: list[Package], profile: str, plan_sha: str = "") -> dict:
+    entries = [dict(id=p.name, **p.pin._asdict(), requires=p.manifest["requires_addons"],
+                    requirements=REQUIREMENTS.get(p.name, ""),
+                    stage=3 if p.name in STAGE3 else 0 if p.name == "bluetooth" else 2,
+                    kernel_reference_sha256=KERNEL_SHA if p.name in STAGE3 else None,
+                    unpacked_bytes=p.unpacked,
+                    requires_paths=p.manifest["requires_paths"],
+                    requires_modules=[268] if p.name in STAGE3 else
+                    [256, 268] if p.name in (*BT, "bluetooth") else [248, 256, 268],
+                    legacy_store_supported=p.unpacked <= 20 * MIB) for p in packages]
+    binding = json.dumps([profile, plan_sha, entries], sort_keys=True, separators=(",", ":")).encode()
+    return dict(packages=entries, addons_sha256=hashlib.sha256(binding).hexdigest(),
+                install_only=True, activation_requested=False, runtime_verified=False, network_downloads=[],
+                notice="仅导入商店，不注册界面或启动服务。硬件和驱动未验收，旧商店解包上限 20 MiB。")
+
+
+def check_approval(args, packages: list[Package], plan_sha: str) -> None:
+    expected = getattr(args, "expected_addons_sha256", None)
+    if packages and (expected or getattr(args, "expected_plan_sha256", None)):
+        if expected != preview(packages, args.profile, plan_sha)["addons_sha256"]:
+            raise ValueError("扩展选择或计划与批准摘要不符，请重新预览并传入 --expected-addons-sha256")
+
+
+STORE = "/usr/libexec/f50pro-addon-store.py"
+MANAGERS = {
+    "6b5fa398f30e7a21882157b2ae14a95e557f2a8f1b2bffc2ebdb9b8c390d52be",
+    "dbab51112f829c1ef68b7bc07be171768700c148348b4daa54ceff816bcbd909",
+}
+STORE_LIMITS = {
+    "ea3725fa75ecec2cef3d5da7d2ab9687b89b07c8dae2aa4a3be27327c3e27ea2": 20 * MIB,  # 1.2.11
+    "88b0f9340ee38283aa64b30acc04166824287c8d0068a7574d6ef06c5aff5416": 64 * MIB,  # 1.2.19
+}
+
+
+def _publisher() -> bytes:
+    key = bytes.fromhex(po.OPENWRT_RELEASE_PUBKEY_HEX)
+    return b"Ed" + hashlib.sha256(key).digest()[:8] + key
+
+
+def check_updater(key_file: bytes) -> None:
+    if len(key_file.splitlines()) != 2 or base64.b64decode(key_file.splitlines()[1], validate=True) != _publisher():
+        raise ValueError("更新器公钥与扩展发布者不一致")
+
+
+def check_support(packages: list[Package], build: int, limit: int) -> None:
+    problems = []
+    for p in packages:
+        if p.name in STAGE3 and build != 268:
+            problems.append(f"{p.name} 需要 Stage 3 已匹配的 268 模块内核")
+        elif p.name in (*BT, "bluetooth") and build not in (256, 268):
+            problems.append(f"{p.name} 需要已核验的 256 或 268 模块蓝牙内核")
+        if p.unpacked > limit:
+            problems.append(f"{p.name} 解包超过商店 {limit // MIB} MiB 上限，需要已核验的新版商店")
+    if problems:
+        raise ValueError("，".join(problems) + "。工具不会替换内核或更新商店。")
+
+
+def check_base(packages: list[Package], tools: Path) -> None:
+    """Before any reboot or flash, check the base selected for a fresh install."""
+    digest = sha256_file(tools / "openwrt-base" / "Image-6.12.94-u30pro-p1.wrapped")
+    if digest == OLD_BASE_IMAGE:
+        check_support(packages, 248, 20 * MIB)
+        return
+    for count, (image, _, _) in KERNEL_BUILDS.items():
+        if digest == image:
+            # The image alone says nothing about the userspace store.
+            check_support(packages, count, 20 * MIB)
+            return
+    raise ValueError("未识别的内核镜像，无法确认可选扩展兼容性")
+
+
+def _payload_digest(files: list[dict]) -> str:
+    fields = sorted((f["path"], f["size"], int(f["mode"], 8), f["sha256"]) for f in files)
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+
+# Query files directly. Even 'list' on the manager can replay a journal.
+# Return only non-sensitive compatibility evidence, never raw config or credentials.
+_PROBE = r"""
+import base64, hashlib, json, os, re, stat, sys
+from pathlib import Path
+params = json.loads(sys.argv[1])
+base = Path('/mnt/mu300-disk/addons')
+state = base / 'state'
+cfg = Path('/etc/f50pro-updater')
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+def regular(p):
+    if p.is_symlink() or not p.is_file():
+        raise ValueError('expected regular file')
+    return p.read_bytes()
+def load(p):
+    return json.loads(regular(p))
+def check(test):
+    if not test:
+        raise ValueError('unverified store')
+def files_for(p):
+    doc = load(p / 'manifest.json')
+    check(doc['addon'] == p.name)
+    check(doc.get('requires_model') == 'f50pro' and doc.get('default_in_base') is False)
+    check(not doc.get('overrides_base_files') and not doc.get('restart_services') and not doc.get('reload_services'))
+    files = p / 'files'
+    rows = []
+    for spec in doc['files']:
+        name = spec['path']
+        item = files / name.lstrip('/')
+        check(item.resolve().is_relative_to(files.resolve()) and item == item.resolve())
+        data = regular(item)
+        row = (name, len(data), item.stat().st_mode & 0o7777, sha(data))
+        check(row[1:] == (spec['size'], int(spec['mode'], 8), spec['sha256']))
+        rows.append(row)
+    check(len(rows) == len([f for f in files.rglob('*') if not f.is_dir() or f.is_symlink()]))
+    return dict(version=doc['version'], payload=sha(json.dumps(sorted(rows), separators=(',', ':')).encode()),
+                requires=doc.get('requires_addons', []), paths=doc.get('requires_paths', []))
+rid = regular(Path('/etc/f50pro-rootfs-id')).decode().strip()
+check(re.fullmatch('[0-9a-f]{16,64}', rid))
+root = state / 'rootfs' / rid
+check(not os.path.lexists(state / 'pack-switch.json'))
+check(not any((root / 'intents').glob('*.json')))
+check(os.path.ismount(base.parent))
+check(all(p.is_dir() and p.resolve()==p for p in (base, state, base/'packs', root)))
+check(os.access(base / 'bin/f50pro-addon', os.X_OK) and os.access('/usr/bin/usign', os.X_OK))
+key = base64.b64decode(regular(cfg/'pubkey.usign').splitlines()[1], validate=True)
+enabled = regular(state/'enabled.list')
+active = {line.strip() for line in enabled.decode().splitlines()}
+floors = load(cfg/'version.json').get('addon_floors', {}) if os.path.lexists(cfg/'version.json') else {}
+check(isinstance(floors, dict))
+items = {}
+for name in params['names']:
+    p = base / 'packs' / name
+    check(not p.is_symlink())
+    present = os.path.lexists(p)
+    receipt = os.path.lexists(root/'installed'/(name+'.json'))
+    check((name in active) == receipt and (present or not receipt))
+    items[name] = dict(active=name in active, floor=floors.get(name, ''), pack=files_for(p) if present else None)
+out = dict(root=sha(rid.encode()), enabled=sha(enabled), items=items, key=sha(key),
+           manager=sha(regular(base/'bin/f50pro-addon')),
+           store=sha(regular(Path('/usr/libexec/f50pro-addon-store.py'))),
+           boot=regular(Path('/proc/sys/kernel/random/boot_id')).decode().strip())
+if params['full']:
+    release = os.uname().release
+    if params['stage3']:
+        slot = params['slot']
+        check(slot in ('a', 'b'))
+        path = Path('/dev/block/by-name/boot_' + slot)
+        check(stat.S_ISBLK(path.stat().st_mode))
+        with path.open('rb') as boot:
+            header = boot.read(4096)
+            check(len(header)==4096 and header.startswith(b'ANDROID!') and int.from_bytes(header[40:44],'little')==4)
+            size = int.from_bytes(header[8:12],'little')
+            check(0 < size <= 64 * 1024 * 1024)
+            image = boot.read(size)
+            check(len(image)==size)
+            out['image'] = sha(image)
+            del image
+    modules = {}
+    for p in (Path('/lib/modules') / release).glob('*.ko'):
+        modules[p.name] = sha(p.read_bytes())
+    btf = Path('/sys/kernel/btf/vmlinux')
+    udc = Path('/sys/class/udc')
+    out.update(kernel=release, arch=os.uname().machine, count=len(modules),
+        udc=udc.is_dir() and any(udc.iterdir()),
+        modules=sha(''.join(f'{n} {modules[n]}\n' for n in sorted(modules)).encode()),
+        btf=sha(btf.read_bytes()) if btf.is_file() else '',
+        release=any(s.strip().strip('"').strip("'")=='25.12.6' for s in
+            [line.split('=',1)[1] for line in Path('/etc/openwrt_release').read_text().splitlines()
+             if line.startswith('DISTRIB_RELEASE=')]),
+        missing=[p for p in params['paths'] if not os.access(p, os.X_OK)],
+        free=[os.statvfs(p).f_bavail * os.statvfs(p).f_frsize for p in ('/tmp', str(base))])
+print(json.dumps(out))
+"""
+
+
+def _probe(ssh, packages: list[Package], full: bool, slot: str = "") -> dict:
+    params = json.dumps(dict(names=[p.name for p in packages], full=full,
+                             stage3=any(p.name in STAGE3 for p in packages), slot=slot,
+                             paths=sorted({v for p in packages for v in p.manifest["requires_paths"]})))
+    cmd = f"/usr/bin/python3 -B -c {shlex.quote(_PROBE)} {shlex.quote(params)}"
+    rc, text, _ = po.ssh_run(ssh, cmd, timeout=120, check=False)
+    if rc:
+        raise RuntimeError("未能核验当前槽内核、商店、公钥、启用记录或中断日志，请先只读核查")
+    return json.loads(text)
+
+
+def _check_runtime(info: dict, packages: list[Package]) -> None:
+    if info["arch"] != "aarch64" or info["kernel"] != KERNEL or info["release"] is not True:
+        raise RuntimeError("可选扩展要求 F50 Pro aarch64、OpenWrt 25.12.6 与匹配内核")
+    count = info["count"]
+    if count == 248 and info["modules"] == LEGACY_MODULES:
+        if info["btf"] not in ("", KERNEL_BUILDS[248][1]):
+            raise RuntimeError("旧底包 BTF 不匹配")
+    elif count not in KERNEL_BUILDS or (info["btf"], info["modules"]) != KERNEL_BUILDS[count][1:]:
+        raise RuntimeError("内核 BTF、模块数量或完整模块摘要不匹配")
+    limit = STORE_LIMITS.get(info["store"])
+    if not limit or info["manager"] not in MANAGERS:
+        raise RuntimeError("未核验的商店或管理器版本，拒绝导入扩展")
+    check_support(packages, count, limit)
+    if any(p.name in STAGE3 for p in packages) and info.get("image") != KERNEL_BUILDS[268][0]:
+        raise RuntimeError("当前槽内核镜像与 Stage 3 参考镜像不一致")
+    if any(p.name == "hw-lab" for p in packages) and info.get("udc") is not True:
+        raise RuntimeError("hw-lab 缺少 USB 设备控制器接口")
+    if info["missing"]:
+        raise RuntimeError("缺少扩展前置程序 " + ", ".join(info["missing"]))
+
+
+def _check_items(info: dict, packages: list[Package]) -> list[Package]:
+    if info["key"] != hashlib.sha256(_publisher()).hexdigest():
+        raise RuntimeError("商店公钥与受信发布者不符")
+    pending = []
+    for p in packages:
+        state = info["items"][p.name]
+        floor = state["floor"]
+        if floor and floor != p.pin.version:
+            match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:-[\w.-]+)?", floor)
+            if not match or tuple(map(int, match.groups())) >= tuple(map(int, p.pin.version.split("-")[0].split("."))):
+                raise RuntimeError(f"{p.name} 版本下限不匹配，拒绝降级")
+        current = state["pack"]
+        if current is None and state["active"] is False:
+            pending.append(p)
+        elif (not current or current["version"] != p.pin.version
+              or current["payload"] != _payload_digest(p.manifest["files"])
+              or current["requires"] != p.manifest["requires_addons"]
+              or current["paths"] != p.manifest["requires_paths"]):
+            raise RuntimeError(f"{p.name} 已有版本或内容不一致，不会覆盖，先在商店核对")
+    return pending
+
+
+def _transfer(ssh, p: Package, initial: dict) -> None:
+    _, raw, _ = po.ssh_run(ssh, "umask 077; mktemp -d /tmp/f50pro-addon.XXXXXXXXXX")
+    folder = raw.strip()
+    if not re.fullmatch(r"/tmp/f50pro-addon\.[A-Za-z0-9]{6,10}", folder):
+        raise RuntimeError("无法建立扩展临时目录")
+    remote = folder + "/pack.tar.gz"
+    base = "/mnt/mu300-disk/addons"
+    try:
+        with contextlib.closing(po.open_remote_fs(ssh)) as fs:
+            po.sftp_put_bytes(fs, p.archive, remote, mode=0o600)
+        # An enabled pack would be resynced by upgrade-pack. Refuse a change
+        # during upload, including a package installed by another session.
+        def same(path: str, digest: str) -> str:
+            if not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ValueError("无效的远程摘要")
+            return f'test "$(sha256sum {path} | cut -d" " -f1)" = {digest}'
+
+        cmd = " && ".join([
+            same(remote, p.pin.sha256), same(STORE, initial["store"]),
+            same(base + "/bin/f50pro-addon", initial["manager"]),
+            same(base + "/state/enabled.list", initial["enabled"]),
+            f"test ! -e {base}/state/pack-switch.json",
+            f"test ! -e {base}/packs/{p.name}", f"test ! -L {base}/packs/{p.name}",
+            f"/usr/bin/python3 -B {STORE} apply --pack {p.name} --file {remote}",
+        ])
+        rc, output, _ = po.ssh_run(ssh, cmd, timeout=240, check=False)
+        result = json.loads(output) if not rc else {}
+        if (result.get("ok") != 1 or result.get("id") != p.name or result.get("version") != p.pin.version
+                or result.get("action") != "upgraded_pack" or result.get("active_resynced") is not False
+                or result.get("previous_version") or result.get("pending_finalize_intent")):
+            raise RuntimeError(f"{p.name} 商店未确认仅导入新包，请核对后续跑")
+    finally:
+        with contextlib.suppress(Exception):
+            po.ssh_run(ssh, f"rm -f {remote} {folder}/.pack.tar.gz.tmp; rmdir {folder}", check=False)
+
+
+def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_sha: str, slot: str) -> dict:
+    """Only the live store is authoritative on retry, never the local report."""
+    report = dict(preview(packages, profile, plan_sha), plan_sha256=plan_sha, status="INCOMPLETE",
+                  imported=[], already_present=[], previously_active=[], pending=[p.name for p in packages])
+    write_json(report_path, report)
+    initial = _probe(ssh, packages, True, slot)
+    _check_runtime(initial, packages)
+    pending = _check_items(initial, packages)
+    if pending:
+        tmp, disk = initial["free"]
+        largest = max(p.unpacked for p in pending)
+        if tmp < largest * 2 + 8 * MIB or disk < sum(p.unpacked for p in pending) + largest + 8 * MIB:
+            raise RuntimeError("扩展暂存或持久存储空间不足，未开始导入")
+    report.update(runtime_verified=True, modules=initial["count"],
+                  already_present=[p.name for p in packages if p not in pending],
+                  previously_active=[p.name for p in packages if initial["items"][p.name]["active"]],
+                  pending=[p.name for p in pending])
+    write_json(report_path, report)
+    for i, p in enumerate(pending):
+        _transfer(ssh, p, initial)
+        current = _probe(ssh, packages, False)
+        if (any(initial[k] != current[k] for k in ("root", "boot", "enabled", "manager", "store"))
+                or _check_items(current, packages) != pending[i + 1:]
+                or current["items"][p.name]["floor"] != p.pin.version
+                or current["items"][p.name]["active"] is not False):
+            raise RuntimeError(f"{p.name} 读回、启用状态或设备环境有变，停止后续导入")
+        report["imported"].append(p.name)
+        report["pending"].pop(0)
+        write_json(report_path, report)
+    report["status"] = "ADDONS_IMPORTED"
+    write_json(report_path, report)
+    return report

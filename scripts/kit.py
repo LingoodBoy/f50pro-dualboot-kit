@@ -64,6 +64,8 @@ from flash_images import (
 )
 from host_network import audit_default_routes, public_route_audit
 from inspect_backup import inspect_backup_dir
+import optional_addons as oa
+import provision_openwrt as po
 from provision_android import _detect_completed_slot_stage, provision_android
 from provision_openwrt import (
     VALID_USB_NET_MODES,
@@ -247,6 +249,7 @@ def _has_local_build_assets(tools_dir: Path, profile_id: str) -> bool:
 
 def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
     """Generate an inspect/build/flash dry-run plan 100% offline with zero device or network mutations."""
+    packages = oa.from_args(args)
     work_dir = _rel(args.work_dir)
     backup_dir = _rel(args.backup_dir) if getattr(args, "backup_dir", None) else (work_dir / "backup")
     out_dir = work_dir / "build"
@@ -263,6 +266,8 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
     }
 
     if not (backup_dir / "partition_list.xml").is_file():
+        if packages:
+            report["optional_addons"] = oa.preview(packages, args.profile)
         report["status"] = "BACKUP_REQUIRED"
         report["backup"] = {
             "checks_passed": False,
@@ -362,6 +367,10 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
         if a_stage
         else None,
     }
+    if packages:
+        if not flashed:
+            oa.check_base(packages, tools_dir)
+        report["optional_addons"] = oa.preview(packages, args.profile, report["build"]["plan_sha256"])
     report["flash"] = execute_flash(
         out_dir / "flash_plan.json",
         tools_dir=tools_dir,
@@ -728,11 +737,66 @@ def _backup_webui_password(args: argparse.Namespace) -> str | None:
         )
 
 
+def _check_addon_plan(args, path: Path, digest: str) -> dict:
+    from common import sha256_file
+
+    if path.name != "flash_plan.json" or _plan_digest(path) != digest:
+        raise ValueError("扩展安装要求核对原 flash_plan.json 和批准的计划摘要")
+    plan = read_json(path)
+    if plan["profile"] != args.profile or _plan_digest(path) != digest:
+        raise ValueError("扩展与刷写计划不一致")
+    run = path.parent / "flash-run"
+    check_flash_on_record(run, digest)
+    if unfinished_partitions(run):
+        raise ValueError("有未完成的分区写入，禁止导入扩展")
+    validate_plan_safety(plan, recorded_plan=(path, digest))
+    backup = Path(plan["backup_dir"])
+    verify_backup_dir(backup, require_complete_table=True, require_existing_manifest=True)
+    if sha256_file(backup / "SHA256SUMS.txt") != plan["backup_sha256sums_sha256"]:
+        raise ValueError("备份摘要与原计划不一致")
+    return plan
+
+
+def _install_addons(args, packages, path: Path, digest: str, auth=None) -> dict:
+    folder = path.parent
+    output = _rel(args.out_dir) if getattr(args, "out_dir", None) else folder
+    with _workspace_locked(folder):
+        plan = _check_addon_plan(args, path, digest)
+        ctx = auth or _saved_openwrt_auth(args, output, folder)
+        pin = ctx.ssh_host_key_sha256 or _saved_host_key(output / "openwrt-host-key.json")
+        if not pin:
+            raise ValueError("扩展导入要求已固定的 SSH 主机密钥")
+        ssh = po.wait_for_openwrt_ssh(
+            ctx.host, passwords=ctx.candidate_passwords(), expected_plan=plan, pinned_host_key=pin,
+            auto_recover_broken_ncm_serial=False, isolate_host=not args.no_host_isolate,
+            target_iface=args.target_iface,
+        )
+        try:
+            po.verify_openwrt_target_identity(ssh, plan)
+            po._verify_openwrt_runtime_slot(po._probe_remote_identity_and_usb_mode(ssh, require_linux_slot=True), plan)
+            if not po._detect_modular_openwrt(ssh)["is_modular"]:
+                raise RuntimeError("当前底包缺少模块商店")
+            return oa.install(ssh, packages, folder / "optional-addons.json", args.profile, digest, plan["openwrt_slot"])
+        finally:
+            ssh.close()
+
+
+def _addon_request(args, packages) -> tuple[Path, str]:
+    digest = normalize_sha256(args.expected_plan_sha256)
+    if not packages or not args.plan or not digest:
+        raise ValueError("导入扩展需要 --addon、--plan 和 --expected-plan-sha256")
+    oa.check_approval(args, packages, digest)
+    return _rel(args.plan), digest
+
+
 def run_auto(args: argparse.Namespace) -> dict[str, Any]:
     """Execute offline dry-run plan by default, or authorized live end-to-end provisioning when --execute is set."""
     if not args.execute:
         return run_offline_plan(args)
 
+    packages = oa.from_args(args)
+    if packages:
+        oa.check_approval(args, packages, normalize_sha256(getattr(args, "expected_plan_sha256", None)) or "")
     work_dir = _rel(args.work_dir)
     backup_dir = _rel(args.backup_dir) if getattr(args, "backup_dir", None) else (work_dir / "backup")
     out_dir = work_dir / "build"
@@ -772,6 +836,8 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         local_release_dir=_rel(args.local_release_dir) if getattr(args, "local_release_dir", None) else None,
         offline_only=bool(getattr(args, "offline_only", False)),
     )
+    if packages and not getattr(args, "resume", False):
+        oa.check_base(packages, tools_dir)
     # Run strict preflight AFTER fetch_and_extract so fresh checkouts can download spd_dump/adb first.
     assert_preflight_ready(
         operation="auto",
@@ -780,7 +846,9 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         adb_pubkey=args.adb_pubkey,
     )
     if PROFILES[args.profile]["openwrt"] and not getattr(args, "skip_openwrt_updater", False):
-        _assert_openwrt_updater_pubkey_ready()
+        publisher = _assert_openwrt_updater_pubkey_ready()
+        if packages:
+            oa.check_updater(publisher)
     steps: dict[str, Any] = {
         "mode": "live_execute",
         "fetch_assets": fetch_res,
@@ -1085,6 +1153,14 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         out_path=work_dir / "final_verify_report.json",
         plan_path=out_dir / "flash_plan.json",
     )
+    if packages:
+        if steps["verify"].get("overall_status") != "PASS":
+            write_json(work_dir / "auto_execution_report.json", steps)
+            raise RuntimeError("基础系统验收未通过，未导入可选扩展")
+        steps["optional_addons"] = _install_addons(args, packages, out_dir / "flash_plan.json", plan_sha, auth_ctx)
+        if steps["optional_addons"]["imported"]:
+            steps["device_mutated"] = True
+            steps["device_mutations"].append("import_signed_addons")
     write_json(work_dir / "auto_execution_report.json", steps)
     return steps
 
@@ -1134,6 +1210,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bak.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
 
     p_pl = sub.add_parser("plan", help="Offline build and dry-run plan (zero device/network mutations)")
+    oa.add_options(p_pl)
     p_pl.add_argument("--profile", required=True, choices=list(PROFILES))
     p_pl.add_argument("--work-dir", type=Path, default=Path("build/device-session"))
     p_pl.add_argument("--backup-dir", type=Path)
@@ -1240,7 +1317,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--expected-report-sha256", help="Require the report_sha256 from a prior read-only check")
     p_rc.add_argument("--acknowledge-partial-write", action="store_true", help="Explicitly acknowledge a detected partial write")
 
+    p_add = sub.add_parser("addons", help="核验本地扩展，或向已完成刷写的模块商店导入，默认仅离线预览")
+    oa.add_options(p_add)
+    _add_openwrt_login(p_add)
+    p_add.add_argument("--profile", default="2-dual-stock-openwrt", choices=list(PROFILES))
+    p_add.add_argument("--plan", type=Path)
+    p_add.add_argument("--expected-plan-sha256")
+    p_add.add_argument("--openwrt-host", default="192.168.77.1")
+    p_add.add_argument("--no-host-isolate", action="store_true")
+    p_add.add_argument("--target-iface")
+    p_add.add_argument("--secrets-stdin", action="store_true")
+    p_add.add_argument("--execute", action="store_true")
+
     p_ow = sub.add_parser("provision-openwrt", help="Provision the flashed OpenWrt slot")
+    oa.add_options(p_ow)
+    p_ow.add_argument("--expected-plan-sha256")
     p_ow.add_argument("--profile", required=True, choices=[k for k, v in PROFILES.items() if v["openwrt"]])
     p_ow.add_argument("--openwrt-host", default="192.168.77.1")
     p_ow.add_argument("--wifi-ssid", default="F50Pro-OpenWrt")
@@ -1296,6 +1387,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
 
     p_au = sub.add_parser("auto", help="Full turnkey workflow (safe dry-run unless --execute is passed)")
+    oa.add_options(p_au)
     p_au.add_argument("--profile", required=True, choices=list(PROFILES))
     p_au.add_argument("--work-dir", type=Path, default=Path("build/device-session"))
     p_au.add_argument("--backup-dir", type=Path)
@@ -1586,7 +1678,23 @@ def main(argv: list[str] | None = None) -> int:
             expected_report_sha256=exp_rep_sha or None,
             acknowledge_partial_write=args.acknowledge_partial_write,
         )
+    elif cmd == "addons":
+        packages = oa.from_args(args)
+        if args.execute:
+            out = _install_addons(args, packages, *_addon_request(args, packages))
+        else:
+            digest = _plan_digest(_rel(args.plan)) if args.plan else ""
+            if args.plan and read_json(_rel(args.plan))["profile"] != args.profile:
+                raise ValueError("扩展预览与计划方案不一致")
+            out = dict(oa.preview(packages, args.profile, digest), plan_sha256=digest)
+            if not packages:
+                out["catalog"] = {k: v._asdict() for k, v in oa.CATALOG.items()}
     elif cmd == "provision-openwrt":
+        packages = oa.from_args(args)
+        if packages:
+            path, digest = _addon_request(args, packages)
+            oa.check_updater(_assert_openwrt_updater_pubkey_ready())
+            _check_addon_plan(args, path, digest)
         assert_preflight_ready(operation="provision-openwrt", tools_dir=args.tools_dir, profile=args.profile)
         out = provision_openwrt(
             profile_id=args.profile,
@@ -1611,6 +1719,8 @@ def main(argv: list[str] | None = None) -> int:
             skip_openwrt_updater=bool(getattr(args, "skip_openwrt_updater", False)),
             ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None),
         )
+        if packages:
+            out["optional_addons"] = _install_addons(args, packages, path, digest)
     elif cmd == "provision-android":
         exp_pa_sha = normalize_sha256(getattr(args, "expected_plan_sha256", None))
         if not exp_pa_sha:
