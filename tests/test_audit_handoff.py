@@ -97,6 +97,24 @@ def test_rescue_preview_does_not_restart_an_incomplete_system(tmp_path: Path) ->
     assert not report["slots"]["b"]["bootable"] and report["slots"]["a"]["bootable"]
 
 
+def test_backup_dialog_waits_for_explicit_restart_instruction(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from tkinter import messagebox
+
+    def hook(app: Any) -> None:
+        prompts = []
+        app.webui_pw_var.set("")
+        app._validate_common_form = lambda: True
+        app._check_reconcile_write_intent = lambda _path: True
+        app._launch_bg_task = lambda *a: pytest.fail("cancelled backup started")
+        monkeypatch.setattr(messagebox, "askyesno", lambda title, msg: prompts.append(msg) or False)
+        app._action_backup_only()
+        assert len(prompts) == 1
+        assert "不要重启" in prompts[0] and "请保持 USB 连接，现在从这台设备的后台手动重启一次" in prompts[0]
+        assert "MU3356" in prompts[0] and "MU3353" in prompts[0] and "MU5353" in prompts[0]
+
+    _gui(monkeypatch, tmp_path, hook)
+
+
 def test_pending_patch_and_cancelled_network_task(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import threading
 

@@ -2694,6 +2694,7 @@ def _record_openwrt_boot_flag_write(run_dir: Path) -> None:
 def _commit_openwrt_next_boot_verified(
     exec_fn,
     *,
+    read_fn=None,
     expected_ow_slot: str,
     target: str = "linux",
     plan_obj: dict[str, Any] | None = None,
@@ -2705,8 +2706,10 @@ def _commit_openwrt_next_boot_verified(
     if expected_ow_slot not in ("a", "b"):
         raise ValueError(f"Invalid expected OpenWrt slot: {expected_ow_slot!r}")
     android_slot = opposite_slot(expected_ow_slot)
+    # A transport retry is safe only for the two reads, never the boot command.
+    read_fn = read_fn if read_fn is not None else exec_fn
     pre_chk = _verify_misc_bcab_preimage(
-        exec_fn,
+        read_fn,
         expected_ow_slot=expected_ow_slot,
         plan_obj=plan_obj,
         context_label=context_label,
@@ -2730,7 +2733,7 @@ def _commit_openwrt_next_boot_verified(
     if rc_boot not in (0, None):
         raise RuntimeError(f"mu300-next-boot {target} failed on {context_label} rc={rc_boot}: {boot_out!r}")
 
-    post = _read_remote_misc_state(exec_fn, context_label=context_label)
+    post = _read_remote_misc_state(read_fn, context_label=context_label)
     if post["size"] != pre["size"] or post["head_sha"] != pre["head_sha"] or post["tail_sha"] != pre["tail_sha"]:
         raise RuntimeError(
             f"misc partition mutated outside BCAB [2048:2080] during mu300-next-boot on {context_label}!"
@@ -3160,7 +3163,7 @@ def provision_openwrt(
                 raise RuntimeError("重新连接后 SSH 再次中断。")
             ssh.close()
             ssh = _reconnect_for_setup_check(
-                openwrt_host, wait_kw, session_host_key, setup_boot_id, remote_pre,
+                openwrt_host, dict(wait_kw, passwords=pw_candidates), session_host_key, setup_boot_id, remote_pre,
             )
             sftp = None
             reconnected = True
@@ -3258,6 +3261,8 @@ def provision_openwrt(
                 trans_kw["pinned_host_key"] = session_host_key
             ssh, transition_meta = _apply_usb_net_mode_transition(ssh, **trans_kw)
             session_host_key = _extract_ssh_host_key(ssh) or session_host_key
+            # A verified USB transition may have deliberately rebooted the device.
+            setup_boot_id = _boot_id(ssh) if session_host_key else ""
             sftp = open_remote_fs(ssh)
 
         oc_res = None
@@ -3291,9 +3296,19 @@ def provision_openwrt(
         if cred_targets and (applied_pw or effective_wifi_pw):
             cred_path = str(cred_targets[0])
 
+        def read_final_misc(cmd: str, timeout: float) -> tuple[int, str]:
+            try:
+                return _ssh_exec_fn(cmd, timeout)
+            except Exception as exc:
+                if not _is_ssh_transport_drop(exc):
+                    raise
+            reconnect_once()
+            return _ssh_exec_fn(cmd, timeout)
+
         # Confirm permanent boot to OpenWrt (slot _b or _a) with full non-BCAB misc SHA-256 readback check
         bc_bytes = _commit_openwrt_next_boot_verified(
             _ssh_exec_fn,
+            read_fn=read_final_misc,
             expected_ow_slot=expected_ow_slot,
             plan_obj=plan_obj,
             context_label="OpenWrt SSH final",

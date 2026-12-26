@@ -24,7 +24,8 @@ from gui.issue_report import sanitize_public_text
 def modular_device(monkeypatch, tmp_path):
     """A modular device whose SSH connection stops opening channels after wifi reload."""
     pin = "ab" * 32
-    original = MagicMock(_f50pro_host_key=pin, lost_ack=False, receipt=None, missing_store=False)
+    original = MagicMock(_f50pro_host_key=pin, lost_ack=False, receipt=None, missing_store=False,
+                         late_drop=None, final_writes=0)
     fresh = MagicMock(_f50pro_host_key=pin, failure=None, changed=None, panel_proof="")
     events = []
     bcab = build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=6).hex()
@@ -39,8 +40,15 @@ def modular_device(monkeypatch, tmp_path):
         return fresh
 
     def run(ssh, cmd, **kw):
-        if ssh is original and "reload" in events:
-            raise SSHException("Timeout opening channel.")
+        if "reload" in events:
+            phase = None
+            if "MISC_BCAB=" in cmd:
+                phase = "post" if original.final_writes else "pre"
+            elif cmd.startswith("/opt/mu300/bin/mu300-next-boot"):
+                phase = "write"
+                original.final_writes += 1
+            if ssh is original and (not original.late_drop or phase == original.late_drop):
+                raise SSHException("Timeout opening channel.")
         out = ""
         if "MISC_BCAB=" in cmd:
             out = ("MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\n"
@@ -99,6 +107,31 @@ def modular_device(monkeypatch, tmp_path):
         )
 
     return provision, events, original, fresh
+
+
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.parametrize("phase", ["pre", "post", "write"])
+def test_late_disconnect_retries_only_reads_not_boot_writes(modular_device, tmp_path, skip, phase):
+    provision, events, original, _ = modular_device
+    original.late_drop = phase
+    if phase == "write":
+        with pytest.raises(SSHException, match="Timeout opening"):
+            provision(skip_openwrt_updater=skip)
+        assert "reconnect" not in events
+        assert not (tmp_path / "openwrt_provision_report.json").exists()
+    else:
+        assert provision(skip_openwrt_updater=skip)["status"] == "OPENWRT_PROVISIONED"
+        assert events.count("reconnect") == 1
+    assert events.count("reload") == original.final_writes == 1
+
+
+@pytest.mark.parametrize("changed", ["boot", "slot"])
+def test_final_precheck_rejects_changed_device_before_write(modular_device, changed):
+    provision, events, original, fresh = modular_device
+    original.late_drop, fresh.changed = "pre", changed
+    with pytest.raises(RuntimeError, match="boot_id|槽位"):
+        provision()
+    assert events.count("reconnect") == 1 and original.final_writes == 0
 
 
 def test_store_verification_recovers_without_replaying_settings(modular_device, capsys):

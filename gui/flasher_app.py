@@ -4069,7 +4069,10 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             if self.webui_pw_var.get() == "":
                 if not messagebox.askyesno(
                     "未填原厂后台密码",
-                    "未填写原厂后台密码时，脚本无法自动触发重启进下载口（提示「等待原 USB 端口」时请保持连接，在设备上手动重启）。\n请先确认机身标签上的型号是 MU3356：MU3353 / MU5353（焕新版）在等待期间插电会直接变砖。\n是否继续？",
+                    "请先核对标签，只连接一台 MU3356。MU3353 / MU5353（焕新版）进入下载模式会变砖。\n"
+                    "看到「等待原 USB 端口」时不要重启。程序会先尝试自动重启。\n"
+                    "只有日志明确提示「请保持 USB 连接，现在从这台设备的后台手动重启一次」时，"
+                    "才从这台设备的后台重启一次。不要拔插或恢复出厂设置。\n是否继续？",
                 ):
                     self.nb.select(self.tab_cfg)
                     return
@@ -4093,7 +4096,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if cfg["webui_pw"] != "":
                     args.append("--secrets-stdin")
                     secrets_payload = {"webui_password": cfg["webui_pw"]}
-                self.log_from_worker("开始读取原厂分区（约 2~5 分钟，期间设备会自动重启进下载模式，请勿拔线）...", "INFO")
+                self.log_from_worker("准备备份原厂分区（约 2~5 分钟）。请保持 USB 连接，等待程序提示。", "INFO")
                 rc, out = self._run_subprocess_streaming(
                     build_worker_command("--run-kit", cfg["kit_root"], args),
                     cfg=cfg,
