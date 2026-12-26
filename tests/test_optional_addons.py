@@ -3,7 +3,9 @@ from copy import deepcopy
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import sys
 import tarfile
 from unittest.mock import Mock
 
@@ -17,6 +19,7 @@ import optional_addons as oa
 from test_full_audit_core import flashed, _no_device
 
 PROFILE = "2-dual-stock-openwrt"
+INERT = b"Offline fixture. Plain text only.\n"
 
 
 def test_old_index_and_prerequisite():
@@ -55,9 +58,9 @@ def bundle(tmp_path, monkeypatch):
 
     def create(name="frpc", fault=None):
         version = oa.CATALOG[name].version
-        payload = b"example"
-        path = "/usr/libexec/" + name
-        entry = dict(path=path, mode="0755", size=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+        payload = INERT
+        path = "/opt/mu300/lib/frpc/bin/frpc" if name == "frpc" else "/usr/libexec/" + name
+        entry = dict(path=path, mode="0644", size=len(payload), sha256=hashlib.sha256(payload).hexdigest())
         doc = dict(schema_version=1, addon=name, version=version, requires_model="f50pro", default_in_base=False,
                    files=[entry], file_count=1, total_bytes=len(payload), requires_paths=["/usr/bin/python3"],
                    requires_addons=["bluetooth"] if name in oa.BT else [])
@@ -70,11 +73,11 @@ def bundle(tmp_path, monkeypatch):
         with tarfile.open(mode="w:gz", fileobj=buf) as tf:
             def add(label, data):
                 item = tarfile.TarInfo(label)
-                item.mode, item.size = 0o755, len(data)
+                item.mode, item.size = 0o644, len(data)
                 tf.addfile(item, io.BytesIO(data))
             add("pack-manifest.json", raw)
             add("pack-manifest.json.sig", sign(b"" if fault == "inner" else raw))
-            add("files" + path, b"changed" if fault == "payload" else payload)
+            add("files" + path, b"X" * len(payload) if fault == "payload" else payload)
             if fault == "extra":
                 add("../elsewhere", payload)
             if fault == "duplicate":
@@ -460,3 +463,87 @@ def test_key_override_and_old_store_refusal(tmp_path, bundle):
         oa._check_runtime(info, [packs[1]._replace(unpacked=21 * oa.MIB)])
     with pytest.raises(RuntimeError, match="BTF"):
         oa._check_runtime(dict(info, btf="other"), packs[:1])
+
+
+def test_archive_audit_cannot_unpack_approve_or_connect(bundle, tmp_path, monkeypatch, capsys):
+    bundle()
+    before = set(tmp_path.rglob("*"))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("archive-only audit must not open the payload or contact a device")
+
+    monkeypatch.setattr(oa, "_unpack", forbidden)
+    monkeypatch.setattr(oa.gzip, "GzipFile", forbidden)
+    monkeypatch.setattr(tarfile, "open", forbidden)
+    monkeypatch.setattr(oa.po, "wait_for_openwrt_ssh", forbidden)
+    monkeypatch.setattr(oa, "_transfer", forbidden)
+    args = ["check-addon-archives", "--addon-dir", str(tmp_path), "--addon", "frpc"]
+    assert kit.main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "ARCHIVES_VERIFIED_ONLY"
+    assert result["packages"] == [dict(id="frpc", **oa.CATALOG["frpc"]._asdict())]
+    assert not result["payload_checked"] and not result["inner_signature_checked"]
+    assert not result["device_checked"] and not result["install_approved"]
+    assert "addons_sha256" not in result and "plan_sha256" not in result
+    assert set(tmp_path.rglob("*")) == before
+    for option in ("--execute", "--plan", "--expected-addons-sha256"):
+        with pytest.raises(SystemExit) as exc:
+            kit.main([*args, option, "unusable"] if option != "--execute" else [*args, option])
+        assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("fault", ["checksum", "outer", "tampered", "missing"])
+def test_archive_audit_still_checks_trust(bundle, tmp_path, fault):
+    if fault != "missing":
+        path = bundle(fault=fault)
+        if fault == "tampered":
+            raw = path.read_bytes()
+            path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+            Path(str(path) + ".sha256").write_text(hashlib.sha256(path.read_bytes()).hexdigest())
+    with pytest.raises(ValueError):
+        kit.main(["check-addon-archives", "--addon-dir", str(tmp_path), "--addon", "frpc"])
+
+
+def test_archive_audit_never_replaces_full_install_checks(bundle, tmp_path, capsys):
+    bundle(fault="inner")
+    opts = ["--addon-dir", str(tmp_path), "--addon", "frpc"]
+    assert kit.main(["check-addon-archives", *opts]) == 0
+    assert not json.loads(capsys.readouterr().out)["inner_signature_checked"]
+    with pytest.raises(ValueError, match="manifest"):
+        kit.main(["addons", *opts])
+
+
+def test_inert_frpc_member_checked_without_filesystem_extraction(bundle, tmp_path, monkeypatch):
+    bundle()
+    before = set(tmp_path.rglob("*"))
+    deny = lambda *a, **kw: pytest.fail("unexpected disk extraction")
+    monkeypatch.setattr(tarfile.TarFile, "extract", deny)
+    monkeypatch.setattr(tarfile.TarFile, "extractall", deny)
+    package = oa.load_package(tmp_path, "frpc")
+    assert package.manifest["files"] == [{
+        "path": "/opt/mu300/lib/frpc/bin/frpc", "mode": "0644",
+        "size": len(INERT), "sha256": hashlib.sha256(INERT).hexdigest(),
+    }]
+    assert set(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize("event,args", [
+    ("os.mkdir", ("work/packstage_frpc_sample", 0o700, -1)),
+    ("open", (r"work\files\opt\mu300\lib\frpc\bin\frpc", "w", os.O_WRONLY | os.O_CREAT)),
+    ("open", (b"files/usr/sbin/frpc", None, os.O_RDWR)),
+    ("os.rename", ("inert.txt", "work/FRPC.EXE", -1, -1)),
+    ("os.link", ("inert.txt", "work/frpc", -1, -1)),
+    ("os.symlink", ("inert.txt", "work/frpc", -1)),
+])
+def test_no_host_frpc_staging(event, args):
+    # Emit the audit event only. No filesystem operation, even on regression.
+    with pytest.raises(PermissionError, match="FRP host staging forbidden"):
+        sys.audit(event, *args)
+
+
+def test_synthetic_archive_is_not_the_publisher_input(bundle, tmp_path):
+    pinned = oa.CATALOG["frpc"]
+    bundle()
+    assert oa.CATALOG["frpc"].sha256 != pinned.sha256
+    assert oa.CATALOG["frpc"].size < 4096
+    assert oa.load_package(tmp_path, "frpc").manifest["total_bytes"] == len(INERT)

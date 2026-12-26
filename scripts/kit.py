@@ -1317,6 +1317,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--expected-report-sha256", help="Require the report_sha256 from a prior read-only check")
     p_rc.add_argument("--acknowledge-partial-write", action="store_true", help="Explicitly acknowledge a detected partial write")
 
+    p_check = sub.add_parser("check-addon-archives", help="离线核对扩展归档摘要和外签，不解包或生成安装批准")
+    p_check.add_argument("--addon-dir", type=Path, required=True)
+    p_check.add_argument("--addon", action="append", required=True, metavar="ID")
+
     p_add = sub.add_parser("addons", help="核验本地扩展，或向已完成刷写的模块商店导入，默认仅离线预览")
     oa.add_options(p_add)
     _add_openwrt_login(p_add)
@@ -1678,6 +1682,8 @@ def main(argv: list[str] | None = None) -> int:
             expected_report_sha256=exp_rep_sha or None,
             acknowledge_partial_write=args.acknowledge_partial_write,
         )
+    elif cmd == "check-addon-archives":
+        out = oa.check_archives(args.addon_dir, args.addon)
     elif cmd == "addons":
         packages = oa.from_args(args)
         if args.execute:

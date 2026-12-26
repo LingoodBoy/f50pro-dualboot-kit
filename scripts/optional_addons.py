@@ -201,12 +201,31 @@ def _archive(root: Path, folder: str, file: str, name: str, expected: str, size:
     return raw
 
 
-def load_package(root: Path, name: str) -> Package:
-    pin = CATALOG[name]
+def _signed_archive(root: Path, name: str, pin: Pin) -> bytes:
     base = f"{name}-{pin.version}"
     file = f"f50pro-addon-{base}.tar.gz"
     folder = "rel-25.12.6-independent-kernel-p0" if name == "bluetooth" else base
-    raw = _archive(root, folder, file, name, pin.sha256, pin.size)
+    return _archive(root, folder, file, name, pin.sha256, pin.size)
+
+
+def check_archives(root: Path, names: list[str]) -> dict:
+    """Authenticate only the original compressed bytes. Never issue an install approval."""
+    if not names:
+        raise ValueError("请指定待核对的扩展 ID")
+    root = Path(os.path.abspath(root))
+    packages = []
+    for name in resolve(names):
+        pin = CATALOG[name]
+        _signed_archive(root, name, pin)
+        packages.append(dict(id=name, **pin._asdict()))
+    return dict(status="ARCHIVES_VERIFIED_ONLY", packages=packages, payload_checked=False,
+                inner_signature_checked=False, device_checked=False, install_approved=False,
+                notice="仅核对固定版本、长度、归档摘要和外签。未解包、未验证内签或载荷、未连接设备。")
+
+
+def load_package(root: Path, name: str) -> Package:
+    pin = CATALOG[name]
+    raw = _signed_archive(root, name, pin)
     manifest, unpacked = _unpack(name, pin, raw)
     return Package(name, pin, raw, manifest, unpacked)
 

@@ -17,6 +17,58 @@ v1.4.1 正式底包预置 14 个扩展，原模块化更新索引有 16 项。�
 
 所有 Stage 3 选择还须提供 `kernel-6.12.94-btf-bt-independent/f50pro-kernel-6.12.94-u30pro-p1-btf-bt-independent.tar.gz` 及其两个伴随文件。只读验签、核对内核和模块 ABI，工具不会传输这份参考包。缺少新候选包时不会改用旧包。未提供下载服务。
 
+## 主机回归与火绒告警整改
+
+此前临时验收脚本调用真实商店的 `apply_addon_archive`。该函数在调用管理器前就会写出载荷，模拟管理器仍会让 Windows 接触真实 Linux 客户端。停止此做法，不再重放历史暂存脚本。宿主不恢复隔离文件、不调整杀毒策略、不复制或改名隐藏程序。
+
+**实际 FRP 归档只做以下只读核对**。目录应指向已有的本地签名包。只需一次，不要把这条命令放进反复运行的测试循环。
+
+```powershell
+python -B scripts/kit.py check-addon-archives --addon-dir .\exports --addon frpc
+```
+
+结果 `ARCHIVES_VERIFIED_ONLY` 表示压缩归档与受信版本的长度、SHA-256、伴随摘要及发布者外签一致。此入口不调用 gzip、tar 或商店，不读取内层清单，不生成批准摘要，不能附加执行选项。原安装校验仍要求清单内签、全部载荷摘要和权限。实包在本轮的内签复验、解包、安装及运行均列为未验证。遇到文件缺失或安全告警即停止并交给②，勿反复尝试。
+
+主机回归只运行 `python -B -m pytest tests`。pytest 默认限定 tests 并排除 tmp，禁止调用临时验收脚本。FRP 测试归档由夹具生成，只有纯文本和测试签名。测试使用相同的包内路径，在内存中验证。测试进程额外拒绝 Python 创建 `packstage_frpc_*` 目录、写出或链接客户端文件。该保护仅在当前 pytest 进程生效，不覆盖外部工具。跨仓回归只需要原 16 项索引和基础包，不复制 FRP 目录或独立归档。
+
+## ③ 的非破坏性验收
+
+仅由③在已获授权的闲置 F50 Pro 上操作。以下步骤使用已有会话，①不建立连接。先核对 MU3356、当前目标和已有槽位证据。型号或槽位不明、设备忙、存在未完成的写入或商店事务时停止。勿执行 `auto`、`provision-openwrt`、`--execute`、商店导入或启用命令。设备端管理器的列表命令可能重放日志，直接查文件即可。
+
+1. 在设备现有 OpenWrt 会话只读查看架构、发行版本、模块、商店与接口。下面的脚本不安装程序，不写文件，不收集设备标识、地址、凭据或完整配置。缺少 Python 或读取失败就记录缺口。
+
+```sh
+python3 -I -B - <<'PY'
+import hashlib, os
+from pathlib import Path
+
+def digest(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+u = os.uname()
+print("architecture", u.machine, "kernel", u.release)
+for s in Path("/etc/openwrt_release").read_text().splitlines():
+    if s.startswith(("DISTRIB_RELEASE=", "DISTRIB_TARGET=")):
+        print(s)
+modules = sorted((Path("/lib/modules") / u.release).glob("*.ko"))
+rows = "".join(f"{p.name} {digest(p)}\n" for p in modules)
+print("modules", len(modules), hashlib.sha256(rows.encode()).hexdigest())
+base = Path("/mnt/mu300-disk/addons")
+state = base / "state"
+for p in (Path("/sys/kernel/btf/vmlinux"), Path("/usr/libexec/f50pro-addon-store.py"),
+          base / "bin/f50pro-addon", state / "enabled.list"):
+    print(p.name, digest(p) if p.is_file() else "missing")
+udc = Path("/sys/class/udc")
+print("UDC", udc.is_dir() and any(udc.iterdir()))
+print("mounted", os.path.ismount(base.parent))
+print("pending", os.path.lexists(state / "pack-switch.json") or any(state.glob("rootfs/*/intents/*.json")))
+PY
+```
+
+2. 对照本提交 `scripts/optional_addons.py` 的 `KERNEL_BUILDS`、`LEGACY_MODULES`、`MANAGERS`、`STORE_LIMITS` 和下文兼容条件。Stage 3 必须同时满足 268 模块及完整内容摘要、完整 BTF、当前槽内核镜像三项要求。内核镜像取已有可信读回证据中 v4 启动镜像内的内核段摘要。缺少证据就标为待核，不能用同名版本号或模块数量代替。无需刷写、切槽或读取原始分区来完成本轮观察。
+3. 对设备原先已安装的非 FRP 扩展，只读核对商店清单 ID 与版本、原有启用记录和当前 rootfs 回执是否一致。不得为了测试补装、开关服务、修改配置、挂载存储或插拔外设。缺包记为未安装。FRP 不在实测范围。
+4. 再次核对启用清单摘要及事务状态有无变化。只回传版本、摘要、条件是否满足及未验证项。现有状态、签名通过、默认关闭和真实功能效果分开记录。
+
 ## 只读预览
 
 以下示例在工具目录运行。第二条命令中的目录需要替换为本地签名目录。两条命令均不联网或连接设备。
@@ -26,7 +78,7 @@ python scripts/kit.py addons
 python scripts/kit.py addons --profile 2-dual-stock-openwrt --addon-dir .\exports --addon bt-extras --addon vpn-mesh
 ```
 
-GUI 在刷机方案下展开离线扩展，选择目录并勾选，重新生成干跑预览。收起不会清空勾选。换目录或改选后原批准失效。查看依赖、体积限制和未验证项，核对后再决定是否批准。CLI 的 `plan` 和 `auto` 同样支持 `--addon-dir` 和重复的 `--addon`，`auto --offline-only` 仍要求本地基础资源齐全。离线模式限制资源下载，执行刷机仍需设备授权。
+普通预览会在内存中完整解包核验。本轮真实 FRP 只用上面的归档核对命令，不在普通预览或 GUI 中勾选。GUI 在刷机方案下展开离线扩展，选择目录并勾选，重新生成干跑预览。收起不会清空勾选。换目录或改选后原批准失效。CLI 的 `plan` 和 `auto` 同样支持 `--addon-dir` 和重复的 `--addon`，`auto --offline-only` 仍要求本地基础资源齐全。离线模式限制资源下载，执行刷机仍需设备授权。
 
 ## 兼容条件
 

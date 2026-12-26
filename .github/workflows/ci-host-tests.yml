@@ -34,7 +34,7 @@ jobs:
           python -m pip install paramiko pyserial pytest
 
       - name: Run offline unit, safety, and multi-platform tests
-        run: python -m pytest -v
+        run: python -m pytest -v tests
 
       - name: Live HTTPS fetch-assets & binary smoke test (Linux / macOS)
         if: runner.os != 'Windows'

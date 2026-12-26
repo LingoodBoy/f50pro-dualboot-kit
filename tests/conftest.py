@@ -36,6 +36,40 @@ from common import (  # noqa: E402
 )
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _deny_frpc_staging():
+    """Fail before Python can create a store staging tree or an FRP client on the host."""
+    active = True
+
+    def guard(event, args):
+        if not active:
+            return
+        if event == "open":
+            path, _, flags = args
+            if not flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+                return
+        elif event in ("os.rename", "os.link", "os.symlink"):
+            path = args[1]
+        elif event == "os.mkdir":
+            path = args[0]
+        else:
+            return
+        if not isinstance(path, (str, bytes)):
+            return
+        name = os.fsdecode(path).replace("\\", "/").lower().rstrip("/ .")
+        if "frpc" in name and (name.rsplit("/", 1)[-1] in ("frpc", "frpc.exe")
+                               or any(part.startswith("packstage_frpc_") for part in name.split("/"))):
+            raise PermissionError("FRP host staging forbidden in offline tests")
+
+    # Audit hooks are interpreter-local and cannot be removed. Leave this
+    # one inactive if the test runner keeps using the same interpreter.
+    sys.addaudithook(guard)
+    try:
+        yield
+    finally:
+        active = False
+
+
 def _long_paths_off() -> bool:
     """Windows opens nothing beyond 259 characters by default; GitHub's runners and many developers switched that off."""
     if sys.platform != "win32":
