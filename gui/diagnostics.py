@@ -2098,6 +2098,19 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "导出脱敏诊断报告",
         }
 
+    if "ADDON_FLOOR_MISSING" in text:
+        return {
+            "code": "ADDON_FLOOR_MISSING",
+            "title": "已存扩展缺少版本下限，导入未确认",
+            "cause": "历史安装或导入中断都可能留下完整的包。请查看日志中的包名和 build/optional-addons.json 的 floor_review。",
+            "steps": [
+                "只读核对包清单、启用回执与 version.json 的 addon_floors。保留原包和配置，勿重装、补写或清事务。",
+                "若有 new_batch_candidates，可单独选择这些新包，重新预览并确认摘要。不要为此重刷分区。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
     # A plan, a backup or an SSH session fails with the same words, so those only count next to a download.
     downloading = any(k in low for k in ("github", "download", "fetch-assets", "archive", "下载", "镜像"))
     if any(k in low for k in ("sha-256 校验不匹配", "urlerror", "http error", "getaddrinfo failed", "无法直连官方 github")) or (

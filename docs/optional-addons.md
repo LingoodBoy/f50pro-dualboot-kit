@@ -122,6 +122,52 @@ python scripts/kit.py addons --profile 2-dual-stock-openwrt --addon-dir .\export
 | 已存包，包括已启用的包 | 内容、依赖与版本均须匹配，且下限必须是与目标完全相同的版本字符串。仅版本号相近、启用回执存在或曾经通过检查均不足以确认完成。 |
 | 已存包下限缺失、偏低、偏高或类型异常 | 本次保持 `INCOMPLETE`。保留包、用户配置和原启用状态，不自动补写记录、覆盖包或清理事务。只读核对后，待商店记录由独立流程恢复一致，再用原选择重试。 |
 
-v1.4.1 的 14 项预置清单未包含这些独立扩展。手工部署、恢复旧备份或早期系统可能留下没有下限记录的包。工具不能据此判定这些包经历过完整的商店导入。没有选包的旧计划不受影响。
+### 已存包缺版本下限时怎么处理
+
+出现 `ADDON_FLOOR_MISSING` 时先保留现场。历史安装、恢复旧备份、导入中断都可能留下内容完整的包。即使已启用、存在回执或文件摘要完全相符，也不能由此确认商店已写完版本记录。没有选包的旧计划不受影响。
+
+2026-12-27 的一台设备上，以下 8 个 Stage 2 旧包均已启用，版本为 `1.0.0-hardened`。共 79 个文件对应的摘要与受信清单相符，但 8 个包均无下限记录。
+
+| 包名 | 文件数 | 包名 | 文件数 |
+| --- | ---: | --- | ---: |
+| task-scheduler | 7 | terminal-qos | 8 |
+| bt-pan | 7 | nfc-writer | 8 |
+| nas-share | 11 | net-toolkit | 20 |
+| adguardhome | 9 | cloudflared | 9 |
+
+该设备的 `bluetooth` 前置包下限与 `1.0.2-hardened` 相符，未计入这 8 个包。FRP 未纳入此次核对。其他设备按本机实际选包和读回判断，以上名称不会触发特殊放行或永久拦截。
+
+#### 第一步，在主机只读查看受影响的包
+
+打开原 `flash_plan.json` 旁边的 `optional-addons.json`。也可以在该文件所在目录运行以下命令。请保留本次报告，下一次导入会重新生成。
+
+```powershell
+$report = Get-Content -LiteralPath .\optional-addons.json -Raw -Encoding UTF8 | ConvertFrom-Json
+$report.status
+$report.floor_review | ConvertTo-Json -Depth 4
+```
+
+| 报告字段 | 含义及下一步 |
+| --- | --- |
+| `phase` | `preflight` 表示预检时包已存在，本批尚未导入。可能来自历史安装或上一次中断。`readback` 表示本轮导入后的读回发现缺记录，可能已写入部分包，立即停止。 |
+| `missing_floor`、`active_without_floor` | 前者列出已存且缺下限的包，后者为其中已启用的包。两者都要保留原状。 |
+| `blocked_by_dependency` | 缺下限的前置包会连带阻止依赖它的新包。例如 `bluetooth` 缺记录时，单选 `bt-pan` 或 `bt-extras` 仍会带上该前置包。 |
+| `new_batch_candidates` | 仅预检列出尚未安装、未启用且没有上述依赖冲突的新包。空列表表示无候选或仍需预检。候选仍需重新核验空间、内核及商店。 |
+
+`pending` 包含所有尚未确认完成的选择，不能照抄为重试包单。若没有 `floor_review`，按实际错误处理。下限类型异常、版本不符、内容冲突、事务未完成等仍然停止。
+
+#### 第二步，授权人员只读核对设备记录
+
+本次仅③在已有 OpenWrt 会话操作。先按上文检查挂载和未完成事务。发现 `pack-switch.json`、未完成的 `intents/*.json`、可疑链接或读取失败就停止。不要调用可能重放日志的商店列表命令。
+
+1. 逐个按 `missing_floor` 中的包名查看 `/mnt/mu300-disk/addons/packs/<包名>/manifest.json` 的 `addon`、`version`，与主机报告 `packages` 对应项比对。
+2. 只读核对 `/etc/f50pro-updater/version.json` 的 `addon_floors` 中是否有该包名，值是否为与目标版本完全相同的字符串。文件或键缺失、空值、异版和类型错误分别记录，切勿创建或编辑文件。
+3. 在 `/mnt/mu300-disk/addons/state/enabled.list` 核对该包是否启用，用 `/etc/f50pro-rootfs-id` 在设备本地定位 `state/rootfs/<当前编号>/installed/<包名>.json`，核对启用状态与回执是否一致。只反馈包名、版本、下限是否匹配和回执是否一致，不回传完整配置或设备编号。
+
+#### 第三步，仅为未安装的新包另选一批
+
+有候选时，可在 GUI 取消原勾选，仅勾选所需候选并重新预览。收起面板会保留勾选。CLI 在原 `addons` 预览中保留 `--plan`、`--profile` 和 `--addon-dir`，只为所需候选重复传入 `--addon`，不加 `--execute`。确认自动补入的依赖和新 `addons_sha256`。旧批准不能复用，工具不会自动拆批。离线预览不会查询设备，也不会证明旧包已补齐记录。
+
+若无候选，请停止并交由维护人员复核。不要为消除提示手填下限、开关服务、重装、删包、清事务或重刷分区。
 
 离线回归入口为 `python -m pytest -q tests/test_optional_addons.py tests/test_sanitization.py`。跨仓旧索引兼容用例为 `tests/test_patch_updater.py::test_unified_modular_openwrt_builder_and_provisioner`。真实设备、发行 EXE、功能启用和外设效果均未验收。

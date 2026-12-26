@@ -565,13 +565,19 @@ def test_floor_retry_never_certifies_a_partial_import(tmp_path, bundle, monkeypa
 
     monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
     monkeypatch.setattr(oa, "_transfer", partial)
-    for _ in range(2):
+    for phase in ("readback", "preflight"):
         with pytest.raises(RuntimeError, match="版本下限"):
             oa.install(None, packs, report, PROFILE, "1"*64, "a")
         saved = json.loads(report.read_bytes())
         assert saved["status"] == "INCOMPLETE"
         assert saved["pending"] == [p.name] and saved["already_present"] == [] and saved["imported"] == []
         assert info["items"][p.name]["floor"] == floor
+        if floor == "":
+            review = saved["floor_review"]
+            assert review["phase"] == phase and review["missing_floor"] == [p.name]
+            assert not review["new_batch_candidates"] and not review["active_without_floor"]
+        else:
+            assert "floor_review" not in saved
     assert calls == [p.name]
 
 
@@ -687,3 +693,141 @@ def test_multi_pack_rechecks_all_floors_then_retry_preserves_state(tmp_path, bun
     assert result["previously_active"] == [first.name]
     assert result["already_present"] == [first.name, second.name]
     assert result["imported"] == [last.name] and calls == [p.name for p in packs]
+
+
+# ③'s read-only Stage 2 observation. Only shape and file counts are used.
+# Every path and byte in this test is synthetic.
+LEGACY_COUNTS = {
+    "task-scheduler": 7, "terminal-qos": 8, "bt-pan": 7, "nfc-writer": 8,
+    "nas-share": 11, "net-toolkit": 20, "adguardhome": 9, "cloudflared": 9,
+}
+
+
+def _legacy_selection():
+    packages = []
+    paths = {"terminal-qos": ["/usr/bin/python3", "/usr/sbin/nft"],
+             "bluetooth": ["/usr/bin/ucode"], "nfc-writer": ["/usr/bin/python3", "/usr/sbin/i2ctransfer"]}
+    for name in oa.resolve(list(LEGACY_COUNTS)):
+        files = [dict(path=f"/example/{name}/{i}", size=len(INERT), mode="0644",
+                      sha256=hashlib.sha256(INERT).hexdigest()) for i in range(LEGACY_COUNTS.get(name, 47))]
+        manifest = dict(files=files, requires_addons=["bluetooth"] if name == "bt-pan" else [],
+                        requires_paths=paths.get(name, ["/usr/bin/python3"]))
+        packages.append(oa.Package(name, oa.CATALOG[name], INERT, manifest, len(files)*len(INERT)))
+    info = _runtime(packages)
+    for p in packages:
+        bt = p.name == "bluetooth"
+        info["items"][p.name].update(active=True, floor=p.pin.version if bt else "",
+                                     pack=_existing(p), backups=3 if bt else 0)
+    assert sum(len(p.manifest["files"]) for p in packages if p.name in LEGACY_COUNTS) == 79
+    return packages, info
+
+
+def test_legacy_floor_lists_all_eight_and_preserves_active_state(tmp_path, monkeypatch):
+    from gui.diagnostics import diagnose_failure
+
+    packs, info = _legacy_selection()
+    before = deepcopy(info)
+    path = tmp_path / "optional-addons.json"
+    monkeypatch.setattr(oa, "_probe", lambda *a: info)
+    monkeypatch.setattr(oa, "_transfer", lambda *a: pytest.fail("reinstalled a historical package"))
+    for selected in (packs, list(reversed(packs))):
+        with pytest.raises(RuntimeError, match="版本下限") as error:
+            oa.install(None, selected, path, PROFILE, "1"*64, "a")
+        saved = json.loads(path.read_bytes())
+        review = saved["floor_review"]
+        assert saved["status"] == "INCOMPLETE" and not saved["imported"] and not saved["already_present"]
+        assert review["phase"] == "preflight"
+        assert review["missing_floor"] == [p.name for p in selected if p.name != "bluetooth"]
+        assert review["active_without_floor"] == review["missing_floor"]
+        assert not review["new_batch_candidates"] and not review["blocked_by_dependency"]
+        message = str(error.value)
+        assert all(k in message for k in LEGACY_COUNTS) and "bluetooth" not in message
+        assert "只读" in message and "addon_floors" in message and "历史" in message
+        diag = diagnose_failure(message)
+        assert diag["code"] == "ADDON_FLOOR_MISSING" and diag["fix_action"] == "export_diag"
+        assert diagnose_failure(message, failure_report={"boots_half_written": True})["code"] == "FLASH_SAFE_STOP"
+        assert info == before
+
+
+@pytest.mark.parametrize("new_first", [True, False])
+def test_legacy_floor_requires_explicit_new_batch(tmp_path, monkeypatch, bundle, new_first):
+    legacy, fresh = _packages(bundle, tmp_path, "nas-share", "vpn-mesh")
+    selection = [fresh, legacy] if new_first else [legacy, fresh]
+    info = _runtime(selection)
+    info["items"][legacy.name].update(pack=_existing(legacy), active=True)
+    before = deepcopy(info)
+    path = tmp_path / "optional-addons.json"
+    calls = []
+
+    def put(ssh, p, initial):
+        calls.append(p.name)
+        info["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
+
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    with pytest.raises(RuntimeError, match="单独") as err:
+        oa.install(None, selection, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    assert legacy.name in str(err.value) and fresh.name in str(err.value)
+    assert saved["floor_review"]["missing_floor"] == [legacy.name]
+    assert saved["floor_review"]["new_batch_candidates"] == [fresh.name]
+    assert saved["status"] == "INCOMPLETE" and calls == [] and info == before
+    assert oa.preview([fresh], PROFILE, "1"*64)["addons_sha256"] != saved["addons_sha256"]
+    # Only a separate, explicit selection is allowed to import the absent package.
+    result = oa.install(None, [fresh], path, PROFILE, "1"*64, "a")
+    assert result["status"] == "ADDONS_IMPORTED" and calls == [fresh.name]
+    assert "floor_review" not in result
+    assert info["items"][legacy.name] == before["items"][legacy.name]
+
+
+def test_legacy_floor_dependency_does_not_become_a_retry_candidate(tmp_path, monkeypatch, bundle):
+    packs = _packages(bundle, tmp_path, "bluetooth", "bt-pan", "bt-extras", "task-scheduler")
+    info = _runtime(packs)
+    info["items"]["bluetooth"].update(pack=_existing(packs[0]), active=False)
+    del info["items"]["bluetooth"]["floor"]
+    before = deepcopy(info)
+    monkeypatch.setattr(oa, "_probe", lambda *a: info)
+    monkeypatch.setattr(oa, "_transfer", lambda *a: pytest.fail("auto split mixed batch"))
+    path = tmp_path / "report.json"
+    with pytest.raises(RuntimeError, match="bluetooth"):
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    review = json.loads(path.read_bytes())["floor_review"]
+    assert review["missing_floor"] == ["bluetooth"] and not review["active_without_floor"]
+    assert review["blocked_by_dependency"] == ["bt-pan", "bt-extras"]
+    assert review["new_batch_candidates"] == ["task-scheduler"]
+    assert info == before
+
+
+@pytest.mark.parametrize("preexisting", [True, False])
+def test_legacy_floor_loss_during_readback_stops_batch(tmp_path, monkeypatch, bundle, preexisting):
+    packs = _packages(bundle, tmp_path, "nas-share", "terminal-qos", "task-scheduler")
+    first, second, last = packs
+    info = _runtime(packs)
+    if preexisting:
+        info["items"][first.name].update(pack=_existing(first), floor=first.pin.version, active=True)
+    calls = []
+
+    def put(ssh, p, initial):
+        calls.append(p.name)
+        info["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
+        if p == second:
+            info["items"][first.name]["floor"] = ""
+
+    path = tmp_path / "report.json"
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    with pytest.raises(RuntimeError, match="本轮读回"):
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    assert calls == ([second.name] if preexisting else [first.name, second.name])
+    assert saved["status"] == "INCOMPLETE" and saved["pending"] == [p.name for p in packs]
+    assert saved["imported"] == saved["already_present"] == []
+    assert saved["floor_review"]["phase"] == "readback"
+    assert saved["floor_review"]["missing_floor"] == [first.name]
+    assert not saved["floor_review"]["new_batch_candidates"]
+    # Only another complete preflight can identify the still absent last pack.
+    before = deepcopy(info)
+    with pytest.raises(RuntimeError, match=last.name):
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    assert json.loads(path.read_bytes())["floor_review"]["new_batch_candidates"] == [last.name]
+    assert info == before

@@ -298,7 +298,8 @@ def preview(packages: list[Package], profile: str, plan_sha: str = "") -> dict:
     binding = json.dumps([profile, plan_sha, entries], sort_keys=True, separators=(",", ":")).encode()
     return dict(packages=entries, addons_sha256=hashlib.sha256(binding).hexdigest(),
                 install_only=True, activation_requested=False, runtime_verified=False, network_downloads=[],
-                notice="仅导入商店，不注册界面或启动服务。硬件和驱动未验收，旧商店解包上限 20 MiB。")
+                notice="仅导入商店，不注册界面或启动服务。硬件和驱动未验收，旧商店解包上限 20 MiB。"
+                       "已存包缺版本下限会停止整批，请将未安装的新包单独选择并重新预览。")
 
 
 def check_approval(args, packages: list[Package], plan_sha: str) -> None:
@@ -594,10 +595,37 @@ def _older_floor(floor: str, version: str) -> bool:
     return old is not None and target is not None and old[:3] < target[:3]
 
 
-def _check_items(info: dict, packages: list[Package]) -> list[Package]:
+class _MissingAddonFloors(RuntimeError):
+    """An existing pack without a floor is ambiguous, even when active."""
+
+    def __init__(self, missing: list[str], pending: list[Package], info: dict, readback: bool):
+        candidates, blocked = [], []
+        if not readback:
+            for p in pending:
+                if any(dep in missing for dep in p.manifest["requires_addons"]):
+                    blocked.append(p.name)
+                else:
+                    candidates.append(p.name)
+        self.review = dict(phase="readback" if readback else "preflight", missing_floor=missing,
+                           active_without_floor=[name for name in missing if info["items"][name]["active"]],
+                           new_batch_candidates=candidates, blocked_by_dependency=blocked)
+        reason = ("本轮读回时缺少版本下限，已停止后续导入。" if readback else
+                  "预检发现已存包缺少版本下限，可能是历史包或中断导入，整批未开始。")
+        message = ("ADDON_FLOOR_MISSING " + reason + "受影响的包有 " + "、".join(missing)
+                   + "。请只读对照包清单、启用回执与 /etc/f50pro-updater/version.json 的 addon_floors。"
+                     "保留原包和配置，不补写、不重装、不清事务。")
+        if blocked:
+            message += "依赖缺记录的包也需暂停，包括 " + "、".join(blocked) + "。"
+        if candidates:
+            message += "可单独选择未安装的新包 " + "、".join(candidates) + "，重新预览并确认新摘要。"
+        super().__init__(message)
+
+
+def _check_items(info: dict, packages: list[Package], *, readback: bool = False) -> list[Package]:
     if info["key"] != hashlib.sha256(_publisher()).hexdigest():
         raise RuntimeError("商店公钥与受信发布者不符")
     pending = []
+    missing = []
     for p in packages:
         state = info["items"][p.name]
         if not isinstance(state, dict) or not isinstance(state.get("active"), bool) or "pack" not in state:
@@ -618,8 +646,12 @@ def _check_items(info: dict, packages: list[Package]) -> list[Package]:
             raise RuntimeError(f"{p.name} 已有版本或内容不一致，不会覆盖，先在商店核对")
         # The store switches the pack before persisting addon_floors. Apply
         # the same completion rule on resume and on every batch readback.
-        if floor != p.pin.version:
-            raise RuntimeError(f"{p.name} 版本下限读回缺失或与已存包不符，导入未确认。请只读核对商店记录")
+        if not floor:
+            missing.append(p.name)
+        elif floor != p.pin.version:
+            raise RuntimeError(f"{p.name} 版本下限与已存包不符，导入未确认。请只读核对商店记录")
+    if missing:
+        raise _MissingAddonFloors(missing, pending, info, readback)
     return pending
 
 
@@ -667,10 +699,24 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
     """Only the live store is authoritative on retry, never the local report."""
     report = dict(preview(packages, profile, plan_sha), plan_sha256=plan_sha, status="INCOMPLETE",
                   imported=[], already_present=[], previously_active=[], pending=[p.name for p in packages])
+
+    def checked_items(snapshot: dict, *, readback: bool = False) -> list[Package]:
+        try:
+            return _check_items(snapshot, packages, readback=readback)
+        except _MissingAddonFloors as error:
+            report["floor_review"] = error.review
+            # A previously verified pack may lose its floor during this batch.
+            missing = error.review["missing_floor"]
+            for key in ("imported", "already_present"):
+                report[key] = [name for name in report[key] if name not in missing]
+            report["pending"] = [p.name for p in packages if p.name in report["pending"] or p.name in missing]
+            write_json(report_path, report)
+            raise
+
     write_json(report_path, report)
     initial = _probe(ssh, packages, True, slot)
     _check_runtime(initial, packages)
-    pending = _check_items(initial, packages)
+    pending = checked_items(initial)
     if pending:
         tmp, disk = initial["free"]
         largest = max(p.unpacked for p in pending)
@@ -686,7 +732,7 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
         current = _probe(ssh, packages, False)
         if (any(initial[k] != current[k] for k in ("root", "boot", "enabled", "manager", "store"))
                 or current.get("mount") != initial.get("mount")
-                or _check_items(current, packages) != pending[i + 1:]
+                or checked_items(current, readback=True) != pending[i + 1:]
                 or current["items"][p.name]["active"] is not False):
             raise RuntimeError(f"{p.name} 读回、启用状态或设备环境有变，停止后续导入")
         report["imported"].append(p.name)

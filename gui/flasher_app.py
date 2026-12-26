@@ -2234,6 +2234,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                        command=toggle_addons).pack(anchor="w", pady=4)
             ttk.Label(panel, text="仅方案 2 / 3，收起保留勾选。导入后不启用。蓝牙自动补依赖，Stage 3 需 268 模块。",
                       style="Muted.TLabel").pack(anchor="w")
+            ttk.Label(panel, text="已存包缺版本下限会停止整批。请将未安装的新包单独勾选并重新预览。",
+                      style="Muted.TLabel").pack(anchor="w")
             location = tk.Frame(panel, bg=PALETTE["card"])
             location.pack(fill="x", pady=4)
             ttk.Button(location, text="签名包目录", command=choose_addons).pack(side="left")
@@ -4542,7 +4544,9 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 rc, out = self._run_write_worker(cfg, args, secrets_payload, lock)
                 if rc != 0:
                     fail_rep = lock.failure_report()
-                    if lock.settle_failure(rc=rc, has_failure_report=fail_rep is not None):
+                    released = lock.settle_failure(rc=rc, has_failure_report=fail_rep is not None)
+                    diag = diagnose_failure(out, failure_report=fail_rep)
+                    if released and diag["code"] != "ADDON_FLOOR_MISSING":
                         done = _partitions_already_written(cfg["session_dir"], approved_sha)
                         self.log_from_worker(
                             "[INFO] 分区已经写好并核对通过。解决下面的问题后再点「③ 开始正式刷入」，可以接着做后面的步骤。"
@@ -4550,7 +4554,6 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                             else "[INFO] 没有写到一半的分区，写入锁已自动解除。",
                             "INFO",
                         )
-                    diag = diagnose_failure(out, failure_report=fail_rep)
                     raise _DiagnosedTaskError(f"刷机流程中断（exit={rc}）：{diag['title']}", diag)
 
                 lock.release()
