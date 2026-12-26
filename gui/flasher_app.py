@@ -4184,12 +4184,20 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 board_note = str(bld.get("board_id") or "离线阶段未读取（OpenWrt 连机后实时核验：实机已验证 B28=6 / B15=1；B16 (部分已知 board_id=1) 及其他变体请以连机核验为准）")
                 write_mb = round(int(bld.get("total_brom_write_bytes") or 0) / (1024 * 1024), 2)
                 tos_active = ins.get("trustos_active") or ins.get("trustos_a") or {}
+                resume_only = fl.get("resume_only") is True
+                resume_sha = str(fl.get("resume_init_boot_sha256") or "")
+                if resume_only and (not parsed.get("already_flashed") or fl.get("plan_sha256") != plan_sha):
+                    raise RuntimeError("旧计划缺少一致的刷写记录，请保留现场并重新核对。")
+                if resume_only and prof == "3-dual-full" and (len(resume_sha) != 64 or any(c not in "0123456789abcdef" for c in resume_sha)):
+                    raise RuntimeError("旧计划预览缺少新版安卓镜像摘要，无法授权。")
                 approved = {
                     "profile": prof,
                     "session_dir": str(cfg["session_dir"]),
                     "openclash": cfg["openclash"],
                     "kit_root": str(cfg["kit_root"]),
                     "plan_sha256": plan_sha,
+                    "resume_only": resume_only,
+                    "resume_init_boot_sha256": resume_sha,
                     "unit_identity_sha256": unit_sha,
                     "android_slot": android_slot,
                     "openwrt_slot": openwrt_slot,
@@ -4212,6 +4220,10 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     f"• BROM 写入分区清单：\n{op_lines or '  (无 BROM 写入)'}"
                     f"{a_stage_txt}\n"
                 )
+                if resume_only:
+                    summary += "\n旧计划仅可续跑。上面的 BROM 操作已经完成，不会再次执行。\n"
+                    if resume_sha:
+                        summary += f"若安卓镜像尚未写入，将使用新版回退脚本。init_boot SHA-256 为\n{resume_sha}\n"
                 def apply_approval() -> None:
                     if not self._matches_selection(approved):
                         self.log_ui("[WARN] 预览期间更换了方案或目录，请重新预览。", "WARN")
@@ -4329,7 +4341,23 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             )
             approved_sha = str(ap["plan_sha256"])
             resume = False
-            if _partitions_already_written(Path(cur_session), approved_sha):
+            resume_sha = ap.get("resume_init_boot_sha256")
+            if ap.get("resume_only"):
+                if not _partitions_already_written(Path(cur_session), approved_sha):
+                    messagebox.showwarning("无法续跑", "刷写记录与预览不一致。请保留备份和原计划，核对刷写记录。")
+                    return
+                note = (
+                    "若安卓镜像尚未写入，将使用含新版回退脚本的 init_boot。已经写好的镜像会跳过。\n"
+                    f"请核对并批准这份镜像的 SHA-256\n{resume_sha}\n\n"
+                ) if resume_sha else ""
+                if not messagebox.askyesno(
+                    "继续完成旧计划",
+                    f"方案 {cur_prof} 的 BROM 写入和读回校验已经完成，不会重刷。\n\n{note}"
+                    "请保持 USB 连接和供电。确认继续吗？", icon="warning",
+                ):
+                    return
+                resume = True
+            elif _partitions_already_written(Path(cur_session), approved_sha):
                 rest, system = {
                     "1-android-ufi": ("安卓的 Root 和 UFI-TOOLS 设置", "安卓"),
                     "3-dual-full": ("OpenWrt 的设置和安卓部分", " OpenWrt"),
@@ -4369,6 +4397,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 ]
                 if resume:
                     args.append("--resume")
+                    if resume_sha:
+                        args.extend(["--expected-resume-init-boot-sha256", resume_sha])
                 if cfg["offline"]:
                     args.append("--offline-only")
                 secrets_payload: dict[str, str] = {}

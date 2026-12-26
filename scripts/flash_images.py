@@ -19,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -405,6 +406,62 @@ def _acquire_workspace_locks(workspace_dirs: list[Path]) -> list["_WorkspaceLock
     return locks
 
 
+@dataclass(frozen=True)
+class LegacyTimerResume:
+    """Profile 1 was written in BROM. Only Profile 3 may still need an Android image."""
+
+    init_boot: bytes | None = None
+
+    @property
+    def digest(self) -> str | None:
+        return sha256_bytes(self.init_boot) if self.init_boot is not None else None
+
+
+def _known_old_timer(script: bytes, slot: str, token: str) -> bool:
+    """Undo exactly the substitutions made by the old renderer, then identify the complete LF template."""
+    if slot not in ("a", "b") or (token and not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", token)):
+        return False
+    for line, placeholder, value in (
+        (b'[ "__ENABLE_RETURN_B_TIMER__" = "1" ] || exit 0', b"__ENABLE_RETURN_B_TIMER__", b"1" if token else b"0"),
+        (b'[ "$(getprop ro.boot.slot_suffix)" = "__ANDROID_SLOT_SUFFIX__" ] || exit 1', b"__ANDROID_SLOT_SUFFIX__", f"_{slot}".encode()),
+        (b'TOKEN="__ROLLBACK_TOKEN__"', b"__ROLLBACK_TOKEN__", token.encode()),
+    ):
+        rendered = line.replace(placeholder, value)
+        if script.count(rendered) != 1:
+            return False
+        script = script.replace(rendered, line)
+    return sha256_bytes(script) in {
+        "f6d45b7db9cfee67cc2c8305db6e2f344432d9d22a335290bbdf3442efb84dd4",  # v1.4.1
+        "c286cc363f574f3e4444c85e95b1aa91fabf8fce7e11c37acebae8c09b8ed079",  # 48cf4ea
+        "80126a8d1b77cde503a8f2e083d8acd766cc7a1203b8f12e31d1bf52979caf2d",  # ee4695f
+    }
+
+
+class FlashRecordConflict(ValueError):
+    """A new preview must not overwrite the plan when completion evidence conflicts."""
+
+
+def check_flash_on_record(run_dir: Path, plan_sha: str) -> None:
+    paths = [run_dir / name for name in ("flash_result.json", "flash_state.json")]
+    for path in paths:
+        if _has_unsafe_link(path):
+            raise FlashRecordConflict(f"Refusing linked flash record: {path.name}")
+    restore_flash_result(run_dir)
+    records = []
+    for path in paths:
+        try:
+            rec = read_json(path)
+        except (OSError, ValueError):
+            rec = None
+        records.append(rec if isinstance(rec, dict) else {})
+    complete = "FLASH_AND_READBACK_VERIFIED"
+    for path, rec in zip(paths, records):
+        if rec.get("status") != complete or rec.get("plan_sha256") != plan_sha:
+            if any(r.get("status") == complete for r in records) and rec.get("plan_sha256") != plan_sha:
+                raise FlashRecordConflict(f"{path.name} 与原计划或另一份刷写记录不符，请保留原工作目录并核对。")
+            raise ValueError(f"{path.name} 里没有这份计划已经写完并核对通过的记录 / this plan is not on record as completely flashed")
+
+
 def _verify_android_init_boot_provenance(
     cand_bytes: bytes,
     stock_bytes: bytes,
@@ -416,7 +473,8 @@ def _verify_android_init_boot_provenance(
     openwrt_slot: str | None = None,
     env_dir: Path | None = None,
     backup_misc: bytes | None = None,
-) -> None:
+    recorded_plan: tuple[Path, str] | None = None,
+) -> LegacyTimerResume | None:
     """Prove Android Magisk init_boot was re-derived identically from backed-up stock + verified assets & runtime."""
     from build_images import _render_return_script, _render_template
     from inspect_backup import inspect_init_boot
@@ -446,7 +504,10 @@ def _verify_android_init_boot_provenance(
     if not ib_meta.get("already_magisk") or (expected_model and ib_meta.get("model") != expected_model):
         raise ValueError(f"{label} payload fails Magisk/model provenance validation")
 
-    cand_dedup = {e["name"]: e for e in parse_newc_cpio(decompress_lz4_legacy(cand_ram))}
+    entries = parse_newc_cpio(decompress_lz4_legacy(cand_ram))
+    cand_dedup = {e["name"]: e for e in entries}
+    if len(cand_dedup) != len(entries):
+        raise ValueError(f"{label} duplicate ramdisk entries")
     st_k_sz, st_r_sz = struct.unpack_from("<II", stock_bytes, 8)
     st_r_off = 4096 + align_up(st_k_sz, 4096)
     stock_entries = parse_newc_cpio(decompress_lz4_legacy(stock_bytes[st_r_off : st_r_off + st_r_sz]))
@@ -573,10 +634,26 @@ def _verify_android_init_boot_provenance(
             _render_return_script(android_slot, rollback_tok if enable_timer else "", exp_known_bcab),
         ),
     }
+    legacy = False
+    timer = "overlay.d/sbin/f50pro-test-return-b.sh"
     for s_name, (exp_mode, exp_data) in expected_scripts.items():
         s_ent = cand_dedup.get(s_name)
-        if s_ent is None or s_ent["mode"] != exp_mode or s_ent["data"] != exp_data:
-            raise ValueError(f"{label} overlay script {s_name!r} mismatches verified asset template")
+        if s_ent is not None and s_ent["mode"] == exp_mode:
+            if s_ent["data"] == exp_data:
+                continue
+            if (s_name == timer and recorded_plan is not None
+                    and _known_old_timer(s_ent["data"], android_slot, rollback_tok if enable_timer else "")):
+                path, approved = recorded_plan
+                out = Path(plan["out_dir"])
+                if _has_unsafe_link(path) or _has_unsafe_link(out) or path.resolve() != out.resolve() / "flash_plan.json":
+                    raise ValueError("Legacy resume requires the original flash_plan.json")
+                raw = path.read_bytes()
+                if sha256_bytes(raw) != approved or json.loads(raw.decode("utf-8")) != plan:
+                    raise ValueError("Legacy resume flash_plan.json mismatch")
+                check_flash_on_record(out / "flash-run", approved)
+                legacy = True
+                continue
+        raise ValueError(f"{label} overlay script {s_name!r} mismatches verified asset template")
 
     if cand_dedup.get("overlay.d", {}).get("mode") != 0o040750 or cand_dedup.get("overlay.d/sbin", {}).get("mode") != 0o040750:
         raise ValueError(f"{label} invalid overlay.d directory structure")
@@ -619,6 +696,21 @@ def _verify_android_init_boot_provenance(
         extra = sorted(set(cand_dedup.keys()) - expected_all)
         missing_k = sorted(expected_all - set(cand_dedup.keys()))
         raise ValueError(f"{label} unexpected ramdisk entry set (extra={extra}, missing={missing_k})")
+
+    if not legacy:
+        return None
+    if not enable_timer:
+        return LegacyTimerResume()
+    # Keep the approved image and both receipts intact. Repack only in memory and
+    # check the candidate against today's assets without the compatibility path.
+    cand_dedup[timer]["data"] = expected_scripts[timer][1]
+    new_ram = encode_lz4_legacy_stored(encode_newc_cpio(entries))
+    upgraded, _ = repack_boot_v4_with_avb(stock_bytes, ramdisk=new_ram)
+    _verify_android_init_boot_provenance(
+        upgraded, stock_bytes, expected_model=expected_model, label=label, plan=plan,
+        android_slot=android_slot, openwrt_slot=ow_slot, env_dir=env_dir, backup_misc=backup_misc,
+    )
+    return LegacyTimerResume(upgraded)
 
 
 def _redact_topology_val(key: str, val: object) -> str:
@@ -689,16 +781,21 @@ class _WorkspaceLock:
         self.release()
 
 
-def validate_plan_safety(plan: dict[str, Any], *, heartbeat_fn: Callable[[], None] | None = None) -> None:
+def validate_plan_safety(
+    plan: dict[str, Any], *, heartbeat_fn: Callable[[], None] | None = None,
+    recorded_plan: tuple[Path, str] | None = None,
+) -> LegacyTimerResume | None:
     """Enforce profile allowlists, backup-bound symmetric A/B slot roles, provenance, and artifact digests.
 
     ``heartbeat_fn`` (optional) is pulsed per operation and per hashed chunk so a held FDL2 session stays alive.
+    Only preview and post-flash provisioning pass ``recorded_plan``. Live BROM always requires current assets.
     """
     with heartbeat_scope(heartbeat_fn):
-        _validate_plan_safety_impl(plan)
+        return _validate_plan_safety_impl(plan, recorded_plan)
 
 
-def _validate_plan_safety_impl(plan: dict[str, Any]) -> None:
+def _validate_plan_safety_impl(plan: dict[str, Any], recorded_plan: tuple[Path, str] | None) -> LegacyTimerResume | None:
+    legacy = None
     prof_id = plan["profile"]
     prof = PROFILES[prof_id]
     android_slot = str(plan.get("android_slot") or "a")
@@ -951,9 +1048,10 @@ def _validate_plan_safety_impl(plan: dict[str, Any]) -> None:
                 from build_images import verify_magisk_runtime
 
                 rt_manifest_p, _ = verify_magisk_runtime(plan)
-                _verify_android_init_boot_provenance(
+                legacy = _verify_android_init_boot_provenance(
                     fpath.read_bytes(),
                     (bdir_p / f"init_boot_{android_slot}").read_bytes(),
+                    recorded_plan=recorded_plan,
                     expected_model=hw["init_boot_active"].get("model"),
                     label=f"Android '{part}'",
                     plan=plan,
@@ -1021,9 +1119,10 @@ def _validate_plan_safety_impl(plan: dict[str, Any]) -> None:
         from build_images import verify_magisk_runtime
 
         rt_manifest_p3, _ = verify_magisk_runtime(plan)
-        _verify_android_init_boot_provenance(
+        legacy = _verify_android_init_boot_provenance(
             ib_st_f.read_bytes(),
             (bdir_p / f"init_boot_{android_slot}").read_bytes(),
+            recorded_plan=recorded_plan,
             expected_model=hw["init_boot_active"].get("model"),
             label=f"Profile 3 staged init_boot_{android_slot}",
             plan=plan,
@@ -1036,6 +1135,7 @@ def _validate_plan_safety_impl(plan: dict[str, Any]) -> None:
         from build_images import verify_magisk_runtime
 
         verify_magisk_runtime(plan)
+    return legacy
 
 
 class _SpdSession(SpdSession):
@@ -1240,9 +1340,10 @@ def execute_flash(
             )
         if parse_exc is not None:
             raise parse_exc
-        validate_plan_safety(plan)
+        legacy = validate_plan_safety(plan, recorded_plan=(plan_path, plan_sha256))
         return {
             "dry_run": True,
+            **({"resume_only": True, "resume_init_boot_sha256": legacy.digest} if legacy else {}),
             "device_mutated": False,
             "device_rebooted": False,
             "plan_sha256": plan_sha256,

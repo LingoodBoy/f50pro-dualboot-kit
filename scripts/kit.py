@@ -52,11 +52,12 @@ from fetch_assets import (
     list_available_packs,
 )
 from flash_images import (
+    FlashRecordConflict,
     _acquire_workspace_locks,
+    check_flash_on_record,
     execute_flash,
     execute_rollback_a,
     refuse_profile_over_interrupted_write,
-    restore_flash_result,
     validate_plan_safety,
 )
 from host_network import audit_default_routes, public_route_audit
@@ -312,7 +313,7 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
     report["backup"] = verify_backup_dir(backup_dir, require_complete_table=True, require_existing_manifest=True)
     report["inspect"] = inspect_backup_dir(backup_dir, out_dir / "hardware_facts.json")
     with _workspace_locked(out_dir):
-        flashed = _flashed_plan(args, out_dir, backup_dir)
+        flashed, _ = _flashed_plan(args, out_dir, backup_dir)
         if flashed is None:
             _keep_unfinished_plan(args, out_dir, backup_dir)
         plan = flashed or build_profile(
@@ -365,6 +366,13 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
     )
     report["status"] = "DRY_RUN_READY"
     report["next_action"] = "Review flash_plan.json, then run explicit --execute with authorization to write device flash."
+    if report["flash"].get("resume_only"):
+        report["next_action"] = "保留原计划，使用 --reuse-backup --resume 和原计划的 --expected-plan-sha256 继续。"
+        if report["flash"].get("resume_init_boot_sha256"):
+            report["next_action"] += (
+                "若安卓尚未写入，需确认新版回退脚本对应的镜像，并加上 --expected-resume-init-boot-sha256 "
+                + report["flash"]["resume_init_boot_sha256"]
+            )
     write_json(work_dir / "auto_dry_run_report.json", report)
     return report
 
@@ -456,14 +464,6 @@ def _refuse_other_request(
         raise ValueError("--adb-pubkey 和现有的计划不一样 / the plan has another ADB key")
 
 
-def _check_flash_on_record(run_dir: Path, plan_sha: str) -> None:
-    restore_flash_result(run_dir)
-    for name in ("flash_result.json", "flash_state.json"):
-        rec = read_json(run_dir / name)
-        if rec["status"] != "FLASH_AND_READBACK_VERIFIED" or rec["plan_sha256"] != plan_sha:
-            raise ValueError(f"{name} 里没有这份计划已经写完并核对通过的记录 / this plan is not on record as completely flashed")
-
-
 def _keep_unfinished_plan(args: argparse.Namespace, out_dir: Path, backup_dir: Path) -> None:
     """Call before building a plan: refuse to replace one that is flashed while the steps after it are still to be done.
 
@@ -474,9 +474,11 @@ def _keep_unfinished_plan(args: argparse.Namespace, out_dir: Path, backup_dir: P
 
     try:
         plan, plan_sha = read_json(out_dir / "flash_plan.json"), sha256_file(out_dir / "flash_plan.json")
-        _check_flash_on_record(out_dir / "flash-run", plan_sha)
         if plan["backup_sha256sums_sha256"] != sha256_file(backup_dir / "SHA256SUMS.txt"):
             return
+        check_flash_on_record(out_dir / "flash-run", plan_sha)
+    except FlashRecordConflict:
+        raise
     except (OSError, ValueError, KeyError, TypeError):
         return
     try:
@@ -487,7 +489,7 @@ def _keep_unfinished_plan(args: argparse.Namespace, out_dir: Path, backup_dir: P
         pass
     try:
         _refuse_other_request(args, plan, backup_dir)
-        validate_plan_safety(plan)
+        validate_plan_safety(plan, recorded_plan=(out_dir / "flash_plan.json", plan_sha))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ValueError(
             "这个工作目录里的分区上次已经写好，但后面的步骤还没有做完。重新生成计划就没法接着做了，所以原来的计划没有改动，"
@@ -498,8 +500,8 @@ def _keep_unfinished_plan(args: argparse.Namespace, out_dir: Path, backup_dir: P
 
 def _flashed_plan(
     args: argparse.Namespace, out_dir: Path, backup_dir: Path, *, required: bool = False
-) -> dict[str, Any] | None:
-    """The plan on disk, if exactly this plan was written and read back completely.
+) -> tuple[dict[str, Any] | None, str | None]:
+    """The verified flashed plan and, if needed, the digest of its current Android replacement.
 
     Building it again could change it (a newer kit, or a rollback token that is used up), and then the finished flash
     would not be recognised: the only thing left would be to write everything again, which the changed device refuses.
@@ -511,17 +513,20 @@ def _flashed_plan(
     try:
         plan, plan_sha = read_json(plan_path), sha256_file(plan_path)
         _refuse_other_request(args, plan, backup_dir)
-        _check_flash_on_record(out_dir / "flash-run", plan_sha)
-        validate_plan_safety(plan)
+        check_flash_on_record(out_dir / "flash-run", plan_sha)
+        legacy = validate_plan_safety(plan, recorded_plan=(plan_path, plan_sha))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         if required:
             raise ValueError(
-                f"不能接着做，这次没有写入设备。原因：{exc}。选项填错了就改回上次的选项；上次没有写完，就去掉 --resume 重新刷"
-                "（图形版：重新生成预览后再刷）/ cannot resume and nothing was written: use the options of the finished flash, "
-                "or flash again without --resume."
+                f"不能接着做，这次没有写入设备。请保留原计划和备份，核对上次的选项和刷写记录，避免重复刷写。原因：{exc} "
+                "/ cannot resume and nothing was written. Keep the original plan and backup and check the flash records."
             ) from exc
-        return None
-    return plan
+        if isinstance(exc, FlashRecordConflict):
+            raise
+        return None, None
+    if legacy and getattr(args, "execute", False) and not required:
+        raise ValueError("旧计划的 BROM 写入已完成。请保留原计划，使用 --reuse-backup --resume 继续。")
+    return plan, legacy.digest if legacy else None
 
 
 def _rollback_token(plan: dict[str, Any], out_dir: Path) -> tuple[str, bool]:
@@ -588,9 +593,10 @@ def _saved_host_key(hk_file: Path) -> str | None:
 
 
 def _resumed_inside_android(
-    args: argparse.Namespace, steps: dict[str, Any], plan: dict[str, Any], out_dir: Path, tools_dir: Path
+    args: argparse.Namespace, steps: dict[str, Any], plan: dict[str, Any], out_dir: Path, tools_dir: Path,
+    *, resume_image_sha256: str | None = None,
 ) -> dict[str, Any] | None:
-    """--resume after the switch to Android: OpenWrt is set up already and cannot answer now, so do not wait for it."""
+    """Route a verified Android restart. An unbound old report cannot certify OpenWrt setup."""
     done, flashed = out_dir / "openwrt_provision_report.json", out_dir / "flash-run" / "flash_result.json"
     if (
         steps.get("brom_session_mode") != "resumed_after_verified_flash"
@@ -609,13 +615,23 @@ def _resumed_inside_android(
     proof = report.get("device_identity_verified")
     unit = (plan.get("device_identity") or {}).get("unit_identity_sha256")
     digest = (steps.get("flash") or {}).get("plan_sha256")
-    if (not digest or report.get("plan_sha256") != digest or not unit
+    unbound = bool(resume_image_sha256) and "plan_sha256" not in report
+    if (not digest or (not unbound and report.get("plan_sha256") != digest) or not unit
             or not isinstance(proof, dict) or proof.get("verified") is not True
             or proof.get("unit_identity_sha256") != unit):
         return None
-    return _detect_completed_slot_stage(
-        resolve_tool("adb", tools_dir), plan, serial=args.adb_serial, android_slot=str(plan.get("android_slot") or "a").lower()
+    evidence = _detect_completed_slot_stage(
+        resolve_tool("adb", tools_dir), plan, serial=args.adb_serial, android_slot=str(plan.get("android_slot") or "a").lower(),
+        resume_init_boot_sha256=resume_image_sha256,
     )
+    if evidence and unbound:
+        if getattr(args, "stay_android", False):
+            raise ValueError(
+                "旧版 OpenWrt 报告缺少计划摘要。请允许自动返回 OpenWrt 完成核验。"
+                "若只需继续安卓配置，请使用 provision-android 和原计划摘要。"
+            )
+        return {**evidence, "defer_openwrt": True}
+    return evidence
 
 
 def _backup_webui_password(args: argparse.Namespace) -> str | None:
@@ -650,6 +666,9 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         # Bad input must stop the run before the device is rebooted or written, not after flashing.
         validate_openwrt_wifi_password(getattr(args, "wifi_password", None))
         validate_openwrt_wifi_ssid(getattr(args, "wifi_ssid", None))
+    expected_image_sha256 = normalize_sha256(getattr(args, "expected_resume_init_boot_sha256", None))
+    if expected_image_sha256 and not (getattr(args, "resume", False) and normalize_sha256(getattr(args, "expected_plan_sha256", None))):
+        raise ValueError("--expected-resume-init-boot-sha256 requires --resume and --expected-plan-sha256")
     if getattr(args, "expected_plan_sha256", None) and not args.reuse_backup:
         raise ValueError(
             "--expected-plan-sha256 requires --reuse-backup so execution binds to the approved offline dry-run plan."
@@ -704,6 +723,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None) or _saved_host_key(hk_file),
     )
     expected_plan_sha = normalize_sha256(getattr(args, "expected_plan_sha256", None))
+    resume_image_sha256 = None
 
     if args.reuse_backup:
         steps["brom_session_mode"] = "reused_backup"
@@ -734,7 +754,9 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             # with it the record that everything is written. Writing it once more takes the approval of exactly this plan.
             flashed = None
             if resume or expected_plan_sha or not allow_dirty:
-                flashed = _flashed_plan(args, out_dir, backup_dir, required=resume)
+                flashed, resume_image_sha256 = _flashed_plan(args, out_dir, backup_dir, required=resume)
+            if expected_image_sha256 and expected_image_sha256 != resume_image_sha256:
+                raise ValueError("Approved resume init_boot SHA-256 mismatch. Repeat the offline preview.")
             if flashed and not resume and (not expected_plan_sha or _rollback_token(flashed, out_dir)[1]):
                 raise ValueError(
                     "这份计划上次已经全部写完并核对通过，这次没有写入设备。要接着完成后面的步骤，请加 --resume（图形版选「是」）；"
@@ -768,6 +790,8 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         if flashed is not None and resume:
             steps["brom_session_mode"] = "resumed_after_verified_flash"
             steps["flash"] = _finished_flash(out_dir / "flash-run")
+            if resume_image_sha256:
+                steps["flash"]["resume_init_boot_sha256"] = resume_image_sha256
         else:
             steps["flash"] = execute_flash(
                 plan_path,
@@ -877,10 +901,9 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None) or _saved_host_key(hk_file),
     )
     profile = PROFILES[args.profile]
-    in_android = _resumed_inside_android(args, steps, plan, out_dir, tools_dir)
-    if in_android is not None:
-        steps["provision_openwrt"] = {"status": "already_done", "device_now_in": in_android["slot"]}
-    elif profile["openwrt"]:
+    in_android = _resumed_inside_android(args, steps, plan, out_dir, tools_dir, resume_image_sha256=resume_image_sha256)
+
+    def setup_openwrt() -> None:
         steps["provision_openwrt"] = provision_openwrt(
             profile_id=args.profile,
             openwrt_host=args.openwrt_host,
@@ -907,14 +930,24 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         steps["device_mutations"].append("provision_openwrt_ssh")
         if not args.no_host_isolate:
             steps["host_network_mutated"] = True
-    eff_hk_pin = getattr(args, "ssh_host_key_sha256", None) or pre_auth_ctx.ssh_host_key_sha256 or _saved_host_key(hk_file)
-    auth_ctx: AuthContext = resolve_auth_context(
-        explicit_password=args.root_password,
-        credentials_file=cred_file if cred_file.is_file() else None,
-        host=args.openwrt_host,
-        ssh_host_key_sha256=eff_hk_pin,
-    )
-    steps["auth_context"] = auth_ctx.to_public_metadata()
+
+    def current_auth() -> AuthContext:
+        eff_hk_pin = getattr(args, "ssh_host_key_sha256", None) or pre_auth_ctx.ssh_host_key_sha256 or _saved_host_key(hk_file)
+        ctx = resolve_auth_context(
+            explicit_password=args.root_password,
+            credentials_file=cred_file if cred_file.is_file() else None,
+            host=args.openwrt_host,
+            ssh_host_key_sha256=eff_hk_pin,
+        )
+        steps["auth_context"] = ctx.to_public_metadata()
+        return ctx
+
+    defer_openwrt = bool(in_android and in_android.get("defer_openwrt"))
+    if in_android is not None and not defer_openwrt:
+        steps["provision_openwrt"] = {"status": "already_done", "device_now_in": in_android["slot"]}
+    elif profile["openwrt"] and not defer_openwrt:
+        setup_openwrt()
+    auth_ctx = current_auth()
 
     if profile["android_root"]:
         steps["provision_android"] = provision_android(
@@ -929,11 +962,17 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             target_iface=getattr(args, "target_iface", None),
             ssh_host_key_sha256=auth_ctx.ssh_host_key_sha256,
             expected_plan_sha256=plan_sha,
+            expected_resume_init_boot_sha256=expected_image_sha256,
             allow_dirty_target=bool(getattr(args, "allow_dirty_target", False)),
         )
         steps["device_mutations"].append("provision_android_adb")
         if not args.no_host_isolate:
             steps["host_network_mutated"] = True
+        if defer_openwrt:
+            if steps["provision_android"].get("returned_to_openwrt") is not True:
+                raise RuntimeError("未确认安卓已返回原设备的 OpenWrt，已停止后续配置。")
+            setup_openwrt()
+            auth_ctx = current_auth()
 
     expected_os = "auto"
     if profile["openwrt"] and (not profile["android_root"] or not args.stay_android):
@@ -1144,6 +1183,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--adb-serial")
     p_an.add_argument("--ssh-host-key-sha256", help="Pinned SSH server host key SHA-256 hex digest")
     p_an.add_argument("--expected-plan-sha256", help="Require flash_plan.json SHA-256 to match an approved dry-run digest")
+    p_an.add_argument("--expected-resume-init-boot-sha256", help="Approve the previewed Profile 3 timer upgrade for an unfinished Android stage")
     p_an.add_argument("--allow-dirty-target", action="store_true", help="Allow overwriting Android slot partitions that differ from backup baseline after snapshotting live preimage")
     p_an.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
 
@@ -1195,6 +1235,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--local-release-dir", type=Path)
     p_au.add_argument("--offline-only", action="store_true", help="Forbid network downloads when fetching release packs")
     p_au.add_argument("--expected-plan-sha256", help="Require flash_plan.json SHA-256 to match an approved dry-run digest")
+    p_au.add_argument("--expected-resume-init-boot-sha256", help="Approve the previewed Profile 3 timer upgrade for an unfinished Android stage")
     p_au.add_argument("--ssh-host-key-sha256", help="Pinned SSH server host key SHA-256 hex digest")
     p_au.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
     p_au.add_argument("--execute", action="store_true")
@@ -1329,7 +1370,7 @@ def main(argv: list[str] | None = None) -> int:
     elif cmd == "build":
         bld_out, bld_backup = _rel(args.out_dir), _rel(args.backup_dir)
         with _workspace_locked(bld_out):
-            out = _flashed_plan(args, bld_out, bld_backup)
+            out, _ = _flashed_plan(args, bld_out, bld_backup)
             if out is None:
                 _keep_unfinished_plan(args, bld_out, bld_backup)
             out = out or build_profile(
@@ -1498,6 +1539,7 @@ def main(argv: list[str] | None = None) -> int:
             serial=args.adb_serial,
             ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None),
             expected_plan_sha256=exp_pa_sha,
+            expected_resume_init_boot_sha256=args.expected_resume_init_boot_sha256,
             allow_dirty_target=bool(getattr(args, "allow_dirty_target", False)),
         )
     elif cmd == "verify":

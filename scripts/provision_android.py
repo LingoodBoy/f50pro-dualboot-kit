@@ -13,6 +13,7 @@ import socket
 import string
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -700,12 +701,19 @@ def _settle_android_slot_record(plan: dict[str, Any], done: list[str]) -> None:
     _record_android_stage(plan, "ANDROID_STAGE_VERIFIED", done, [])
 
 
+def _stage_matches(part: str, slot: str, actual: str, planned: str, upgrade_sha256: str | None) -> bool:
+    return actual == planned or (
+        part == f"init_boot_{slot}" and upgrade_sha256 is not None and actual == upgrade_sha256
+    )
+
+
 def _detect_completed_slot_stage(
     adb_exe: Path,
     plan: dict[str, Any],
     *,
     serial: str | None,
     android_slot: str,
+    resume_init_boot_sha256: str | None = None,
 ) -> dict[str, Any] | None:
     """Evidence that this plan's OpenWrt-side stage already completed and the device now runs rooted Android on it.
 
@@ -732,12 +740,29 @@ def _detect_completed_slot_stage(
                 return None
             out = _su(adb_exe, f"head -c {size} /dev/block/by-name/{part} | sha256sum", serial=serial, check=False, timeout=180)
             got = (out.split() or [""])[0].strip().lower()
-            if got != want:
+            if not _stage_matches(part, android_slot, got, want, resume_init_boot_sha256):
                 return None
             verified[part] = got
     except Exception:
         return None
     return {"slot": f"_{android_slot}", "verified_partitions": verified}
+
+
+def _validated_resume_image(
+    plan: dict[str, Any], plan_path: Path, expected_plan_sha256: str | None, expected_image_sha256: str | None,
+) -> bytes | None:
+    """Only the original verified plan may produce a supplemental image. Never accept a caller-supplied payload."""
+    from flash_images import validate_plan_safety
+
+    if not expected_plan_sha256:
+        if expected_image_sha256:
+            raise ValueError("Approving a resume init_boot requires --expected-plan-sha256")
+        validate_plan_safety(plan)
+        return None
+    legacy = validate_plan_safety(plan, recorded_plan=(plan_path, expected_plan_sha256))
+    if expected_image_sha256 and (not legacy or legacy.digest != expected_image_sha256):
+        raise ValueError("Approved resume init_boot SHA-256 mismatch. Repeat the offline preview.")
+    return legacy.init_boot if legacy else None
 
 
 def apply_slot_a_from_openwrt(
@@ -752,6 +777,8 @@ def apply_slot_a_from_openwrt(
     snapshot_path: Path | None = None,
     target_iface: str | None = None,
     ssh_host_key_sha256: str | None = None,
+    expected_plan_sha256: str | None = None,
+    expected_resume_init_boot_sha256: str | None = None,
     allow_dirty_target: bool = False,
 ) -> dict[str, Any]:
     """For Profile 3: verify backup, target identity & stock digests, stage both images, then write trustos_a + init_boot_a."""
@@ -770,7 +797,7 @@ def apply_slot_a_from_openwrt(
     sums_path = bdir / "SHA256SUMS.txt"
     from brom_backup import verify_backup_dir
     from common import sha256_file
-    from flash_images import _capture_exclusive_pre_overwrite_snapshot, validate_plan_safety
+    from flash_images import _capture_exclusive_pre_overwrite_snapshot
 
     verify_backup_dir(
         bdir,
@@ -816,7 +843,11 @@ def apply_slot_a_from_openwrt(
             raise ValueError(f"Plan expected_stock_sha256 mismatches verified backup for {part}")
         staged_payloads[part] = (spec, payload)
 
-    validate_plan_safety(plan)
+    expected_image_sha256 = normalize_sha256(expected_resume_init_boot_sha256)
+    upgrade = _validated_resume_image(
+        plan, Path(plan["out_dir"]) / "flash_plan.json", normalize_sha256(expected_plan_sha256), expected_image_sha256,
+    )
+    upgrade_sha256 = sha256_bytes(upgrade) if upgrade is not None else None
 
     ctx = auth_context or resolve_auth_context(
         explicit_password=root_password,
@@ -875,9 +906,16 @@ def apply_slot_a_from_openwrt(
             part_sz = int(spec["size_bytes"])
             _, cur_sha, _ = ssh_run(ssh, f"head -c {part_sz} {dev} | sha256sum | cut -d' ' -f1")
             cur_sha = cur_sha.strip().lower()
-            if cur_sha == str(spec["sha256"]).lower():
+            if _stage_matches(part, android_slot, cur_sha, str(spec["sha256"]).lower(), upgrade_sha256):
                 results[part] = {"status": "already_written", "sha256": cur_sha}
                 continue
+            if part == f"init_boot_{android_slot}" and upgrade is not None:
+                if expected_image_sha256 != upgrade_sha256:
+                    raise ValueError(
+                        "安卓镜像尚未写完。请保留原计划，重新离线预览并确认新版回退脚本对应的 init_boot，"
+                        "续跑时加上 --expected-resume-init-boot-sha256 和预览中的 resume_init_boot_sha256。"
+                    )
+                payload, spec = upgrade, {**spec, "sha256": upgrade_sha256}
 
             exp_stock_sha = str(spec.get("expected_stock_sha256") or "").strip().lower()
             if not exp_stock_sha:
@@ -920,7 +958,11 @@ def apply_slot_a_from_openwrt(
                     if not any(live_bytes[stock_len:]):
                         continue
                     note = {"tail_beyond_backup": True}  # the backup ends with the signed image
-                elif is_interrupted_write(live_bytes[:part_sz], payload, before) and live_bytes[part_sz:] == before[part_sz:]:
+                elif live_bytes[part_sz:] == before[part_sz:] and (
+                    is_interrupted_write(live_bytes[:part_sz], payload, before)
+                    or (part == f"init_boot_{android_slot}" and upgrade is not None
+                        and is_interrupted_write(live_bytes[:part_sz], staged_payloads[part][1], before))
+                ):
                     note = {"observed_preimage": "interrupted_write"}  # power or cable lost in this very write: finish it
                 elif allow_dirty_target:
                     note = {"dirty_target_overwritten": True}
@@ -1036,6 +1078,27 @@ def _verify_approved_backup(plan: dict[str, Any]) -> None:
         raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
 
 
+def _ensure_ttyd_password(path: Path, unit_id: str | None) -> str:
+    """Preserve unbound older credentials locally without reusing them on another unit."""
+    from common import has_link_or_reparse_in_ancestry
+
+    if has_link_or_reparse_in_ancestry(path):
+        raise ValueError("Refusing linked ttyd credentials")
+    if path.is_file():
+        saved = read_json(path)
+        if unit_id and saved.get("unit_identity_sha256") == unit_id and saved.get("password"):
+            return str(saved["password"])
+        previous = Path(tempfile.mkdtemp(prefix=".previous-ttyd-", dir=path.parent))
+        write_json(previous / path.name, saved)
+    alphabet = string.ascii_letters + string.digits
+    password = "".join(secrets.choice(alphabet) for _ in range(16))
+    write_json(path, {
+        "service": "ufi-tools-ttyd", "unit_identity_sha256": unit_id, "port": 1146, "password": password,
+        "note": "Per-device fallback password when UFI-TOOLS app login_token is unset",
+    })
+    return password
+
+
 def provision_android(
     *,
     plan_path: Path,
@@ -1051,6 +1114,7 @@ def provision_android(
     confirm_weak_identity: bool = False,
     ssh_host_key_sha256: str | None = None,
     expected_plan_sha256: str | None = None,
+    expected_resume_init_boot_sha256: str | None = None,
     allow_dirty_target: bool = False,
 ) -> dict[str, Any]:
     """Provision Magisk runtime, UFI-TOOLS, 5s return daemon (Profile 3), and verify cold reboot."""
@@ -1069,9 +1133,8 @@ def provision_android(
     if profile_id == "1-android-ufi":
         _verify_approved_backup(plan)
     from build_images import verify_magisk_runtime
-    from flash_images import validate_plan_safety
-
-    validate_plan_safety(plan)
+    expected_image_sha256 = normalize_sha256(expected_resume_init_boot_sha256)
+    upgrade = _validated_resume_image(plan, plan_path, expected_plan_sha256, expected_image_sha256)
     manifest_path, entries = verify_magisk_runtime(plan)
     out_dir = Path(plan["out_dir"])
     android_slot = str(plan.get("android_slot") or "a").lower()
@@ -1122,7 +1185,10 @@ def provision_android(
     snap_path = out_dir / "host_network_snapshot.json"
     resumed_stage: dict[str, Any] | None = None
     if dual_boot:
-        resumed_stage = _detect_completed_slot_stage(adb_exe, plan, serial=serial, android_slot=android_slot)
+        resumed_stage = _detect_completed_slot_stage(
+            adb_exe, plan, serial=serial, android_slot=android_slot,
+            resume_init_boot_sha256=sha256_bytes(upgrade) if upgrade is not None else None,
+        )
         if resumed_stage is not None:
             print(
                 f"[INFO] 设备已在安卓 {android_suffix} 槽运行，Root 正常，trustos / init_boot 与计划一致："
@@ -1142,6 +1208,8 @@ def provision_android(
             snapshot_path=snap_path,
             target_iface=target_iface,
             ssh_host_key_sha256=ctx.ssh_host_key_sha256,
+            expected_plan_sha256=expected_plan_sha256,
+            expected_resume_init_boot_sha256=expected_image_sha256,
             allow_dirty_target=allow_dirty_target,
         )
         time.sleep(8)
@@ -1263,24 +1331,7 @@ def provision_android(
 
         # Generate per-device random ttyd fallback password (eliminating APK hardcoded BACKUP_PASS)
         ttyd_cred_path = out_dir / "android-ttyd-credentials.json"
-        ttyd_pw = ""
-        if unit_id and ttyd_cred_path.is_file():
-            saved = read_json(ttyd_cred_path)
-            if saved.get("unit_identity_sha256") == unit_id:
-                ttyd_pw = str(saved.get("password") or "")
-        if not ttyd_pw:
-            alphabet = string.ascii_letters + string.digits
-            ttyd_pw = "".join(secrets.choice(alphabet) for _ in range(16))
-            write_json(
-                ttyd_cred_path,
-                {
-                    "service": "ufi-tools-ttyd",
-                    "unit_identity_sha256": unit_id,
-                    "port": 1146,
-                    "password": ttyd_pw,
-                    "note": "Per-device fallback password when UFI-TOOLS app login_token is unset",
-                },
-            )
+        ttyd_pw = _ensure_ttyd_password(ttyd_cred_path, unit_id)
         ttyd_pw_sha256 = hashlib.sha256(ttyd_pw.encode("utf-8")).hexdigest()
 
         stage3_dir = out_dir / "stage3"
@@ -1561,6 +1612,7 @@ def main() -> int:
     parser.add_argument("--serial")
     parser.add_argument("--target-iface")
     parser.add_argument("--ssh-host-key-sha256")
+    parser.add_argument("--expected-resume-init-boot-sha256", help="Approve the previewed Profile 3 timer upgrade for an unfinished Android stage")
     parser.add_argument(
         "--expected-plan-sha256",
         required=True,
@@ -1588,6 +1640,7 @@ def main() -> int:
         target_iface=args.target_iface,
         ssh_host_key_sha256=args.ssh_host_key_sha256,
         expected_plan_sha256=args.expected_plan_sha256,
+        expected_resume_init_boot_sha256=args.expected_resume_init_boot_sha256,
         allow_dirty_target=bool(getattr(args, "allow_dirty_target", False)),
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
