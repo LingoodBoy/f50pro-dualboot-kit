@@ -2149,9 +2149,36 @@ _PRIVATE_JSON_KEYS = frozenset(
 )
 
 
+# Unquoted passwords may contain spaces and punctuation. In a JSON report
+# the end of the string, not the end of the line, bounds a free-form error.
+_CREDENTIAL_RE = re.compile(
+    # The quote closes a field label in this validation message. Any trailing value must still be masked.
+    r"(?!(?<=“)(?:密码|口令)[:：]”也?不能为空[。！!]?(?=[\r\n]|$))"
+    r"((?<![A-Za-z0-9])(?:(?:wifi|webui|root|admin)[_-]?)?"
+    r"(?:password|passwd|pwd|passphrase|psk|wifi[_-]?key|secret|token|api[_-]?key|密码|口令)[\"'”]?"
+    r"[^\S\r\n]*[:：=][^\S\r\n]*|--(?:webui|wifi|root)-password[^\S\r\n]+)"
+    # Logs may contain smart quotes, escaped delimiters or a truncated
+    # closing quote. Do not guess where such a credential ends.
+    r"[^\r\n]+",
+    flags=re.I,
+)
+
+
+def _scrub_credential_line(text: str) -> str:
+    if "\\u" in text:
+        # A literal escape may survive even after decoding the enclosing JSON.
+        # Probe a copy so escaped controls are never inserted into a real log.
+        def mask_escaped(match: re.Match[str]) -> str:
+            probe = re.sub(r"\\+u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), match[0])
+            return "<REDACTED>" if _CREDENTIAL_RE.search(probe) else match[0]
+
+        text = re.sub(r"[^\r\n]+", mask_escaped, text)
+    return _CREDENTIAL_RE.sub(r"\1<REDACTED>", text)
+
+
 def _redact_json_fields(text: str, depth: int = 0) -> str:
     """Mask whole JSON values, including escaped fields in a worker's nested error string."""
-    if '"' not in text or ":" not in text:
+    if '"' not in text:
         return text
     if depth >= 4:
         return "<REDACTED>"
@@ -2166,14 +2193,25 @@ def _redact_json_fields(text: str, depth: int = 0) -> str:
         except ValueError:
             continue
         if not match[2]:
-            if '"' in label and ":" in label:
-                clean = _redact_json_fields(label, depth + 1)
-                if clean != label:
-                    parts.extend((text[pos:match.start()], json.dumps(clean, ensure_ascii=False)))
-                    pos = match.end()
+            # Escapes can hide the label itself, including in JSON carried
+            # inside a worker error. Re-encode only strings that changed.
+            nested = '"' in label and label.lstrip().startswith(("{", "["))
+            if nested:
+                try:
+                    json.loads(label)
+                except (ValueError, RecursionError):
+                    nested = False
+            clean = _redact_json_fields(label, depth + 1) if '"' in label else label
+            if not nested and clean == label:
+                clean = _scrub_credential_line(label)
+            if clean != label:
+                parts.extend((text[pos:match.start()], json.dumps(clean, ensure_ascii=False)))
+                pos = match.end()
             continue
-        key = label.casefold().replace("-", "_")
-        if key not in _PRIVATE_JSON_KEYS and not key.endswith(("_password", "_passwd", "_pwd", "_psk", "_token")):
+        key = label.strip().casefold().replace("-", "_")
+        if key not in _PRIVATE_JSON_KEYS and not key.endswith((
+            "password", "passwd", "pwd", "passphrase", "psk", "token", "secret", "密码", "口令", "wifikey", "apikey"
+        )):
             continue
         try:
             _, end = decoder.raw_decode(text, match.end())
@@ -2206,29 +2244,13 @@ def sanitize_diagnostic_text(
             out = out.replace(ps.replace("\\", "\\\\"), "<LOCAL_PATH_REDACTED>")
             out = out.replace(ps.replace("\\", "/"), "<LOCAL_PATH_REDACTED>")
 
-    # Unquoted passwords may contain spaces and punctuation. In a JSON report
-    # the end of the string, not the end of the line, bounds a free-form error.
-    def scrub_line(text: str) -> str:
-        return re.sub(
-            # The quote closes a field label in this validation message. Any trailing value must still be masked.
-            r"(?!(?<=“)(?:密码|口令)[:：]”也?不能为空[。！!]?(?=[\r\n]|$))"
-            r"((?<![A-Za-z0-9])(?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|密码|口令)[\"'”]?"
-            r"[^\S\r\n]*[:：=][^\S\r\n]*|--(?:webui|wifi|root)-password[^\S\r\n]+)"
-            # Logs may contain smart quotes, escaped delimiters or a truncated
-            # closing quote. Do not guess where such a credential ends.
-            r"[^\r\n]+",
-            r"\1<REDACTED>", text, flags=re.I,
-        )
-
     if out.lstrip().startswith(("{", "[")):
         try:
             json.loads(out)
         except (ValueError, RecursionError):
-            out = scrub_line(out)
-        else:
-            out = re.sub(r'"(?:\\.|[^"\\])*"', lambda m: '"' + scrub_line(m[0][1:-1]) + '"', out)
+            out = _scrub_credential_line(out)
     else:
-        out = scrub_line(out)
+        out = _scrub_credential_line(out)
     # CLI flags & key=value / JSON credential and SSID forms
     out = re.sub(
         r"(--(?:webui-password|wifi-password|root-password|wifi-ssid)[^\S\r\n]+)(?:\"[^\"]*\"|'[^']*'|[^\s\"]+)",

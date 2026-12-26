@@ -140,3 +140,101 @@ reboot() { echo reboot; }
     else:
         assert misc.read_bytes() == before
         assert output == ["stopped"]
+
+
+@pytest.mark.parametrize("slot", ["a", "b"])
+@pytest.mark.parametrize("bad", ["disabled", "lower", "invalid_version", "invalid_slot_count", "verity"])
+def test_return_target_must_actually_boot_openwrt(tmp_path, slot, bad):
+    import zlib
+    import build_images as bi
+    import provision_android as pa
+    from common import build_slot_bcab_block, opposite_slot
+
+    android = opposite_slot(slot)
+    raw = bytearray(build_slot_bcab_block(slot))
+    target, other = (12, 14) if slot == "a" else (14, 12)
+    if bad == "disabled":
+        raw[target], raw[other] = 15, 255
+    elif bad == "lower":
+        raw[target], raw[other] = 254, 255
+    elif bad == "invalid_version":
+        raw[8] = 0
+    elif bad == "invalid_slot_count":
+        raw[9] = 1
+    else:
+        raw[target + 1] |= 1
+    data = bytes(raw[:28]) + zlib.crc32(raw[:28]).to_bytes(4, "little")
+    (tmp_path / f"known-good-{slot}-bcab.bin").write_bytes(data)
+    with pytest.raises(ValueError):
+        pa._known_good_openwrt_bcab(tmp_path, slot)
+    with pytest.raises(ValueError):
+        pa._render_switch_script(android, data)
+    with pytest.raises(ValueError):
+        bi._render_return_script(android, "sample", data)
+
+
+@pytest.mark.parametrize("android,other", [("a", "b"), ("b", "a")])
+@pytest.mark.parametrize("case", [
+    "trial", "permanent", "dry", "short", "bad_target_crc", "replaced_target", "wrong_live",
+    "bad_live_crc", "changed_live", "readback_failure", "write_failure", "unreadable_boot",
+    "stock", "unapproved_stock", "sync_failure", "changed_source",
+])
+def test_manual_switch_regular_files(tmp_path, case, android, other):
+    from common import build_android_trial_bcab_with_openwrt_fallback, build_slot_bcab_block, build_trial_bcab
+
+    expected = build_trial_bcab(build_slot_bcab_block(android), other, tries=6)
+    live = build_android_trial_bcab_with_openwrt_fallback(android, other, tries=2)
+    if case == "permanent":
+        live = build_slot_bcab_block(android)
+    if case in ("stock", "unapproved_stock"):
+        import zlib
+
+        raw = bytearray(build_slot_bcab_block(android))
+        raw[11] = 1  # a reserved byte specific to this synthetic backup
+        live = bytes(raw[:28]) + zlib.crc32(raw[:28]).to_bytes(4, "little")
+    if case == "wrong_live":
+        live = build_slot_bcab_block(other)
+    if case == "bad_live_crc":
+        live = live[:-1] + bytes([live[-1] ^ 1])
+    saved = {"short": expected[:16], "bad_target_crc": expected[:-1] + bytes([expected[-1] ^ 1]),
+             "replaced_target": build_slot_bcab_block(other)}.get(case, expected)
+    (tmp_path / "known-good-b-bcab.bin").write_bytes(saved)
+    (tmp_path / f"boot_{android}").write_bytes(b"" if case == "unreadable_boot" else b"ANDROID!stock".ljust(65536, b"A"))
+    (tmp_path / f"boot_{other}").write_bytes(b"ANDROID!linux".ljust(65536, b"B"))
+    misc = tmp_path / "misc"
+    before = bytes(2048) + live + b"tail"
+    misc.write_bytes(before)
+    from provision_android import _render_switch_script
+
+    source = _render_switch_script(android, expected, stock=live if case == "stock" else None)
+    body = (source.replace("/dev/block/by-name/", "./").replace("/data/adb/", "./")
+            .replace("/cache/", "./").replace("/sys/class/leds/", "./mock-leds/")
+            .replace("-b ", "-f ").replace("exec /system/bin/reboot", "echo mock-reboot"))
+    assert all(s not in body for s in ("/dev/block", "/data/adb/", "/sys/", "/cache/", "/system/bin/reboot"))
+    setup = "getprop() { echo _" + android + "; }\nsync() { :; }\n"
+    if case == "dry":
+        setup += "set -- --dry-run\n"
+    if case == "sync_failure":
+        setup += "sync() { return 1; }\n"
+    if case == "changed_source":
+        setup += "sync() { printf X > known-good-b-bcab.bin; }\n"
+    if case == "changed_live":
+        setup += "sync() { printf X | dd of=./misc bs=1 seek=2048 conv=notrunc 2>/dev/null; }\n"
+    if case == "readback_failure":
+        setup += 'dd() { command dd "$@" || return 1; case " $* " in *" of=./misc "*) printf X | command dd of=./misc bs=1 seek=2048 conv=notrunc 2>/dev/null ;; esac; }\n'
+    if case == "write_failure":
+        setup += 'dd() { case " $* " in *" of=./misc "*) return 1 ;; esac; command dd "$@"; }\n'
+    output = run_shell(tmp_path, setup + "(\n" + body + "\n) || echo stopped\n")
+    if case in ("trial", "permanent", "stock", "changed_source"):
+        assert output[-1] == "mock-reboot"
+        assert misc.read_bytes() == before[:2048] + expected + b"tail"
+    elif case == "dry":
+        assert output[-1].startswith("DRY_RUN_OK") and misc.read_bytes() == before
+    else:
+        assert output[-1] == "stopped" and "mock-reboot" not in output
+        if case == "changed_live":
+            assert misc.read_bytes() == before[:2048] + b"X" + before[2049:]
+        else:
+            assert not (tmp_path / ".f50pro-switch-linux").exists()
+            if case != "readback_failure":
+                assert misc.read_bytes() == before

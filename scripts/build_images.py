@@ -10,7 +10,6 @@ import secrets
 import shutil
 import struct
 import zipfile
-import zlib
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +26,7 @@ from common import (
     TRUSTOS_ORIG_OPCODE,
     TRUSTOS_PATCH_OPCODE,
     allowed_brom_ops_for_slots,
-    build_android_trial_bcab_with_openwrt_fallback,
+    android_return_hashes,
     bsp_sync_pairs,
     build_slot_bcab_block,
     build_trial_bcab,
@@ -50,6 +49,7 @@ from common import (
     repack_vendor_boot_v4,
     sha256_bytes,
     sha256_file,
+    validate_openwrt_bcab,
     verify_tool_pack,
     write_json,
     xz_compress_crc32,
@@ -135,21 +135,9 @@ def _render_template(path: Path, replacements: dict[str, str]) -> bytes:
 
 def _render_return_script(android_slot: str, token: str, known_good: bytes | None) -> bytes:
     """Pin the recovery payload and every permitted trial preimage in the verified overlay."""
-    other = opposite_slot(android_slot)
     if token:
-        if not known_good or len(known_good) != 32:
-            raise ValueError("Missing or invalid 32-byte rollback BCAB")
-        if parse_boot_control(bytes(MISC_BC_OFFSET) + known_good)["suffix"] != f"_{other}":
-            raise ValueError("Rollback BCAB targets the wrong slot")
-    # The timer runs inside Android. Unlike the offline rescue path, it must
-    # never overwrite an already changed suffix or a permanent slot choice.
-    block = bytearray(build_android_trial_bcab_with_openwrt_fallback(android_slot, other))
-    hashes = []
-    for successful, attempts in ((0, range(4)), (0x80, range(8))):
-        for tries in attempts:
-            block[12 if android_slot == "a" else 14] = successful | (tries << 4) | 15
-            struct.pack_into("<I", block, 28, zlib.crc32(block[:28]))
-            hashes.append(sha256_bytes(block))
+        validate_openwrt_bcab(known_good or b"", opposite_slot(android_slot))
+    hashes = android_return_hashes(android_slot)
     return _render_template(
         ASSETS_DIR / "android-scripts" / "overlay-return-b.sh.tpl",
         {

@@ -1310,6 +1310,18 @@ def preferred_slot(misc_info: dict[str, Any]) -> str | None:
     return max((s for s in slots if _is_bootable(slots[s])), key=lambda s: (slots[s]["priority"], s == last), default=None)
 
 
+def validate_openwrt_bcab(block: bytes, slot: str) -> None:
+    """Check the actual next boot, not just the suffix recorded by the previous boot."""
+    if slot not in ("a", "b") or len(block) != 32:
+        raise ValueError("Missing or invalid 32-byte OpenWrt BCAB")
+    info = parse_boot_control(bytes(MISC_BC_OFFSET) + block)
+    if info["version"] != 1 or info["nb_slot"] != 2:
+        raise ValueError("Unsupported OpenWrt BCAB version or slot count")
+    if (info["suffix"] != f"_{slot}" or preferred_slot(info) != slot
+            or block[13 if slot == "a" else 15] & 1):
+        raise ValueError(f"OpenWrt BCAB does not select a bootable _{slot} slot")
+
+
 def build_slot_bcab_block(target_slot: str, *, trial: bool = False, tries: int = 2) -> bytes:
     """Build canonical 32-byte Android bootloader_control block matching upstream initramfs misc-bc-slot-*.bin layout.
 
@@ -1357,6 +1369,28 @@ def build_android_trial_bcab_with_openwrt_fallback(android_slot: str, openwrt_sl
     blk[ow_off] = 14 | (7 << 4) | 0x80
     struct.pack_into("<I", blk, 28, zlib.crc32(blk[:28]) & 0xFFFFFFFF)
     return bytes(blk)
+
+
+def android_return_hashes(android_slot: str, *, manual: bool = False, stock: bytes | None = None) -> list[str]:
+    """Exact running Android states accepted by the timer and the long-press switch."""
+    hashes = []
+    offset = 12 if android_slot == "a" else 14
+    trial = build_android_trial_bcab_with_openwrt_fallback(android_slot, opposite_slot(android_slot))
+    # U-Boot can consume the final try. Android may mark itself successful and reset the counter.
+    variants = [(trial, 0, range(4)), (trial, 0x80, range(8))]
+    if manual:
+        # After a verified --stay-android or a switch from OpenWrt, Android
+        # can be permanent. The unattended rollback must never accept this.
+        variants.append((build_slot_bcab_block(android_slot), 0x80, range(8)))
+        if stock is not None:
+            hashes.append(sha256_bytes(derive_expected_rollback_bcab(stock, android_slot)))
+    for base, successful, attempts in variants:
+        block = bytearray(base)
+        for tries in attempts:
+            block[offset] = successful | (tries << 4) | 15
+            struct.pack_into("<I", block, 28, zlib.crc32(block[:28]))
+            hashes.append(sha256_bytes(block))
+    return hashes
 
 
 def android_trial_fallback_bcab_variants(android_slot: str, openwrt_slot: str, *, max_tries: int = 3) -> frozenset[bytes]:

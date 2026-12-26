@@ -466,3 +466,44 @@ def test_nested_and_escaped_password_labels(raw):
 
     for clean in (ir.sanitize_public_text, sanitize_diagnostic_text, _sanitize_operational_log_line):
         assert "SampleTail" not in clean(raw)
+
+
+@pytest.mark.parametrize("raw", [
+    json.dumps({"wifiPassword": "SampleTail", "ok": True}),
+    json.dumps({"webuiPassword": "SampleTail", "ok": True}),
+    json.dumps({"rootPassword": "SampleTail", "ok": True}),
+    json.dumps({"wifi_passphrase": "SampleTail", "ok": True}),
+    json.dumps({"wifi密码": "SampleTail", "ok": True}),
+    json.dumps({"error": "密码: SampleTail", "ok": True}),
+    r'{"error":"\u0070assword: SampleTail","ok":true}',
+    r'{"error":"--wifi-\u0070assword SampleTail","ok":true}',
+    json.dumps({"message": json.dumps({"error": "密码：SampleTail"}), "ok": True}),
+])
+def test_password_names_and_escaped_error_values(raw):
+    from brom_backup import _sanitize_operational_log_line
+
+    for clean in (sanitize_diagnostic_text, ir.sanitize_public_text, _sanitize_operational_log_line):
+        assert "SampleTail" not in clean(raw)
+        assert "SampleTail" not in clean("worker: " + raw)
+    assert json.loads(sanitize_diagnostic_text(raw))["ok"] is True
+
+
+@pytest.mark.parametrize("label", ["wifiPassword=", "adminPassword: ", "wifi密码：", r"\u5bc6\u7801: ",
+                                   r"wifi\u0050assword: ", r"\u0070assword\u003a "])
+def test_plain_or_multiply_escaped_credentials(label):
+    from brom_backup import _sanitize_operational_log_line
+
+    text = label + "SampleTail"
+    for clean in (sanitize_diagnostic_text, ir.sanitize_public_text, _sanitize_operational_log_line):
+        assert "SampleTail" not in clean(text)
+        assert "SampleTail" not in clean(json.dumps({"message": text}))
+        assert "next line" in clean(text + "\nnext line")
+
+
+@pytest.mark.parametrize("clean", [sanitize_diagnostic_text, ir.sanitize_public_text])
+def test_nested_password_json_survives_repeated_scrubbing(clean):
+    raw = json.dumps({"message": json.dumps({"wifiPassword": "SampleTail", "ok": True})})
+    result = clean(raw)
+    assert clean(result) == result
+    assert json.loads(json.loads(result)["message"]) == {"wifiPassword": "<REDACTED>", "ok": True}
+    assert "SampleTail" not in clean(r'["--wifi-\u0070assword SampleTail"]')

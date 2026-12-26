@@ -200,7 +200,7 @@ def make_synthetic_misc(active_slot: str = "_a", total_size: int = 0x100000) -> 
     s_b = active_slot.encode("ascii")
     blk[: len(s_b)] = s_b
     blk[4:8] = b"BCAB"
-    blk[8] = 1
+    blk[8], blk[9] = 1, 2  # version 1, two slots
     # Bytes 12 and 14 hold slots a and b: the active one priority 15 and successful, the other one lower or empty.
     if active_slot == "_a":
         blk[12:14] = b"\xef\x6f"

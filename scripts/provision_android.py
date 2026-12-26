@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -20,10 +21,12 @@ from common import (
     ANDROID_STAGE_STATE,
     ASSETS_DIR,
     DEFAULT_TOOLS_DIR,
+    MISC_BC_OFFSET,
     PROFILE_ALLOWED_OPENWRT_STAGE_OPS,
     REPO_ROOT,
     AuthContext,
     allowed_openwrt_stage_ops,
+    android_return_hashes,
     build_android_trial_bcab_with_openwrt_fallback,
     build_slot_bcab_block,
     compute_unit_identity_digest,
@@ -40,6 +43,7 @@ from common import (
     settle_unfinished_partitions,
     sha256_bytes,
     sha256_file,
+    validate_openwrt_bcab,
     verify_tool_pack,
     win_no_window_kwargs,
     write_json,
@@ -1003,16 +1007,20 @@ def _known_good_openwrt_bcab(out_dir: Path, openwrt_slot: str) -> Path:
             f"Missing slot-matched known-good-{openwrt_slot}-bcab.bin in {out_dir} or {out_dir / 'stage3'}; "
             "re-run provision-openwrt so the verified OpenWrt boot-control block is captured before installing switch-to-openwrt.sh."
         )
-    bc_bytes = live_bc.read_bytes()
-    if len(bc_bytes) != 32:
-        raise ValueError(f"Invalid {live_bc.name} length: expected 32 bytes, got {len(bc_bytes)}")
-    bc_meta = parse_boot_control(b"\x00" * 2048 + bc_bytes)
-    if bc_meta.get("suffix") != f"_{openwrt_slot}":
-        raise ValueError(
-            f"Refusing to install mismatched boot-control block {live_bc}: "
-            f"suffix={bc_meta.get('suffix')!r} (expected '_{openwrt_slot}')"
-        )
+    validate_openwrt_bcab(live_bc.read_bytes(), openwrt_slot)
     return live_bc
+
+
+def _render_switch_script(android_slot: str, target: bytes, *, stock: bytes | None = None) -> str:
+    other = opposite_slot(android_slot)
+    validate_openwrt_bcab(target, other)
+    source = read_verified_asset_bytes(ASSETS_DIR / "android-scripts/switch-to-openwrt.sh").decode("utf-8")
+    return (source.replace("\r\n", "\n")
+            .replace("__ANDROID_SLOT_SUFFIX__", f"_{android_slot}")
+            .replace("__OPENWRT_SLOT_SUFFIX__", f"_{other}")
+            .replace("__SWITCH_HASHES__", "|".join(android_return_hashes(android_slot, manual=True, stock=stock)))
+            .replace("__SWITCH_BASE64__", base64.b64encode(target).decode("ascii"))
+            .replace("__SWITCH_SHA256__", sha256_bytes(target)))
 
 
 def _verify_approved_backup(plan: dict[str, Any]) -> None:
@@ -1073,7 +1081,6 @@ def provision_android(
     if openwrt_slot != opposite_slot(android_slot):
         raise ValueError(f"Invalid openwrt_slot={openwrt_slot!r} for android_slot={android_slot!r}")
     android_suffix = f"_{android_slot}"
-    openwrt_suffix = f"_{openwrt_slot}"
     adb_exe = resolve_tool("adb", tools_dir)
     # These get root on the device: a missing or damaged one must not turn up when half of the work is done.
     verify_tool_pack(tools_dir / "android-pkgs", ["Magisk-canary-28103.apk", "UFI-TOOLS.apk"])
@@ -1309,13 +1316,13 @@ def provision_android(
                 encoding="utf-8",
                 newline="\n",
             )
-            sw_txt = (
-                read_verified_asset_bytes(scr_dir / "switch-to-openwrt.sh")
-                .decode("utf-8")
-                .replace("\r\n", "\n")
-                .replace("__ANDROID_SLOT_SUFFIX__", android_suffix)
-                .replace("__OPENWRT_SLOT_SUFFIX__", openwrt_suffix)
-            )
+            stock = None
+            if plan.get("backup_dir"):
+                # Both fresh and resumed provisioning verified the backup manifest above.
+                with (Path(plan["backup_dir"]) / "misc").open("rb") as misc:
+                    misc.seek(MISC_BC_OFFSET)
+                    stock = misc.read(32)
+            sw_txt = _render_switch_script(android_slot, live_bc.read_bytes(), stock=stock)
             tmp_sw.write_text(sw_txt, encoding="utf-8", newline="\n")
             _install_on_device(
                 adb_exe,

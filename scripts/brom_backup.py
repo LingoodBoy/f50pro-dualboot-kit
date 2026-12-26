@@ -2320,14 +2320,18 @@ def _sanitize_operational_log_line(line: str) -> str:
         def mask_escaped(record: re.Match[str]) -> str:
             probe = re.sub(r"\\+u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), record[0])
             probe = re.sub(r'\\+"', '"', probe)
-            if re.search(r'(?:password|passwd|pwd|passphrase|psk|wifi[_-]key|secret|token|api[_-]key|密码|口令)"\s*:', probe, re.I):
+            if re.search(
+                r'(?:password|passwd|pwd|passphrase|psk|wifi[_-]?key|secret|token|api[_-]?key|密码|口令)"?\s*[:：=]'
+                r'|--(?:wifi|webui|root)-password\s+', probe, re.I,
+            ):
                 return "<REDACTED>"
             return record[0]
 
         out = re.sub(r"[^\r\n]+", mask_escaped, out)
     # An unquoted password can contain spaces and punctuation. Never consume the next diagnostic line.
     out = re.sub(
-        r"((?<![A-Za-z0-9])(?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|密码|口令)[\"'”]?"
+        r"((?<![A-Za-z0-9])(?:(?:wifi|webui|root|admin)[_-]?)?"
+        r"(?:password|passwd|pwd|passphrase|psk|wifi[_-]?key|secret|token|api[_-]?key|密码|口令)[\"'”]?"
         r"[^\S\r\n]*[:：=][^\S\r\n]*|--(?:webui|wifi|root)-password[^\S\r\n]+)"
         r"[^\r\n]+",
         r"\1<REDACTED>", out, flags=re.I,
