@@ -7321,7 +7321,7 @@ def test_unified_modular_openwrt_builder_and_provisioner(tmp_path: Path) -> None
         patch.object(po, "_ensure_wifi_repeater", side_effect=AssertionError("must skip legacy repeater")) as m_rep,
         patch.object(po, "_ensure_openwrt_updater", side_effect=AssertionError("must skip legacy updater")) as m_upd,
         patch.object(po, "_ensure_modular_store_pubkey", return_value={"modular_store_pubkey_synced": True, "pubkey_installed": True}) as m_mod_pub,
-        patch.object(po, "_verify_remote_modular_store_ubus") as m_mod_chk,
+        patch.object(po, "_verify_remote_modular_store_ubus", return_value=True) as m_mod_chk,
     ):
         res = po.provision_openwrt(
             profile_id="2-dual-stock-openwrt",
@@ -7339,6 +7339,8 @@ def test_unified_modular_openwrt_builder_and_provisioner(tmp_path: Path) -> None
         assert m_rep.call_count == 0 and m_upd.call_count == 0
         assert m_mod_pub.call_count == 1
         assert m_mod_chk.call_count == 1
+        report = json.loads((tmp_path / "mod_prov" / "openwrt_provision_report.json").read_text(encoding="utf-8"))
+        assert report["openwrt_updater"]["store_verified"] is True
 
 
 def test_v124_shell_abi_v2_blocks_abi1_hot_patch_advertisement(tmp_path: Path) -> None:

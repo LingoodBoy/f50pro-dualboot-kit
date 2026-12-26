@@ -3,6 +3,7 @@ import base64
 import getpass
 import hashlib
 import io
+import json
 import re
 import sys
 from pathlib import Path
@@ -23,8 +24,8 @@ from gui.issue_report import sanitize_public_text
 def modular_device(monkeypatch, tmp_path):
     """A modular device whose SSH connection stops opening channels after wifi reload."""
     pin = "ab" * 32
-    original = MagicMock(_f50pro_host_key=pin)
-    fresh = MagicMock(_f50pro_host_key=pin, failure=None, changed=None)
+    original = MagicMock(_f50pro_host_key=pin, lost_ack=False, receipt=None, missing_store=False)
+    fresh = MagicMock(_f50pro_host_key=pin, failure=None, changed=None, panel_proof="")
     events = []
     bcab = build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=6).hex()
     boot = "12345678-1234-1234-1234-123456789abc"
@@ -50,17 +51,31 @@ def modular_device(monkeypatch, tmp_path):
         elif cmd.startswith("head -c 4096 /dev/block/by-name/"):
             out = ("ff" if ssh is fresh and fresh.changed and f"/{fresh.changed} " in cmd else "cd") * 32
         elif "F50PRO_MODULAR=" in cmd:
+            if fresh.changed == "probe_error":
+                raise SSHException("BSP probe disconnected")
+            if fresh.changed == "partial":
+                return 0, "F50PRO_MODULAR=0\nROOTFS_ID=modular1\nADDON_BIN=\n", ""
             out = "F50PRO_MODULAR=1\nROOTFS_ID=modular1\nADDON_BIN=/bin/f50pro-addon\n"
         elif "mktemp -d /tmp/.f50pro-modpub-" in cmd:
             out = "/tmp/.f50pro-modpub-test\n"
         elif "wifi reload" in cmd:
             events.append("reload")
+            if original.lost_ack:
+                marker = re.search(r"\.f50pro-wifi-[0-9a-f]{32}", cmd)
+                original.receipt = marker[0] if marker and fresh.changed != "incomplete" else None
+                raise SSHException("lost command reply")
+        elif "echo wifi_reloaded" in cmd:
+            events.append("check_reload")
+            if original.receipt and original.receipt in cmd:
+                out = "wifi_reloaded\n"
         elif "ubus call f50pro-addons store_status" in cmd:
             events.append("verify")
             if ssh is fresh and fresh.failure:
                 raise fresh.failure
-            if ssh is original or fresh.changed != "missing_store":
+            if (ssh is original and not original.missing_store) or (ssh is fresh and fresh.changed != "missing_store"):
                 out = "store_verified\n"
+        elif "/packs/addon-ui/manifest.json" in cmd:
+            out = fresh.panel_proof
         elif cmd.startswith("if [ -f ") and "/prev/.snap_complete" in cmd:
             events.append("restore")
         elif cmd.startswith("rm -rf "):
@@ -77,10 +92,10 @@ def modular_device(monkeypatch, tmp_path):
     monkeypatch.setattr(po, "sftp_put_bytes", MagicMock())
     monkeypatch.setattr(po, "_ensure_rootfs_grown", lambda *a: {"status": "ok"})
 
-    def provision(plan=None):
+    def provision(plan=None, **options):
         return po.provision_openwrt(
             profile_id="3-dual-full", isolate_host=False, reboot_after=False,
-            out_dir=tmp_path, expected_plan=plan, allow_planless_dev=plan is None,
+            out_dir=tmp_path, expected_plan=plan, allow_planless_dev=plan is None, **options,
         )
 
     return provision, events, original, fresh
@@ -93,6 +108,38 @@ def test_store_verification_recovers_without_replaying_settings(modular_device, 
     assert "重新连接" in capsys.readouterr().err
     original.close.assert_called()
     fresh.close.assert_called()
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_lost_wifi_reload_reply_requires_this_runs_receipt(modular_device, tmp_path, skip):
+    provision, events, original, _ = modular_device
+    original.lost_ack = True
+    provision(skip_openwrt_updater=skip)
+    assert events.count("reload") == 1
+    assert events.count("reconnect") == 1
+    assert events[events.index("reconnect") + 1] == "check_reload"
+    assert events.count("verify") == (0 if skip else 2)
+    assert (tmp_path / "openwrt-credentials.json").is_file()
+    assert not (tmp_path / "openwrt-credentials.pending.json").exists()
+
+
+@pytest.mark.parametrize("failure", ["incomplete", "boot", "slot", "second_drop"])
+def test_ambiguous_wifi_reload_never_replays_or_writes_to_another_boot(modular_device, tmp_path, failure):
+    provision, events, original, fresh = modular_device
+    original.lost_ack = True
+    fresh.changed = failure
+    if failure == "second_drop":
+        fresh.failure = SSHException("second disconnect")
+    with pytest.raises(RuntimeError, match="未能安全完成"):
+        provision()
+    assert events.count("reload") == events.count("reconnect") == 1
+    assert "restore" not in events and "cleanup" not in events
+    if failure != "second_drop":
+        assert (tmp_path / "openwrt-credentials.pending.json").is_file()
+        assert not (tmp_path / "openwrt-credentials.json").exists()
+        assert events.count("verify") == 1
+    if failure in ("boot", "slot"):
+        assert "check_reload" not in events
 
 
 def test_real_store_failure_rolls_back_on_verified_new_connection(modular_device):
@@ -127,6 +174,57 @@ def test_missing_store_after_reconnect_cannot_be_accepted(modular_device):
     with pytest.raises(RuntimeError, match="store_status"):
         provision()
     assert events[-2:] == ["restore", "cleanup"]
+
+
+def test_store_unavailable_before_and_after_reload_does_not_pass(modular_device, tmp_path):
+    provision, events, original, fresh = modular_device
+    original.missing_store = True
+    fresh.changed = "missing_store"
+    with pytest.raises(RuntimeError, match="store_status"):
+        provision()
+    assert events[-2:] == ["restore", "cleanup"]
+    assert not (tmp_path / "openwrt_provision_report.json").exists()
+
+
+@pytest.mark.parametrize("problem", ["probe_error", "partial"])
+def test_inconclusive_bsp_probe_never_installs_legacy_overlays(modular_device, monkeypatch, problem):
+    provision, events, _, fresh = modular_device
+    fresh.changed = problem
+    monkeypatch.setattr(po, "_ensure_board6_card_patch", lambda *a: pytest.fail("legacy overlay attempted"))
+    with pytest.raises((SSHException, RuntimeError), match="probe|模块"):
+        provision()
+    assert not events
+
+
+def test_late_store_registration_is_reflected_in_final_report(modular_device):
+    provision, _, original, _ = modular_device
+    original.missing_store = True
+    assert provision()["openwrt_updater"]["store_verified"] is True
+
+
+@pytest.mark.parametrize("panel", ["legacy", "unified", "mismatch", "missing_rpcd", "previously_seen"])
+def test_only_an_identified_pre_store_panel_can_skip_the_store(modular_device, panel):
+    provision, events, original, fresh = modular_device
+    original.missing_store = panel != "previously_seen"
+    fresh.changed = "missing_store"
+    files = [{"path": "/usr/libexec/rpcd/f50pro-addons", "sha256": "ab" * 32}]
+    if panel == "unified":
+        files.append({"path": "usr/libexec/f50pro-addon-store.py"})
+    elif panel == "missing_rpcd":
+        files.clear()
+    digest = ("01" if panel == "mismatch" else "ab") * 32
+    fresh.panel_proof = digest + "  /usr/libexec/rpcd/f50pro-addons\n" + json.dumps({
+        "addon": "addon-ui", "version": "1.0.0", "files": files,
+    })
+    if panel == "legacy":
+        report = provision()["openwrt_updater"]
+        assert report["store_verified"] is False
+        assert report["store_skipped"] == "legacy_panel"
+        assert "restore" not in events
+    else:
+        with pytest.raises(RuntimeError, match="store_status"):
+            provision()
+        assert events[-2:] == ["restore", "cleanup"]
 
 
 @pytest.mark.parametrize("changed", ["prodnv", "vendor_boot_a"])

@@ -1142,14 +1142,18 @@ def _detect_modular_openwrt(ssh) -> dict[str, Any]:
         "[ -f /etc/f50pro-rootfs-id ] && RID=$(cat /etc/f50pro-rootfs-id 2>/dev/null | tr -d '\\r\\n'); "
         "[ -f /etc/mu300/image-version ] && IMGVER=$(cat /etc/mu300/image-version 2>/dev/null | tr -d '\\r\\n'); "
         "[ -x /mnt/mu300-disk/addons/bin/f50pro-addon ] && BIN=/mnt/mu300-disk/addons/bin/f50pro-addon; "
-        "if [ -n \"$RID\" ] && [ -n \"$BIN\" ]; then MOD=1; fi; "
+        "if [ -n \"$RID\" ] && [ -n \"$BIN\" ]; then MOD=1; "
+        "elif [ -e /etc/f50pro-rootfs-id ] || [ -e /mnt/mu300-disk/addons/bin/f50pro-addon ] "
+        "|| [ -e /usr/libexec/f50pro-addon-store.py ]; then MOD=incomplete; "
+        "else case \"$IMGVER\" in *modular*) MOD=incomplete;; *) exit 0;; esac; fi; "
         "printf 'F50PRO_MODULAR=%s\\nROOTFS_ID=%s\\nIMAGE_VER=%s\\nADDON_BIN=%s\\n' \"$MOD\" \"$RID\" \"$IMGVER\" \"$BIN\""
     )
     info = {"is_modular": False, "rootfs_id": "", "image_version": "", "addon_bin": ""}
-    try:
-        res = ssh_run(ssh, probe, check=False, timeout=10)
-        raw = res[1] if isinstance(res, tuple) and len(res) >= 2 else (res if isinstance(res, str) else "")
-    except Exception:
+    # Only a completed probe without any modular markers permits installing the legacy overlays.
+    rc, raw, _ = ssh_run(ssh, probe, check=False, timeout=10)
+    if rc != 0:
+        raise RuntimeError("无法确认 OpenWrt 是否为模块化底包，已停止配置。")
+    if not raw:
         return info
     kv: dict[str, str] = {}
     for line in (raw or "").splitlines():
@@ -1161,6 +1165,8 @@ def _detect_modular_openwrt(ssh) -> dict[str, Any]:
         info["rootfs_id"] = kv["ROOTFS_ID"]
         info["image_version"] = kv.get("IMAGE_VER", "")
         info["addon_bin"] = kv["ADDON_BIN"]
+    else:
+        raise RuntimeError("OpenWrt 模块化底包标识或扩展工具不完整，请检查挂载状态后重试。")
     return info
 
 
@@ -1199,8 +1205,49 @@ def _register_modular_builtin_kmods(ssh) -> dict[str, list[str]]:
     return result
 
 
-def _verify_remote_modular_store_ubus(ssh, *, required: bool = False) -> bool:
-    """Older images may lack the unified store. An observed store must return after rpcd restarts."""
+def _has_legacy_addon_panel(ssh) -> bool:
+    """Require a running pre-store panel matching its installed addon-ui manifest."""
+    rc, raw, _ = ssh_run(
+        ssh,
+        "panel=/usr/libexec/rpcd/f50pro-addons; "
+        "manifest=/mnt/mu300-disk/addons/packs/addon-ui/manifest.json; "
+        "[ -x \"$panel\" ] && [ -f \"$manifest\" ] || exit 1; "
+        "for f in /usr/libexec/f50pro-addon-store.py /etc/init.d/f50pro-addon-store; do "
+        "[ ! -e \"$f\" ] && [ ! -L \"$f\" ] || exit 1; done; "
+        "api=$(ubus -v list f50pro-addons) || exit 1; "
+        "printf '%s' \"$api\" | grep -q '\"status\"' || exit 1; "
+        "printf '%s' \"$api\" | grep -q 'store_status'; [ $? -eq 1 ] || exit 1; "
+        "grep -q 'store_status' \"$panel\"; [ $? -eq 1 ] || exit 1; "
+        "sha256sum \"$panel\" && head -c 65536 \"$manifest\"",
+        check=False, timeout=10,
+    )
+    digest_line, _, payload = raw.partition("\n")
+    digest = digest_line.partition(" ")[0]
+    if rc != 0 or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return False
+    try:
+        manifest = json.loads(payload)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(manifest, dict) or manifest.get("addon") != "addon-ui":
+        return False
+    version, files = manifest.get("version"), manifest.get("files")
+    if not isinstance(version, str) or not version.strip() or "unified" in version.lower() or not isinstance(files, list):
+        return False
+    hashes = []
+    for entry in files:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            return False
+        path = entry["path"].lstrip("/")
+        if "f50pro-addon-store" in path:
+            return False
+        if path == "usr/libexec/rpcd/f50pro-addons":
+            hashes.append(entry.get("sha256"))
+    return hashes == [digest]
+
+
+def _verify_remote_modular_store_ubus(ssh, *, required: bool = False, allow_legacy: bool = False) -> bool:
+    """Only the initial probe may tolerate an unregistered method without checking the panel."""
     wait = (
         'i=0; while ! has_store && [ "$i" -lt 10 ]; do i=$((i+1)); sleep 1; done; '
         if required else ""
@@ -1209,13 +1256,15 @@ def _verify_remote_modular_store_ubus(ssh, *, required: bool = False) -> bool:
         ssh,
         "has_store() { ubus -v list f50pro-addons 2>/dev/null | grep -q 'store_status'; }; "
         + wait + "if has_store; then "
-        "ubus call f50pro-addons store_status | /usr/bin/python3 -c "
+        "reply=$(ubus call f50pro-addons store_status) && printf '%s' \"$reply\" | /usr/bin/python3 -c "
         "'import json,sys; d=json.load(sys.stdin); sys.exit(0 if isinstance(d, dict) and d.get(\"ok\") in (1, True) "
         "and d.get(\"pubkey_installed\") is True else 1)' && echo store_verified; fi",
         timeout=30 if required else 20,
     )
     verified = out.strip() == "store_verified"
     if required and not verified:
+        if allow_legacy and _has_legacy_addon_panel(ssh):
+            return False
         raise RuntimeError("rpcd 重启后未能验证扩展商店 store_status。")
     return verified
 
@@ -1973,7 +2022,7 @@ def _reconnect_after_reboot(host: str, old_boot_id: str, **wait_kw: Any):
         time.sleep(3)
 
 
-def _reconnect_for_updater_check(
+def _reconnect_for_setup_check(
     host: str, wait_kw: dict[str, Any], pin: str | None, boot_id: str, before: dict[str, str],
 ):
     """A stage under /tmp belongs only to the original device and boot."""
@@ -1981,7 +2030,8 @@ def _reconnect_for_updater_check(
         raise RuntimeError("缺少 SSH 指纹或 boot_id，无法安全重连。")
     print(
         "SSH 已中断，正在重连原设备。通过 Wi-Fi 配置时，请重新连接这台设备的热点。"
-        "如已保存新密码，请查看本次工作目录中的 openwrt-credentials.json，不要公开该文件。",
+        "请先查看本次工作目录中的 openwrt-credentials.pending.json，若已完成保存则查看 "
+        "openwrt-credentials.json。不要公开凭据文件。",
         file=sys.stderr, flush=True,
     )
     opts = dict(wait_kw, pinned_host_key=pin, timeout=90, auto_recover_broken_ncm_serial=False)
@@ -2000,6 +2050,18 @@ def _reconnect_for_updater_check(
     except BaseException:
         ssh.close()
         raise
+
+
+def _confirm_wifi_reload(ssh, marker: str) -> None:
+    """The previous shell may still be finishing the reload. Never repeat its writes."""
+    rc, out, _ = ssh_run(
+        ssh,
+        f"i=0; while [ ! -d {marker} ] && [ \"$i\" -lt 15 ]; do i=$((i+1)); sleep 1; done; "
+        f"[ -d {marker} ] && [ ! -L {marker} ] && echo wifi_reloaded",
+        check=False, timeout=20,
+    )
+    if rc != 0 or out.strip() != "wifi_reloaded":
+        raise RuntimeError("未找到本次 Wi-Fi 重载成功的记录，不能确认设置是否完成。")
 
 
 def _remove_remote_stage(ssh, stage_q: str) -> None:
@@ -2936,7 +2998,7 @@ def provision_openwrt(
         else:
             expected_ow_slot = runtime_ow_slot
         session_host_key = _extract_ssh_host_key(ssh) or session_host_key
-        setup_boot_id = _boot_id(ssh) if session_host_key and not skip_openwrt_updater else ""
+        setup_boot_id = _boot_id(ssh) if session_host_key else ""
         if session_host_key is not None and host_key_dir is not None:
             host_key_dir.mkdir(parents=True, exist_ok=True)
             write_json(host_key_dir / "openwrt-host-key.json", {"host": openwrt_host, "ssh_host_key_sha256": session_host_key})
@@ -3031,6 +3093,9 @@ def provision_openwrt(
                 f"uci set wireless.$WIFI_SEC.key={_shq(effective_wifi_pw)}",
                 f"if [ -f /etc/mu300/hotspot.conf ]; then (grep -v '^PSK=' /etc/mu300/hotspot.conf; printf 'PSK=%s\\n' {_shq(effective_wifi_pw)}) > /tmp/hotspot.conf.new && mv /tmp/hotspot.conf.new /etc/mu300/hotspot.conf; fi",
             ])
+        # A fresh, empty directory acknowledges this command only. It contains no credentials.
+        stage = updater_rb_ctx.get("stage_remote") or "/tmp"
+        marker = _shq(f"{stage}/.f50pro-wifi-{secrets.token_hex(16)}")
         cmds.extend([
             "uci commit system",
             "uci commit unisoc_modem",
@@ -3041,24 +3106,41 @@ def provision_openwrt(
             "(/etc/init.d/f50pro-leds restart >/dev/null 2>&1 || true)",
             "/etc/init.d/rpcd restart" if not skip_openwrt_updater else "(/etc/init.d/rpcd restart >/dev/null 2>&1 || true)",
             "(/etc/init.d/uhttpd restart >/dev/null 2>&1 || true)",
-            "(wifi reload >/dev/null 2>&1 || true)",
+            f"(trap '' HUP; wifi reload >/dev/null 2>&1 && mkdir -m 700 {marker})",
         ])
         rb_preserve = False
         outer_cmd_done = False
         outer_remote_exited = False
+        reconnected = False
+        lost_reply: str | None = None
+
+        def reconnect_once() -> None:
+            nonlocal ssh, sftp, reconnected
+            if reconnected:
+                raise RuntimeError("重新连接后 SSH 再次中断。")
+            ssh.close()
+            ssh = _reconnect_for_setup_check(
+                openwrt_host, wait_kw, session_host_key, setup_boot_id, remote_pre,
+            )
+            sftp = None
+            reconnected = True
+
         try:
-            wifi_err: str | None = None
             try:
                 ssh_run(ssh, " && ".join(cmds), timeout=90)
-                outer_cmd_done = True
             except Exception as exc:
-                outer_remote_exited = isinstance(exc, RuntimeError)
-                if effective_wifi_pw:
-                    wifi_err = _redact_text(str(exc), (effective_wifi_pw,))
+                detail = _redact_text(str(exc), (effective_wifi_pw or "", wifi_ssid))
+                if _is_ssh_transport_drop(exc):
+                    lost_reply = detail
                 else:
-                    raise
-            if wifi_err is not None:
-                raise RuntimeError(wifi_err)
+                    outer_remote_exited = isinstance(exc, RuntimeError)
+                    raise RuntimeError(detail) from None
+            if lost_reply is not None:
+                rb_preserve = True
+                reconnect_once()
+                _confirm_wifi_reload(ssh, marker)
+                rb_preserve = False
+            outer_cmd_done = True
             if wifi_rec:
                 for ct in cred_targets:
                     _merge_credentials(ct, wifi_rec, host=openwrt_host)
@@ -3067,36 +3149,31 @@ def provision_openwrt(
             if not skip_openwrt_updater:
                 def verify(session):
                     if modular_info["is_modular"]:
-                        _verify_remote_modular_store_ubus(session, required=bool(updater_res.get("store_verified")))
+                        updater_res["store_verified"] = _verify_remote_modular_store_ubus(
+                            session, required=True, allow_legacy=not updater_res.get("store_verified"),
+                        )
+                        if not updater_res["store_verified"]:
+                            updater_res["store_skipped"] = "legacy_panel"
                     else:
                         _verify_remote_openwrt_updater_ubus(session)
 
-                try:
-                    verify(ssh)
-                except Exception as exc:
-                    if not _is_ssh_transport_drop(exc):
-                        raise
-                    # wifi reload may strand the old transport. Only retry the read-only check.
-                    rb_preserve = True
-                    ssh.close()
-                    ssh = _reconnect_for_updater_check(
-                        openwrt_host, wait_kw, session_host_key, setup_boot_id, remote_pre,
-                    )
+                while True:
                     try:
                         verify(ssh)
-                    except RuntimeError:
-                        # A remote non-zero exit on the verified session still requires rollback.
+                        break
+                    except Exception as exc:
+                        if not _is_ssh_transport_drop(exc):
+                            raise
+                        rb_preserve = True
+                        reconnect_once()
                         rb_preserve = False
-                        raise
-                    rb_preserve = False
-                    sftp = None
         except BaseException as outer_exc:
             if rb_preserve:
                 if isinstance(outer_exc, Exception):
-                    stage = updater_rb_ctx.get("stage_remote", "")
+                    stage_note = f" 已保留原设备的恢复目录 {stage}。" if updater_rb_ctx else ""
+                    reason = f"{lost_reply}。{outer_exc}" if lost_reply else str(outer_exc)
                     raise RuntimeError(
-                        f"OpenWrt 验收时 SSH 中断，未能安全完成复查，已停止。未回滚或清理原设备上的临时目录"
-                        f" {stage}，请勿重刷。{outer_exc}"
+                        f"OpenWrt 配置时 SSH 中断，未能安全完成复查，已停止。{stage_note}请勿重刷。{reason}"
                     ) from outer_exc
                 raise
             if not outer_cmd_done and not outer_remote_exited:
@@ -3117,6 +3194,11 @@ def provision_openwrt(
         finally:
             if not rb_preserve and updater_rb_ctx.get("stage_q"):
                 _remove_remote_stage(ssh, updater_rb_ctx["stage_q"])
+            elif not rb_preserve and outer_cmd_done:
+                try:
+                    ssh_run(ssh, f"rmdir {marker}", check=False, timeout=5)
+                except Exception:
+                    pass  # Empty receipt in /tmp, cleared on reboot.
 
         if usb_plan["switch_required"]:
             trans_kw: dict[str, Any] = {
