@@ -1882,7 +1882,9 @@ def _openwrt_answers(monkeypatch: pytest.MonkeyPatch, *, uptime: int, up_at: flo
     def urlopen(_url: str, timeout: float = 5) -> Any:
         if now["t"] < up_at:
             raise urllib.error.URLError("connection refused")
-        return contextlib.nullcontext(types.SimpleNamespace(status=200))
+        return contextlib.nullcontext(types.SimpleNamespace(
+            status=200, read=lambda size: b'<form action="/cgi-bin/luci/"></form>'[:size],
+        ))
 
     monkeypatch.setattr(ve.urllib.request, "urlopen", urlopen)
     return now
@@ -1917,7 +1919,7 @@ def test_a_link_that_breaks_during_the_check_is_a_result(monkeypatch: pytest.Mon
 
 
 OPENWRT_UP = {"reachable": True, "model": "f50pro", "active_os": "openwrt", "slot_suffix": "_b", "luci_http_status": 200}
-ANDROID_UP = {"reachable": True, "slot_suffix": "_a", "boot_completed": "1", "su_id": "0", "ports": "*:2333 127.0.0.1:1146"}
+ANDROID_UP = {"reachable": True, "slot_suffix": "_a", "boot_completed": "1", "su_id": "0", "ports": "*:2333 127.0.0.1:1146", "ufi_services_verified": True}
 
 
 @pytest.mark.parametrize(

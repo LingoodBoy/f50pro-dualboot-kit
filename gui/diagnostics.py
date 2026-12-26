@@ -2151,6 +2151,8 @@ _PRIVATE_JSON_KEYS = frozenset(
 
 def _private_json_key(label: str) -> bool:
     key = label.strip().casefold().replace("-", "_")
+    if re.fullmatch(r"(?:wireless\.[^\s.=]+\.|option[ \t]+)(?:key[1-4]?|ssid)", key):
+        return True
     return key in _PRIVATE_JSON_KEYS or key.endswith((
         "password", "passwd", "pwd", "passphrase", "psk", "token", "secret", "密码", "口令", "wifikey", "apikey"
     ))
@@ -2158,6 +2160,15 @@ def _private_json_key(label: str) -> bool:
 
 def _scrub_adb_serials(text: str) -> str:
     """ADB stderr names the device. Timeouts may quote the entire command as a list."""
+    # Copied tables can lose their tabs. Preserve common standalone errors
+    # without assuming that a serial must contain a digit.
+    text = re.sub(
+        r"(?m)^([ \t]*)(?!(?:no device|device offline|device unauthorized)[ \t]*\r?$)[A-Za-z0-9._:-]+"
+        r"(?=[ \t]+(?:no permissions\b|(?:device|offline|unauthorized|authorizing|recovery|bootloader|sideload|rescue)"
+        r"(?:[ \t]+(?:usb|product|model|device|transport_id):|[ \t]*\r?$)))",
+        r"\1<SERIAL>",
+        text,
+    )
     text = re.sub(r"\b(device[^\S\r\n]+)(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\")", r"\1'<SERIAL>'", text, flags=re.I)
     text = re.sub(r"(?<!\S)(-s[^\S\r\n]+)(?![<-])\S+", r"\1<SERIAL>", text)
     return re.sub(r"(['\"]-s['\"],\s*)(['\"])(?!<)[^'\"\r\n]+\2", r"\1\2<SERIAL>\2", text)
@@ -2167,10 +2178,15 @@ def _scrub_adb_serials(text: str) -> str:
 # the end of the string, not the end of the line, bounds a free-form error.
 _CREDENTIAL_RE = re.compile(
     # The quote closes a field label in this validation message. Any trailing value must still be masked.
-    r"(?!(?<=“)(?:密码|口令)[:：]”也?不能为空[。！!]?(?=[\r\n]|$))"
+    r"(?!(?<=“)(?:密码|口令|SSID)[:：]”也?不能为空[。！!]?(?=[\r\n]|$))"
     r"((?<![A-Za-z0-9])(?:(?:wifi|webui|root|admin)[_-]?)?"
-    r"(?:password|passwd|pwd|passphrase|psk|wifi[_-]?key|secret|token|api[_-]?key|密码|口令)[\"'”]?"
-    r"[^\S\r\n]*[:：=][^\S\r\n]*|--(?:webui|wifi|root)-password[^\S\r\n]+)"
+    r"(?:password|passwd|pwd|passphrase|psk|wifi[_-]?key|ssid|secret|token|api[_-]?key|密码|口令)[\"'”]?"
+    r"[^\S\r\n]*[:：=][^\S\r\n]*|--(?:webui|wifi|root)-password[^\S\r\n]+"
+    # Free-form Chinese feedback, excluding questions like "密码是否正确".
+    r"|(?:密码|口令)(?:[^\S\r\n]*(?:是(?!否)|为)[^\S\r\n]*|[^\S\r\n]+)(?=\S)"
+    # OpenWrt's UCI output and /etc/config/wireless use "key" for the Wi-Fi password.
+    r"|\bwireless\.[^\s.=]+\.(?:key[1-4]?|ssid)[^\S\r\n]*=[^\S\r\n]*"
+    r"|\boption[^\S\r\n]+(?:key[1-4]?|ssid)[^\S\r\n]+)"
     # Logs may contain smart quotes, escaped delimiters or a truncated
     # closing quote. Do not guess where such a credential ends.
     r"[^\r\n]+",
@@ -2179,6 +2195,18 @@ _CREDENTIAL_RE = re.compile(
 
 
 def _scrub_credential_line(text: str) -> str:
+    # JSON values were scrubbed individually. A worker message can mix an
+    # already-clean JSON report with other lines that still need masking.
+    if '"' in text:
+        if text.lstrip().startswith(("{", "[")):
+            try:
+                json.loads(text)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                return text
+        if "\n" in text or "\r" in text:
+            return re.sub(r"[^\r\n]+", lambda m: _scrub_credential_line(m[0]), text)
     if "\\u" in text:
         # A literal escape may survive even after decoding the enclosing JSON.
         # Probe a copy so escaped controls are never inserted into a real log.
@@ -2209,15 +2237,8 @@ def _redact_json_fields(text: str, depth: int = 0) -> str:
         if not match[2]:
             # Escapes can hide the label itself, including in JSON carried
             # inside a worker error. Re-encode only strings that changed.
-            nested = '"' in label and label.lstrip().startswith(("{", "["))
-            if nested:
-                try:
-                    json.loads(label)
-                except (ValueError, RecursionError):
-                    nested = False
             clean = _redact_json_fields(label, depth + 1) if '"' in label else label
-            if not nested and clean == label:
-                clean = _scrub_adb_serials(_scrub_credential_line(label))
+            clean = _scrub_adb_serials(_scrub_credential_line(clean))
             if clean != label:
                 parts.extend((text[pos:match.start()], json.dumps(clean, ensure_ascii=False)))
                 pos = match.end()
@@ -2255,13 +2276,7 @@ def sanitize_diagnostic_text(
             out = out.replace(ps.replace("\\", "\\\\"), "<LOCAL_PATH_REDACTED>")
             out = out.replace(ps.replace("\\", "/"), "<LOCAL_PATH_REDACTED>")
 
-    if out.lstrip().startswith(("{", "[")):
-        try:
-            json.loads(out)
-        except (ValueError, RecursionError):
-            out = _scrub_credential_line(out)
-    else:
-        out = _scrub_credential_line(out)
+    out = _scrub_credential_line(out)
     # CLI flags & key=value / JSON credential and SSID forms
     out = re.sub(
         r"(--(?:webui-password|wifi-password|root-password|wifi-ssid)[^\S\r\n]+)(?:\"[^\"]*\"|'[^']*'|[^\s\"]+)",
@@ -2271,7 +2286,9 @@ def sanitize_diagnostic_text(
     )
     out = re.sub(
         # Not \b: in wifi_password there is none in front of "password".
-        r"(?<![A-Za-z0-9])((?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|sta_ssid|ssid|imei|meid|iccid|imsi)'?[^\S\r\n]*[:：=][^\S\r\n]*(?![”\s]))(?:\"[^\"]*\"|'[^']*'|[^\s,;&'\"]+)",
+        # An already masked JSON string may continue with an escaped newline.
+        r"(?<![A-Za-z0-9])((?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|sta_ssid|ssid|imei|meid|iccid|imsi)'?[^\S\r\n]*[:：=][^\S\r\n]*(?![”\s]))"
+        r"(?!<REDACTED>\\[rn])(?:\"[^\"]*\"|'[^']*'|[^\s,;&'\"]+)",
         r"\1<REDACTED>",
         out,
         flags=re.I,

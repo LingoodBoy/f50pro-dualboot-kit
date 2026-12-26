@@ -94,6 +94,10 @@ def test_text_copied_from_the_local_log_does_not_leak_the_rest_of_a_path(path: s
         "/opt/mu300/bin/mu300-next-boot failed",
         "https://github.com/tanjiu90/f50pro-dualboot-kit returned 404",
         "serial port COM6 busy",
+        "请检查密码是否正确",
+        "SSH host key verification failed",
+        "no device",
+        "USB2 device disconnected",
         "干跑预览失败（exit=1）",
     ],
 )
@@ -131,6 +135,72 @@ def test_local_worker_log_hides_adb_serial(message):
     assert sanitize_diagnostic_text(clean) == clean
     envelope = sanitize_diagnostic_text(json.dumps({"message": message}))
     assert json.loads(envelope)["message"] == clean
+
+
+@pytest.mark.parametrize(("line", "masked"), [
+    ("wireless.@wifi-iface[0].key='SampleFirst SampleTail!'", "wireless.@wifi-iface[0].key=<REDACTED>"),
+    ("uci set wireless.default_radio0.key='SampleFirst SampleTail!'", "uci set wireless.default_radio0.key=<REDACTED>"),
+    ("    option key 'SampleFirst SampleTail!'", "    option key <REDACTED>"),
+    ("option ssid 'SampleFirst SampleTail!'", "option ssid <REDACTED>"),
+    ("wireless.default_radio0.ssid='SampleFirst SampleTail!'", "wireless.default_radio0.ssid=<REDACTED>"),
+    ("ssid=SampleFirst SampleTail!", "ssid=<REDACTED>"),
+    ("WiFi password=SampleFirst SampleTail!", "WiFi password=<REDACTED>"),
+    ("我的密码是 SampleFirst SampleTail!", "我的密码是 <REDACTED>"),
+    ("密码 SampleFirst SampleTail!", "密码 <REDACTED>"),
+    ("管理员口令为SampleFirst SampleTail!", "管理员口令为<REDACTED>"),
+    ("ZTE9A8B7C\tdevice product:MU3356 model:MU3356", "<SERIAL>\tdevice product:MU3356 model:MU3356"),
+    ("SampleABC       offline transport_id:2", "<SERIAL>       offline transport_id:2"),
+    ("SampleABC offline", "<SERIAL> offline"),
+    ("SampleABC\trescue", "<SERIAL>\trescue"),
+    ("SampleABC\tno permissions (check udev rules)", "<SERIAL>\tno permissions (check udev rules)"),
+    ("SampleABC device model:MU3356", "<SERIAL> device model:MU3356"),
+    ("ZTE9A8B7C unauthorized", "<SERIAL> unauthorized"),
+])
+def test_pasted_log_is_scrubbed_in_worker_and_prefilled_issue(line: str, masked: str) -> None:
+    # The pasted log may belong to a different session, with no known secrets.
+    message = f"setup failed\n{line}\nnext diagnostic"
+    expected = f"setup failed\n{masked}\nnext diagnostic"
+    for scrub in (sanitize_diagnostic_text, ir.sanitize_public_text):
+        clean = scrub(message)
+        assert clean == expected
+        assert scrub(clean) == clean
+        envelope = scrub(json.dumps({"message": message, "ok": False}))
+        assert json.loads(envelope) == {"message": clean, "ok": False}
+        assert scrub(envelope) == envelope
+
+    url = ir.build_issue_url("setup", ir.sanitize_public_text(ir.sanitize_public_text(message)))
+    assert url is not None
+    assert urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["body"] == [expected]
+
+
+@pytest.mark.parametrize("scrub", [sanitize_diagnostic_text, ir.sanitize_public_text])
+def test_empty_ssid_warning_is_preserved_only_without_a_value(scrub):
+    warning = "“SSID：”不能为空"
+    assert scrub(warning + "\nnext diagnostic") == warning + "\nnext diagnostic"
+    for pasted in (warning + " SamplePrivate", "“SSID：”SamplePrivate”"):
+        assert "SamplePrivate" not in scrub(pasted)
+        assert "SamplePrivate" not in scrub(json.dumps({"message": pasted}))
+
+
+@pytest.mark.parametrize("scrub", [sanitize_diagnostic_text, ir.sanitize_public_text])
+@pytest.mark.parametrize("label", ["wireless.@wifi-iface[0].key", "wireless.default_radio0.key1",
+                                    "wireless.radio0.ssid", "option key"])
+def test_nested_uci_json_masks_the_value_only(scrub, label):
+    message = json.dumps({label: "SampleFirst SampleTail!", "ok": True})
+    envelope = scrub(json.dumps({"message": message, "rc": 1}))
+    assert json.loads(json.loads(envelope)["message"]) == {label: "<REDACTED>", "ok": True}
+    assert scrub(envelope) == envelope
+
+
+@pytest.mark.parametrize("scrub", [sanitize_diagnostic_text, ir.sanitize_public_text])
+def test_worker_message_masks_both_config_lines_and_embedded_json(scrub) -> None:
+    message = "option key 'SampleFirst'\nSampleABC\tdevice\n" + json.dumps({"password": "SampleTail", "ok": False})
+    envelope = scrub(json.dumps({"message": message, "rc": 1}))
+    event = json.loads(envelope)
+    first, second, detail = event["message"].splitlines()
+    assert first == "option key <REDACTED>" and second == "<SERIAL>\tdevice"
+    assert json.loads(detail) == {"password": "<REDACTED>", "ok": False} and event["rc"] == 1
+    assert scrub(envelope) == envelope
 
 
 def test_form_secrets_and_machine_names_are_removed(monkeypatch: pytest.MonkeyPatch) -> None:

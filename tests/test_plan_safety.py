@@ -819,9 +819,9 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         if scmd.endswith("switch-to-openwrt.sh"):
             return "misc+2048 verified OK; rebooting to OpenWrt _b"
         if "ss -tlnp" in scmd:
-            return "LISTEN 0 128 127.0.0.1:2333 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:1146 0.0.0.0:* users:((\"ttyd\",pid=4242,fd=3))\n"
+            return "LISTEN 0 128 127.0.0.1:2333 0.0.0.0:* users:((\"app\",pid=42,fd=5))\nLISTEN 0 128 127.0.0.1:1146 0.0.0.0:* users:((\"ttyd\",pid=4242,fd=3))\n"
         if "ps -ef" in scmd:
-            return "root 4242 1 0 00:00:00 ? 00:00:00 ttyd --writable --port 1146 --interface 127.0.0.1 /data/adb/ufi-ttyd-login.sh\n"
+            return "u0_a123 42 1 0 com.minikano.f50_sms\nroot 4242 1 0 00:00:00 ? 00:00:00 ttyd --writable --port 1146 --interface 127.0.0.1 /data/adb/ufi-ttyd-login.sh\n"
         return ""
 
     with (

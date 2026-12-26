@@ -2375,9 +2375,9 @@ def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_
             android_misc["bcab"] = android_misc["staged"]
             return ""
         if "ss -tlnp" in scmd:
-            return "LISTEN 0 128 127.0.0.1:2333 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:1146 0.0.0.0:* users:((\"ttyd\",pid=4242,fd=3))\n"
+            return "LISTEN 0 128 127.0.0.1:2333 0.0.0.0:* users:((\"app\",pid=42,fd=5))\nLISTEN 0 128 127.0.0.1:1146 0.0.0.0:* users:((\"ttyd\",pid=4242,fd=3))\n"
         if "ps -ef" in scmd:
-            return "root 4242 1 0 00:00:00 ? 00:00:00 ttyd --writable --port 1146 --interface 127.0.0.1 /data/adb/ufi-ttyd-login.sh\n"
+            return "u0_a123 42 1 0 com.minikano.f50_sms\nroot 4242 1 0 00:00:00 ? 00:00:00 ttyd --writable --port 1146 --interface 127.0.0.1 /data/adb/ufi-ttyd-login.sh\n"
         return ""
 
     def _spy_wait(*_a, **kw):

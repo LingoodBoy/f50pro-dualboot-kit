@@ -201,6 +201,7 @@ Run preflight + bootstrap + full BROM backup + inspect first, then build Profile
 
 ## Documentation Index
 
+- [docs/issue-tracker.md](docs/issue-tracker.md) — 刷机工具问题跟踪、修复记录与离线复核入口
 - [docs/beginner-guide.md](docs/beginner-guide.md) — **零基础小白保姆级使用教程**（Windows 主流程 + macOS / Linux / Termux 附注 + 日常使用与救砖回退）
 - [AGENT-FLASH.md](AGENT-FLASH.md) — Autonomous AI Agent SOP & safety gates
 - [docs/P0_REMEDIATION_REPORT_v1.1.1-rc.1.md](docs/P0_REMEDIATION_REPORT_v1.1.1-rc.1.md) — P0-1..P0-6 safety remediation report, failure tests & `v1.1.1-rc.1` plan

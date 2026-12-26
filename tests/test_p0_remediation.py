@@ -444,8 +444,8 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
                     f"MISC_HEAD={'0' * 64}\nMISC_BCAB={bcab_b.hex()}\nMISC_TAIL={'f' * 64}\n",
                     "",
                 )
-            if "board_id=" in cmd and "usb_mode=" in cmd:
-                return 0, f"board_id={board_id}\nusb_mode={usb_mode}\nhost_hash={host_hash}\nlinux_slot=b\n", ""
+            if "board_id=" in cmd and "usb_get=" in cmd:
+                return 0, f"board_id={board_id}\nusb_get={{\"net_current\":\"{usb_mode}\"}}\nhost_hash={host_hash}\nlinux_slot=b\n", ""
             if "f50pro-rootfs-grow.py" in cmd:
                 return 0, json.dumps({"filesystem_bytes": 2147483648}), ""
             return 0, "", ""
@@ -606,7 +606,7 @@ def test_p0_5_auth_context_verify_verdicts_and_preflight_gate(
                 "",
             )
         if "board_id=" in cmd:
-            return 0, "board_id=6\nusb_mode=ncm\nhost_hash=unit_hash_a\nlinux_slot=b\n", ""
+            return 0, "board_id=6\nusb_get={\"net_current\":\"ncm\"}\nhost_hash=unit_hash_a\nlinux_slot=b\n", ""
         if "MISC_BCAB=" in cmd:
             return (
                 0,
@@ -632,6 +632,9 @@ def test_p0_5_auth_context_verify_verdicts_and_preflight_gate(
 
     class _FakeResp:
         status = 200
+
+        def read(self, limit):
+            return b'<form action="/cgi-bin/luci/"></form>'[:limit]
 
         def __enter__(self):
             return self
@@ -875,6 +878,9 @@ def test_p0_6_offline_plan_dry_run_and_probe_boundaries(
     class _FakeResp:
         status = 200
 
+        def read(self, limit):
+            return b'<form action="/cgi-bin/luci/"></form>'[:limit]
+
         def __enter__(self):
             return self
 
@@ -924,7 +930,7 @@ def test_real_b15_openwrt_cmdline_board_id_and_device_usb_get(tmp_path: Path) ->
     parsed = _parse_openwrt_boot_evidence(
         "model=f50pro\nboard_id=\nwifi_device=phy0-ap0\nopenwrt_id=OpenWrt\n"
         "cmdline=console=ttyS1 sprdboot.slot_suffix=_b sprdboot.flash=emmc zteboot.zte_boardid=1\n"
-        "bootargs=\nbutton_long=system-switch\nusb_mode=rndis\n"
+        "bootargs=\nbutton_long=system-switch\nusb_get={\"net_current\":\"rndis\"}\n"
         "/dev/mmcblk0p62 2022600 168392 1837824 8% /mnt/mu300-disk\n"
     )
     assert parsed["board_id"] == "1"
@@ -1644,8 +1650,11 @@ def test_win10_broken_ncm_serial_recovery_and_detached_usb_switch(tmp_path: Path
 
     def _sw_ssh(client, cmd, *, check=True, timeout=60.0):
         sw_cmds.append(cmd)
+        if cmd.startswith("cat /proc/sys/kernel/random/boot_id"):
+            boot_id = "11111111-1111-1111-1111-111111111111" if client is ssh_pre else "22222222-2222-2222-2222-222222222222"
+            return 0, boot_id, ""
         if "board_id=" in cmd:
-            return 0, "board_id=1\nusb_mode=rndis\nhost_hash=unit_b15\n", ""
+            return 0, "board_id=1\nusb_get={\"net_current\":\"rndis\"}\nhost_hash=unit_b15\n", ""
         return 0, "", ""
 
     plan_sw = resolve_host_usb_net_plan(
@@ -1700,7 +1709,7 @@ def test_provision_openwrt_early_next_boot_timezone_and_pty_passwd_fallback(
                 "",
             )
         if "board_id=" in cmd:
-            return 0, "board_id=1\nusb_mode=rndis\nhost_hash=h1\nlinux_slot=b\n", ""
+            return 0, "board_id=1\nusb_get={\"net_current\":\"rndis\"}\nhost_hash=h1\nlinux_slot=b\n", ""
         if "f50pro-rootfs-grow.py" in cmd:
             return 0, json.dumps({"filesystem_bytes": 2147483648}), ""
         return 0, "", ""

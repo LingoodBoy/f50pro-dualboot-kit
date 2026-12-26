@@ -401,6 +401,13 @@ class UsbNetModeSwitchTimeoutError(TimeoutError):
 VALID_USB_NET_MODES = ("auto", "preserve", "ncm", "ecm", "rndis")
 
 
+def validate_usb_net_request(requested_mode: str, persist_mode: bool) -> None:
+    if requested_mode not in VALID_USB_NET_MODES:
+        raise ValueError(f"Unsupported USB net mode {requested_mode!r}; expected {VALID_USB_NET_MODES}")
+    if persist_mode and requested_mode in ("auto", "preserve"):
+        raise ValueError("--usb-net-persist 需要显式指定 --usb-net-mode 为 ncm、ecm 或 rndis。")
+
+
 def resolve_host_usb_net_plan(
     *,
     host_platform: str,
@@ -413,8 +420,7 @@ def resolve_host_usb_net_plan(
     Defaults to preserving whichever USB gadget mode (ncm/ecm/rndis) is already working over SSH,
     never forcing permanent RNDIS across macOS/Linux/Android/Windows unless explicitly requested.
     """
-    if requested_mode not in VALID_USB_NET_MODES:
-        raise ValueError(f"Unsupported USB net mode {requested_mode!r}; expected {VALID_USB_NET_MODES}")
+    validate_usb_net_request(requested_mode, persist_mode)
     norm_cur = current_mode.strip().lower() or "unknown"
     if requested_mode in ("auto", "preserve"):
         return {
@@ -1891,22 +1897,54 @@ def generate_strong_password(length: int = 16) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
+# Keep one line per probe field. A failing helper may print a partial result
+# before it exits. Only emit its output when the helper itself succeeded.
+USB_STATUS_FIELD = (
+    "\"$(reply=$(/usr/libexec/unisoc-modem/device-usb get 2>/dev/null) && "
+    "printf '%s' \"$reply\" | tr '\\r\\n' '  ')\" "
+)
+
+
+def _usb_status(usb_get_raw: str) -> dict[str, Any]:
+    try:
+        data = json.loads(usb_get_raw)
+    except (ValueError, TypeError, RecursionError):
+        return {}
+    if not isinstance(data, dict) or str(data.get("ok", 1)).lower() not in ("1", "true"):
+        return {}
+    mode = str(data.get("net_current") or "").strip().lower()
+    return {
+        "net_current": mode if mode in ("ncm", "ecm", "rndis") else "unknown",
+        "net_next": str(data.get("net_next") or "").strip().lower(),
+        "net_scope": str(data.get("net_scope") or "").strip().lower(),
+        "net_policy_error": str(data.get("net_policy_error", 0)).lower() not in ("0", "false"),
+    }
+
+
+def live_usb_mode(usb_get_raw: str) -> str:
+    """Only net_current identifies the active gadget. Other fields describe saved policy."""
+    return _usb_status(usb_get_raw).get("net_current", "unknown")
+
+
 def _probe_remote_identity_and_usb_mode(ssh, *, require_linux_slot: bool = False) -> dict[str, str]:
     """Read non-PII hardware board_id, hashed machine marker, live A/B slot markers, and active USB net mode over SSH."""
     rc, out, _ = ssh_run(
         ssh,
-        "printf 'board_id=%s\\ncmdline=%s\\nbootargs=%s\\nlinux_slot=%s\\nandroid_slot=%s\\nusb_get=%s\\nusb_mode=%s\\nhost_hash=%s\\n' "
+        "printf 'board_id=%s\\ncmdline=%s\\nbootargs=%s\\nlinux_slot=%s\\nandroid_slot=%s\\nusb_get=%s\\nhost_hash=%s\\n' "
         "\"$(cat /proc/driver/board_id 2>/dev/null || echo unknown)\" "
         "\"$(tr '\\r\\n' '  ' </proc/cmdline 2>/dev/null || true)\" "
         "\"$(tr '\\0\\r\\n' '   ' </proc/device-tree/chosen/bootargs 2>/dev/null || true)\" "
         "\"$(cat /run/mu300/linux-slot 2>/dev/null || true)\" "
         "\"$(cat /run/mu300/android-slot 2>/dev/null || true)\" "
-        "\"$(/usr/libexec/unisoc-modem/device-usb get 2>/dev/null || true)\" "
-        "\"$(m=$(sed -n 's/^mode=//p' /etc/unisoc-modem/usb-boot.conf 2>/dev/null | head -n 1); [ -n \"$m\" ] && printf '%s' \"$m\" || uci -q get u30pro.usb.mode || echo unknown)\" "
+        f"{USB_STATUS_FIELD}"
         "\"$(sha256sum /etc/dropbear/dropbear_ed25519_host_key 2>/dev/null | cut -d' ' -f1 || cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)\"",
         check=False,
     )
-    res: dict[str, str] = {"board_id": "unknown", "usb_mode": "unknown", "host_hash": "unknown"}
+    res: dict[str, str] = {"board_id": "unknown", "host_hash": "unknown", "usb_mode": "unknown"}
+    if rc:
+        if require_linux_slot:
+            raise RuntimeError("Cannot verify OpenWrt runtime slot: failed to read /run/mu300/linux-slot.")
+        return res
     cmdline = ""
     bootargs = ""
     usb_get_raw = ""
@@ -1932,9 +1970,9 @@ def _probe_remote_identity_and_usb_mode(ssh, *, require_linux_slot: bool = False
                 raw_linux_slot = val.lower()
             elif key == "android_slot" and val.lower() in ("a", "b"):
                 raw_android_slot = val.lower()
-            elif key in res and val:
+            elif key in ("board_id", "host_hash") and val:
                 res[key] = val
-    if require_linux_slot and (rc != 0 or not raw_linux_slot):
+    if require_linux_slot and not raw_linux_slot:
         raise RuntimeError("Cannot verify OpenWrt runtime slot: failed to read /run/mu300/linux-slot.")
     evidence_txt = f"{cmdline} {bootargs}"
     if res["board_id"] == "unknown" and evidence_txt.strip():
@@ -1964,18 +2002,10 @@ def _probe_remote_identity_and_usb_mode(ssh, *, require_linux_slot: bool = False
         if resolved_linux:
             res["linux_slot"] = resolved_linux
             res["android_slot"] = opposite_slot(resolved_linux)
-    if usb_get_raw.startswith("{"):
-        try:
-            ujson = json.loads(usb_get_raw)
-            live_cur = str(ujson.get("net_current") or "").strip().lower()
-            if live_cur:
-                res["usb_mode"] = live_cur
-            else:
-                mode_val = str(ujson.get("net_mode") or "").strip().lower()
-                if mode_val:
-                    res["usb_mode"] = mode_val
-        except json.JSONDecodeError:
-            pass
+    usb = _usb_status(usb_get_raw)
+    res["usb_mode"] = usb.get("net_current", "unknown")
+    if not usb.get("net_policy_error") and usb.get("net_next") in ("ncm", "ecm", "rndis"):
+        res["usb_net_next"] = usb["net_next"]
     return res
 
 
@@ -2001,7 +2031,9 @@ _BOOT_ID_CMD = "cat /proc/sys/kernel/random/boot_id 2>/dev/null"
 
 
 def _boot_id(ssh) -> str:
-    _, out, _ = ssh_run(ssh, _BOOT_ID_CMD, check=False, timeout=10)
+    rc, out, _ = ssh_run(ssh, _BOOT_ID_CMD, check=False, timeout=10)
+    if rc:
+        return ""
     m = re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(out).strip())
     return m.group(0) if m else ""
 
@@ -2135,22 +2167,16 @@ def _extract_ssh_host_key(ssh) -> str | None:
 
 def _read_saved_usb_net_policy(ssh) -> dict[str, Any]:
     """Read the USB network mode the firmware will apply at the next boot (`device-usb get` net_next)."""
-    _, out, _ = ssh_run(ssh, "/usr/libexec/unisoc-modem/device-usb get 2>/dev/null", check=False, timeout=15)
-    for line in reversed((out or "").splitlines()):
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            data = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(data, dict):
-            return {
-                "net_next": str(data.get("net_next") or "").strip().lower(),
-                "net_scope": str(data.get("net_scope") or "").strip().lower(),
-                "net_policy_error": str(data.get("net_policy_error") or "0") not in ("0", "false", "False"),
-            }
-    return {}
+    rc, out, _ = ssh_run(ssh, "/usr/libexec/unisoc-modem/device-usb get 2>/dev/null", check=False, timeout=15)
+    return {} if rc else _usb_status(out)
+
+
+def _verify_persistent_usb_mode(ssh, requested: str) -> None:
+    """A live once-only mode can match even if the permanent setting was never saved."""
+    policy = _read_saved_usb_net_policy(ssh)
+    if (policy.get("net_current") != requested or policy.get("net_next") != requested
+            or policy.get("net_scope") != "permanent" or policy.get("net_policy_error")):
+        raise RuntimeError(f"Cannot confirm permanent USB network mode {requested!r} for this and the next boot.")
 
 
 def _apply_usb_net_mode_transition(
@@ -2212,7 +2238,7 @@ def _apply_usb_net_mode_transition(
 
     # Step 2: If transport stayed open for a permanent change, trigger a clean detached reboot
     # instead of calling `u30pro-usb stop` (which deadlocks in kernel gserial_free_port while ttyGS0 is open).
-    # For `scope == "once"`, NEVER reboot (that would revert the once-only mode).
+    # A once-only change needs a restart only if it was saved for the next boot.
     old_boot_id = ""
     if not intent["expected_disconnect_observed"]:
         if not plan["permanent"]:
@@ -2230,7 +2256,8 @@ def _apply_usb_net_mode_transition(
                         write_json(out_dir / "usb_net_transition.json", intent)
                     return ssh, intent
                 saved = _read_saved_usb_net_policy(ssh)
-                if saved.get("net_next") != target_mode or saved.get("net_policy_error"):
+                if (saved.get("net_next") != target_mode or saved.get("net_policy_error")
+                        or saved.get("net_scope") not in ("", "once")):
                     raise RuntimeError(
                         f"Once-only USB network mode {target_mode!r} was not saved for the next boot "
                         f"(live mode={cur_m!r}, next boot={saved.get('net_next') or 'unknown'!r}); not rebooting"
@@ -2242,14 +2269,7 @@ def _apply_usb_net_mode_transition(
                 else:
                     raise
         if not intent["expected_disconnect_observed"]:
-            try:
-                old_boot_id = _boot_id(ssh)
-                ssh_run(ssh, DETACHED_REBOOT_CMD, check=False, timeout=15)
-            except Exception as exc:
-                if _is_ssh_transport_drop(exc) or isinstance(exc, RuntimeError):
-                    intent["expected_disconnect_observed"] = True
-                else:
-                    raise
+            old_boot_id = _save_and_reboot(ssh)
 
     try:
         ssh.close()
@@ -2855,6 +2875,7 @@ def provision_openwrt(
     """Configure OpenWrt after flashing, binding target backup/unit identity unless allow_planless_dev=True."""
     if profile_id not in PROFILES or not PROFILES[profile_id]["openwrt"]:
         raise ValueError(f"Profile {profile_id} does not include OpenWrt")
+    validate_usb_net_request(usb_net_mode, usb_net_persist)
     validate_openwrt_wifi_password(wifi_password)
     validate_openwrt_wifi_ssid(wifi_ssid)
     if generate_password and not root_password and out_dir is None and credentials_file is None:
@@ -3287,6 +3308,9 @@ def provision_openwrt(
             setup_boot_id = _boot_id(ssh) if session_host_key else ""
             sftp = open_remote_fs(ssh)
 
+        if usb_net_persist and not reboot_after:
+            _verify_persistent_usb_mode(ssh, usb_net_mode)
+
         oc_res = None
         if include_openclash:
             if sftp is None:
@@ -3344,14 +3368,17 @@ def provision_openwrt(
                 (out_dir / "known-good-openwrt-bcab.bin").write_bytes(bc_bytes)
 
         if reboot_after:
-            # The firmware ends a once-only USB mode with the next restart, which is this one.
-            once = usb_plan["switch_required"] and not usb_plan["permanent"]
+            # A mode already active at entry can itself be a one-boot override.
+            # Renew only an explicit request when the next boot would undo it.
+            once = (not usb_plan["permanent"] and usb_net_mode not in ("auto", "preserve")
+                    and (usb_plan["switch_required"] or remote_pre.get("usb_net_next", usb_net_mode) != usb_net_mode))
             set_net = f"/usr/libexec/unisoc-modem/device-usb set-net {_shq(usb_plan['final_usb_net_mode'])} once 1 >/dev/null"
             old_boot_id = _save_and_reboot(ssh, before=(set_net,) if once else ())
     finally:
         ssh.close()
 
-    final_live_usb_mode = usb_plan["final_usb_net_mode"]
+    # Never copy the requested mode from the plan into a verification receipt.
+    final_live_usb_mode = (transition_meta or {}).get("post_usb_mode", remote_pre["usb_mode"])
     if reboot_after:
         time.sleep(10)
         wait_post_kw: dict[str, Any] = {
@@ -3374,8 +3401,13 @@ def provision_openwrt(
             if plan_obj is not None:
                 _verify_openwrt_runtime_slot(post_reboot_id, plan_obj)
             live_after = (post_reboot_id.get("usb_mode") or "").strip().lower()
-            if live_after in ("ncm", "ecm", "rndis"):
-                final_live_usb_mode = live_after
+            final_live_usb_mode = live_after if live_after in ("ncm", "ecm", "rndis") else "unknown"
+            if usb_net_mode not in ("auto", "preserve") and final_live_usb_mode != usb_net_mode:
+                raise RuntimeError(
+                    f"USB network mode after final reboot: requested {usb_net_mode!r}, observed {final_live_usb_mode!r}"
+                )
+            if usb_net_persist:
+                _verify_persistent_usb_mode(ssh2, usb_net_mode)
         finally:
             ssh2.close()
 
@@ -3399,6 +3431,8 @@ def provision_openwrt(
         "install_usb_net_mode": usb_plan["install_usb_net_mode"],
         "final_usb_net_mode": final_live_usb_mode,
         "usb_mode": final_live_usb_mode,
+        "usb_mode_verified": final_live_usb_mode in ("ncm", "ecm", "rndis"),
+        "usb_persistence_verified": usb_net_persist,
         "usb_net_plan": usb_plan,
         "usb_net_transition": transition_meta,
         "openclash": oc_res,

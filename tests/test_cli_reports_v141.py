@@ -55,7 +55,7 @@ def modular_device(monkeypatch, tmp_path):
                    f"MISC_HEAD={'0' * 64}\nMISC_BCAB={bcab}\nMISC_TAIL={'f' * 64}\n")
         elif "board_id=%s" in cmd:
             slot = "a" if ssh is fresh and fresh.changed == "slot" else "b"
-            out = f"board_id=6\nlinux_slot={slot}\nusb_mode=ncm\nhost_hash=same\n"
+            out = f"board_id=6\nlinux_slot={slot}\nusb_get={{\"net_current\":\"ncm\"}}\nhost_hash=same\n"
         elif cmd.startswith("head -c 4096 /dev/block/by-name/"):
             out = ("ff" if ssh is fresh and fresh.changed and f"/{fresh.changed} " in cmd else "cd") * 32
         elif "F50PRO_MODULAR=" in cmd:

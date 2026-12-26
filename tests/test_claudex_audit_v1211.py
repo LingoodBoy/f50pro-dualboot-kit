@@ -206,7 +206,7 @@ def test_provision_openwrt_no_sysd_restart_and_once_no_reboot(tmp_path: Path) ->
     def _fake_ssh(client, cmd, *, check=True, timeout=60.0):
         ran_cmds.append(cmd)
         if "board_id=" in cmd:
-            return 0, "board_id=6\nusb_mode=rndis\nhost_hash=h1\n", ""
+            return 0, "board_id=6\nusb_get={\"net_current\":\"rndis\"}\nhost_hash=h1\n", ""
         return 0, "", ""
 
     with patch("provision_openwrt.ssh_run", side_effect=_fake_ssh), patch("provision_openwrt.time.sleep"):

@@ -459,6 +459,11 @@ def test_android_resume_rejects_unapplied_openwrt_options(android_resume, option
 def test_android_resume_requires_matching_usb_mode_and_requested_persistence(android_resume):
     usb = {"final_usb_net_mode": "ncm", "permanent": False}
     report = {"final_usb_net_mode": "ncm", "usb_net_plan": usb}
+    # Old reports sometimes copied the planned mode when the live reading was missing.
+    with pytest.raises(ValueError, match="--usb-net-mode"):
+        android_resume("--usb-net-mode", "ncm", **report)
+    assert android_resume("--usb-net-mode", "preserve", **report) == {"slot": "_a"}
+    report["usb_mode_verified"] = True
     assert android_resume("--usb-net-mode", "ncm", **report) == {"slot": "_a"}
     assert android_resume("--usb-net-mode", "preserve", **report) == {"slot": "_a"}
     with pytest.raises(ValueError, match="--usb-net-mode"):
@@ -466,6 +471,9 @@ def test_android_resume_requires_matching_usb_mode_and_requested_persistence(and
     with pytest.raises(ValueError, match="--usb-net-persist"):
         android_resume("--usb-net-mode", "ncm", "--usb-net-persist", **report)
     usb["permanent"] = True
+    with pytest.raises(ValueError, match="--usb-net-persist"):
+        android_resume("--usb-net-mode", "ncm", "--usb-net-persist", **report)
+    report["usb_persistence_verified"] = True
     assert android_resume("--usb-net-mode", "ncm", "--usb-net-persist", **report) == {"slot": "_a"}
     report["final_usb_net_mode"] = "ecm"
     with pytest.raises(ValueError, match="--usb-net-mode"):

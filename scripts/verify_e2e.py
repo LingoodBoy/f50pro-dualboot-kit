@@ -16,17 +16,21 @@ from typing import Any, Callable
 _ORIG_URLOPEN = urllib.request.urlopen
 
 
+def _local_http_target(target: urllib.parse.SplitResult, host: str | None) -> bool:
+    return bool(host and target.scheme in ("http", "https") and target.hostname == host
+                and target.username is None)
+
+
 class _SameHostRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Allow redirects only within the same target router host (never off-device)."""
 
     def __init__(self, expected_host: str) -> None:
         super().__init__()
-        self._expected_host = expected_host.lower()
+        self._expected_host = urllib.parse.urlsplit(f"http://{expected_host}/").hostname
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        target = urllib.parse.urlparse(newurl)
-        if target.hostname and target.hostname.lower() != self._expected_host:
-            raise urllib.error.URLError(f"Refused off-host redirect to {newurl}")
+        if not _local_http_target(urllib.parse.urlsplit(newurl), self._expected_host):
+            raise urllib.error.URLError("Refused off-device LuCI redirect")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 from common import (
@@ -42,8 +46,13 @@ from common import (
     write_json,
 )
 from host_network import audit_default_routes, public_route_audit
-from provision_android import _adb, _su, resolve_android_su_bin, ttyd_listeners_are_bound
-from provision_openwrt import connect_ssh, ssh_run, verify_openwrt_target_identity, verify_target_identity_with_runner
+from provision_android import (
+    ANDROID_SERVICE_PROCESSES, _adb, _su, android_service_endpoints, android_services_verified,
+    resolve_android_su_bin, ttyd_listeners_are_bound,
+)
+from provision_openwrt import (
+    USB_STATUS_FIELD, connect_ssh, live_usb_mode, ssh_run, verify_openwrt_target_identity, verify_target_identity_with_runner,
+)
 
 
 def _redact_secret(text: str, secret: str | None) -> str:
@@ -68,7 +77,6 @@ def _parse_openwrt_boot_evidence(out: str) -> dict[str, Any]:
             "openwrt_id",
             "button_long",
             "usb_get",
-            "usb_mode",
             "uptime",
         ):
             k, v = line.split("=", 1)
@@ -114,17 +122,8 @@ def _parse_openwrt_boot_evidence(out: str) -> dict[str, Any]:
         m_board = re.search(r"\bzteboot\.zte_boardid=(\d+)\b", evidence_text)
         if m_board:
             board_id = m_board.group(1)
-    active_os = "openwrt" if fields.get("model") == "f50pro" and fields.get("openwrt_id") else "UNKNOWN"
-    usb_mode = fields.get("usb_mode") or ""
-    usb_get_raw = fields.get("usb_get") or ""
-    if usb_get_raw.startswith("{"):
-        try:
-            ujson = json.loads(usb_get_raw)
-            live_mode = str(ujson.get("net_current") or ujson.get("net_mode") or "").strip().lower()
-            if live_mode and live_mode != "unknown":
-                usb_mode = live_mode
-        except json.JSONDecodeError:
-            pass
+    is_openwrt = fields.get("model") == "f50pro" and fields.get("openwrt_id", "").lower() == "openwrt"
+    active_os = "openwrt" if is_openwrt else "UNKNOWN"
     out_info = {
         "model": fields.get("model") or "UNKNOWN",
         "board_id": board_id or "UNKNOWN",
@@ -138,8 +137,7 @@ def _parse_openwrt_boot_evidence(out: str) -> dict[str, Any]:
         "button_long": fields.get("button_long") or "",
         "rootfs_df": df_line,
     }
-    if usb_mode:
-        out_info["usb_mode"] = usb_mode
+    out_info["usb_mode"] = live_usb_mode(fields.get("usb_get", ""))
     if (fields.get("uptime") or "").isdigit():
         out_info["uptime_s"] = int(fields["uptime"])
     return out_info
@@ -193,9 +191,9 @@ def _probe_openwrt(
             except (ValueError, RuntimeError, OSError):
                 report.update(reachable=True, plan_identity_verified=False)
                 return report
-        _, out, _ = ssh_run(
+        rc, out, _ = ssh_run(
             ssh,
-            "printf 'model=%s\\nboard_id=%s\\nwifi_device=%s\\nopenwrt_id=%s\\ncmdline=%s\\nbootargs=%s\\nlinux_slot=%s\\nandroid_slot=%s\\nbutton_long=%s\\nusb_get=%s\\nusb_mode=%s\\nuptime=%s\\n' "
+            "printf 'model=%s\\nboard_id=%s\\nwifi_device=%s\\nopenwrt_id=%s\\ncmdline=%s\\nbootargs=%s\\nlinux_slot=%s\\nandroid_slot=%s\\nbutton_long=%s\\nusb_get=%s\\nuptime=%s\\n' "
             "\"$(cat /etc/mu300/model 2>/dev/null)\" "
             "\"$(cat /proc/driver/board_id 2>/dev/null)\" "
             "\"$(uci -q get unisoc_modem.main.wifi_device 2>/dev/null)\" "
@@ -205,12 +203,14 @@ def _probe_openwrt(
             "\"$(cat /run/mu300/linux-slot 2>/dev/null || true)\" "
             "\"$(cat /run/mu300/android-slot 2>/dev/null || true)\" "
             "\"$(uci -q get unisoc_modem.main.f50pro_button_long 2>/dev/null)\" "
-            "\"$(/usr/libexec/unisoc-modem/device-usb get 2>/dev/null || true)\" "
-            "\"$(m=$(sed -n 's/^mode=//p' /etc/unisoc-modem/usb-boot.conf 2>/dev/null | head -n 1); [ -n \"$m\" ] && printf '%s' \"$m\" || uci -q get u30pro.usb.mode || true)\" "
+            f"{USB_STATUS_FIELD}"
             "\"$(cut -d. -f1 /proc/uptime 2>/dev/null)\" && "
             "(df -k / /mnt/mu300-disk 2>/dev/null || df /) | tail -n 1",
             check=False,
         )
+        if rc:
+            report["error"] = "Incomplete OpenWrt boot evidence"
+            return report
         parsed = _parse_openwrt_boot_evidence(out)
         report["reachable"] = True
         report.update(parsed)
@@ -268,36 +268,93 @@ def _probe_openclash(ssh, report: dict[str, Any]) -> bool:
 
 
 def _probe_luci(host: str, report: dict[str, Any]) -> bool:
-    for key in ("luci_http_status", "luci_login_detected", "luci_http_error"):
+    from html.parser import HTMLParser
+
+    for key in ("luci_http_status", "luci_http_error"):
         report.pop(key, None)
+    # A live probe always records a verdict, including on a short or failed read.
+    report["luci_login_detected"] = False
+    url = f"http://{host}/"
+    expected_host = urllib.parse.urlsplit(url).hostname
+
+    def local_path(location: str) -> str:
+        target = urllib.parse.urlsplit(urllib.parse.urljoin(url, location))
+        if not _local_http_target(target, expected_host):
+            return ""
+        return target.path or "/"
+
+    def points_to_luci(location: str) -> bool:
+        path = local_path(location)
+        return path == "/cgi-bin/luci" or path.startswith("/cgi-bin/luci/")
+
+    class LuCIPage(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.detected = False
+            self.off_device = False
+            self.fields: set[str] = set()
+
+        def handle_starttag(self, tag, attrs):
+            attr = dict(attrs)
+            # A foreign base changes even root-relative actions. Login input
+            # names must never override a form that submits to another host.
+            if tag in ("base", "form"):
+                destination = attr.get("href" if tag == "base" else "action")
+                if destination and not local_path(destination):
+                    self.off_device = True
+            if self.detected or self.off_device:
+                return
+            if tag == "meta" and (attr.get("http-equiv") or "").lower() == "refresh":
+                # OpenWrt's index page commonly uses a meta refresh instead of a 302.
+                match = re.search(r";\s*url\s*=\s*(.+)", attr.get("content") or "", re.I)
+                if match:
+                    self.detected = points_to_luci(match.group(1).strip().strip("'\""))
+            elif tag == "form":
+                self.detected = points_to_luci(attr.get("action") or "")
+            elif tag == "script":
+                self.detected = local_path(attr.get("src") or "") == "/luci-static/resources/luci.js"
+            elif tag == "input":
+                self.fields.add(attr.get("name") or "")
+                self.detected = {"luci_username", "luci_password"}.issubset(self.fields)
+
     try:
-        url = f"http://{host}/"
+        request = urllib.request.urlopen
         if urllib.request.urlopen is _ORIG_URLOPEN:
-            opener = urllib.request.build_opener(
+            request = urllib.request.build_opener(
                 urllib.request.ProxyHandler({}),
                 _SameHostRedirectHandler(host),
-            )
-            with opener.open(url, timeout=5) as resp:
-                report["luci_http_status"] = resp.status
-        else:
-            with urllib.request.urlopen(url, timeout=5) as resp:
-                report["luci_http_status"] = resp.status
-    except urllib.error.HTTPError as exc:
-        report["luci_http_status"] = exc.code
-        if exc.code == 403:
-            try:
-                body = exc.read(4096).decode("utf-8", errors="replace").lower()
-            except Exception:
-                body = ""
-            report["luci_login_detected"] = any(tok in body for tok in ("luci", "sysauth", "openwrt"))
+            ).open
+        try:
+            response = request(url, timeout=5)
+        except urllib.error.HTTPError as exc:
+            response = exc  # LuCI can serve the login page with HTTP 403.
+        with response as resp:
+            report["luci_http_status"] = resp.status
+            final_url = getattr(resp, "url", None)
+            if isinstance(final_url, str) and final_url:
+                if not local_path(final_url):
+                    return False
+                url = urllib.parse.urljoin(url, final_url)
+            # urllib raises HTTPError on an exhausted redirect loop, even to a valid path.
+            if resp.status == 302 and not isinstance(resp, urllib.error.HTTPError):
+                report["luci_login_detected"] = points_to_luci(resp.headers.get("Location", ""))
+            elif resp.status in (200, 403):
+                page = LuCIPage()
+                page.feed(resp.read(32768).decode("utf-8", errors="replace"))
+                report["luci_login_detected"] = page.detected and not page.off_device
     except Exception as exc:
         report["luci_http_error"] = str(exc)
     return _luci_answers(report)
 
 
 def _luci_answers(openwrt: dict[str, Any]) -> bool:
+    if openwrt.get("luci_http_error"):
+        return False
     status = openwrt.get("luci_http_status")
-    return status in (200, 302) or (status == 403 and openwrt.get("luci_login_detected") is True)
+    # Legacy callers supplied only a status for 200/302. Never override explicit negative evidence.
+    if status in (200, 302) and "luci_login_detected" not in openwrt:
+        return True
+    return status in (200, 302, 403) and openwrt.get("luci_login_detected") is True
 
 
 def _probe_android(
@@ -342,7 +399,7 @@ def _probe_android(
         su_bin = "su"
     q_id = shlex.quote("id -u")
     q_ports = shlex.quote(
-        "(ss -tln 2>/dev/null || netstat -tln 2>/dev/null) | grep -E ':(2333|1146)([[:space:]]|$)'"
+        "(ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null) | grep -E ':(2333|1146)([[:space:]]|$)'"
     )
     for key, args in (
         ("slot_suffix", ["shell", "getprop", "ro.boot.slot_suffix"]),
@@ -351,6 +408,7 @@ def _probe_android(
         ("usb_state", ["shell", "getprop", "sys.usb.state"]),
         ("su_id", ["shell", f"{su_bin} -c {q_id}"]),
         ("ports", ["shell", f"{su_bin} -c {q_ports}"]),
+        ("processes", ["shell", f"{su_bin} -c {shlex.quote(ANDROID_SERVICE_PROCESSES)}"]),
     ):
         try:
             r = subprocess.run(
@@ -364,6 +422,9 @@ def _probe_android(
             continue
         if r.returncode == 0:
             info[key] = r.stdout.strip()
+    listeners = info.get("ports", "")
+    info["ufi_services_verified"] = android_services_verified(listeners, info.pop("processes", ""))
+    info["ports"] = android_service_endpoints(listeners)
     if info.get("slot_suffix") not in ("_a", "_b"):
         info["slot_suffix"] = "UNKNOWN"
     return info
@@ -452,7 +513,9 @@ def evaluate_e2e_checks(
             checks["openclash_9090"] = _rec("FAIL" if check_openclash else "NOT_APPLICABLE", "OpenWrt unreachable")
         else:
             model_val = openwrt.get("model")
-            model_ok = (model_val == "f50pro") if ("model" in openwrt) else (openwrt.get("active_os") == "openwrt")
+            # Live probes derive active_os from both the model and /etc/openwrt_release.
+            # Older summaries only carried active_os.
+            model_ok = openwrt.get("active_os") == "openwrt" and ("model" not in openwrt or model_val == "f50pro")
             checks["openwrt_ssh"] = _rec(
                 "PASS" if model_ok else "FAIL",
                 f"active_os={openwrt.get('active_os')} model={model_val}" if "model" in openwrt else f"active_os={openwrt.get('active_os')}",
@@ -524,8 +587,10 @@ def evaluate_e2e_checks(
                 services = _rec("FAIL", "Missing listener on :2333 or :1146")
             elif not ttyd_listeners_are_bound(ports_txt):
                 services = _rec("FAIL", "Wildcard or unverified bind address on ttyd :1146")
+            elif android.get("ufi_services_verified") is not True:
+                services = _rec("FAIL", "Unverified UFI-TOOLS or hardened ttyd listener ownership")
             else:
-                services = _rec("PASS", "Ports :2333/:1146 listening, ttyd bound to a specific address")
+                services = _rec("PASS", "Verified UFI-TOOLS :2333 and hardened ttyd :1146 listeners")
             checks["android_ufi_services"] = services
 
     any_fail = any(c["status"] == "FAIL" for c in checks.values())

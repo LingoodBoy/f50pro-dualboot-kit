@@ -66,6 +66,7 @@ from inspect_backup import inspect_backup_dir
 from provision_android import _detect_completed_slot_stage, provision_android
 from provision_openwrt import (
     VALID_USB_NET_MODES,
+    validate_usb_net_request,
     _assert_openwrt_updater_pubkey_ready,
     provision_openwrt,
     validate_openwrt_wifi_password,
@@ -603,10 +604,12 @@ def _check_resumed_openwrt_settings(args: argparse.Namespace, report: dict[str, 
     usb = report.get("usb_net_plan")
     mode = getattr(args, "usb_net_mode", "auto")
     final = report.get("final_usb_net_mode", report.get("usb_mode"))
-    if mode not in ("auto", "preserve") and final != mode:
+    # Reports from older builds could copy a requested mode without a live measurement.
+    if mode not in ("auto", "preserve") and (final != mode or report.get("usb_mode_verified") is not True):
         conflicts.append("--usb-net-mode")
     if getattr(args, "usb_net_persist", False) and (
-        not isinstance(usb, dict) or usb.get("permanent") is not True
+        report.get("usb_persistence_verified") is not True
+        or not isinstance(usb, dict) or usb.get("permanent") is not True
         or final not in ("ecm", "ncm", "rndis") or usb.get("final_usb_net_mode") != final
     ):
         conflicts.append("--usb-net-persist")
@@ -737,8 +740,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
 
     if PROFILES[args.profile]["openwrt"]:
         # Bad input must stop the run before the device is rebooted or written, not after flashing.
-        if getattr(args, "usb_net_persist", False) and getattr(args, "usb_net_mode", "auto") in ("auto", "preserve"):
-            raise ValueError("--usb-net-persist 需要显式指定 --usb-net-mode 为 ncm、ecm 或 rndis。")
+        validate_usb_net_request(getattr(args, "usb_net_mode", "auto"), getattr(args, "usb_net_persist", False))
         validate_openwrt_wifi_password(getattr(args, "wifi_password", None))
         validate_openwrt_wifi_ssid(getattr(args, "wifi_ssid", None))
     expected_image_sha256 = normalize_sha256(getattr(args, "expected_resume_init_boot_sha256", None))

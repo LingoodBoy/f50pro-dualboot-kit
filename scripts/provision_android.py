@@ -1197,18 +1197,108 @@ def _verify_approved_backup(plan: dict[str, Any]) -> None:
         raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
 
 
-def _specific_bind_address(host: str) -> bool:
-    """ss and netstat with -n report numeric addresses, optionally with a device scope."""
+_TTYD_INTERFACES = {"br0", "wlan0", "ap0", "rndis0", "usb0", "ncm0", "lo", "127.0.0.1"}
+ANDROID_SERVICE_PROCESSES = "ps -ef 2>/dev/null | grep -E '[t]tyd|[c]om[.]minikano[.]f50_sms'"
+# Both tools print the local endpoint before the peer. Only ss puts the
+# listening state before the queue sizes. Never match a port in the peer column.
+_SERVICE_COLUMNS = r"\d+\s+\d+\s+([0-9a-fA-F:.*\[\]]+(?:%[\w.-]+\]?)?):(2333|1146)\s+\S+"
+_SS_LISTENER = re.compile(rf"(?:tcp[46]?\s+)?LISTEN\s+{_SERVICE_COLUMNS}(?:\s+(.+))?")
+_NETSTAT_LISTENER = re.compile(rf"tcp[46]?\s+{_SERVICE_COLUMNS}\s+LISTEN(?:\s+(.+))?")
+_PS_ENTRY = re.compile(
+    r"^\S+\s+(?P<pid>\d+)\s+\d+\s+\d+"
+    r"(?:\s+(?:\d{2}:\d{2}(?::\d{2})?|[A-Z][a-z]{2}\d{2}|\d{4}-\d{2}-\d{2})"
+    r"\s+(?:\?|tty\S*|pts/\S*|console)\s+(?:\d+-)?\d{2}:\d{2}:\d{2})?"
+    r"\s+(?P<command>.+)$"
+)
+
+
+def _specific_bind_address(host: str, expected: str | None = None) -> bool:
+    """Match numeric listener evidence against its owner's --interface when available."""
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]  # [fe80::1%br0]
+    address, scoped, interface = host.partition("%")
+    if scoped and address.startswith("[") and address.endswith("]"):
+        address = address[1:-1]  # [fe80::1]%br0
+    if scoped and (interface not in _TTYD_INTERFACES or interface == "127.0.0.1"):
+        return False
     try:
-        return not ipaddress.ip_address(host.partition("%")[0].strip("[]")).is_unspecified
+        ip = ipaddress.ip_address(address)
     except ValueError:
-        return False  # Includes a wildcard '*' or an absent address.
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_unspecified:
+        return False
+    if expected == "127.0.0.1":
+        if str(ip) != expected:
+            return False
+        expected = "lo"
+    if scoped and expected and interface != expected:
+        return False
+    # Even an unscoped numeric address distinguishes loopback from LAN.
+    bind = expected or interface
+    return not bind or ip.is_loopback == (bind == "lo")
 
 
 def ttyd_listeners_are_bound(ports: str) -> bool:
     """Apply the same numeric bind check before disarming rollback and in verify-e2e."""
     hosts = re.findall(r"(?<!\S)(\S*):1146(?=\s|$)", ports)
     return bool(hosts) and all(_specific_bind_address(host) for host in hosts)
+
+
+def _service_listener(line: str) -> re.Match[str] | None:
+    line = line.strip()
+    return _SS_LISTENER.fullmatch(line) or _NETSTAT_LISTENER.fullmatch(line)
+
+
+def android_service_endpoints(ports: str) -> str:
+    """Keep only the local addresses, without process names, PIDs or file descriptors."""
+    return "\n".join(f"{m[1]}:{m[2]}" for line in ports.splitlines() if (m := _service_listener(line)))
+
+
+def android_services_verified(ports: str, processes: str) -> bool:
+    """Each listener needs an owner. Never put the process command lines into the report."""
+    ufi_pids: set[str] = set()
+    ttyd_interfaces: dict[str, str] = {}
+    for line in processes.splitlines():
+        match = _PS_ENTRY.fullmatch(line.strip())
+        if not match:
+            continue
+        command, pid = match["command"], match["pid"]
+        if re.fullmatch(r"com\.minikano\.f50_sms(?::[\w.]+)?", command):
+            ufi_pids.add(pid)
+        elif re.match(r"(?:\S*/)?ttyd(?:\s|$)", command):
+            args = command.split()
+            # Match the same two argv[0] forms as ufi-tools-daemon.sh.tpl.
+            if (len(args) != 7 or args[0] not in ("ttyd", "/data/data/com.minikano.f50_sms/files/ttyd")
+                    or args[1:5] != ["--writable", "--port", "1146", "--interface"]
+                    or args[5] not in _TTYD_INTERFACES or args[6] != "/data/adb/ufi-ttyd-login.sh"):
+                return False
+            ttyd_interfaces[pid] = args[5]
+    observed = set()
+    for line in ports.splitlines():
+        if not re.search(r":(?:2333|1146)(?=\s|$)", line):
+            continue
+        listener = _service_listener(line)
+        if not listener or not listener[3]:
+            return False
+        host, port, owners = listener.groups()
+        if listener.re is _SS_LISTENER:
+            pids = set(re.findall(r"\bpid=(\d+)\b", owners))
+        else:
+            pids = set(re.findall(r"^(\d+)/[^\s/]+$", owners))
+        if not pids:
+            return False
+        if port == "2333":
+            if not pids.issubset(ufi_pids):
+                return False
+        else:
+            for pid in pids:
+                interface = ttyd_interfaces.get(pid)
+                if not interface or not _specific_bind_address(host, interface):
+                    return False
+        observed.add(port)
+    return observed == {"2333", "1146"}
 
 
 def _ensure_ttyd_password(path: Path, unit_id: str | None) -> str:
@@ -1609,59 +1699,17 @@ def provision_android(
                 f"(pre={pre_boot_id!r}, post={post_boot_id!r})"
             )
 
-        # Match ONLY actual ttyd executable lines in `ps -ef` bound to a safe non-cellular interface AND exact login script.
-        hardened_ttyd_ps_re = re.compile(
-            r"^\S+\s+(?P<pid>\d+)\s+\d+\s+\d+"
-            r"(?:\s+(?:\d{2}:\d{2}(?::\d{2})?|[A-Z][a-z]{2}\d{2}|\d{4}-\d{2}-\d{2})"
-            r"\s+(?:\?|tty\S*|pts/\S*|console)"
-            r"\s+(?:\d+-)?\d{2}:\d{2}:\d{2})?"
-            r"\s+(?:[A-Za-z0-9_./-]+/)?ttyd\s+--writable\s+--port\s+1146"
-            r"\s+--interface\s+(?P<iface>br0|wlan0|ap0|rndis0|usb0|ncm0|lo|127\.0\.0\.1)"
-            r"\s+/data/adb/ufi-ttyd-login\.sh\s*$"
-        )
-        any_ttyd_exec_re = re.compile(
-            r"^\S+\s+(?P<pid>\d+)\s+\d+\s+\d+"
-            r"(?:\s+(?:\d{2}:\d{2}(?::\d{2})?|[A-Z][a-z]{2}\d{2}|\d{4}-\d{2}-\d{2})"
-            r"\s+(?:\?|tty\S*|pts/\S*|console)"
-            r"\s+(?:\d+-)?\d{2}:\d{2}:\d{2})?"
-            r"\s+(?:[A-Za-z0-9_./-]+/)?ttyd(?:\s|$)"
-        )
-
-        ports_ok = False
-        hardened_ttyd_ok = False
+        services_ok = False
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
-            ss_out = _su(adb_exe, "ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null", serial=serial, check=False)
-            lines_1146 = [ln for ln in ss_out.splitlines() if re.search(r":1146(?:\s|$)", ln)]
-            if re.search(r":2333(?:\s|$)", ss_out) and ttyd_listeners_are_bound(ss_out):
-                per_line_pids: list[set[str]] = []
-                for ln in lines_1146:
-                    pids_ln = set(re.findall(r"pid=(\d+)", ln))
-                    if not pids_ln:
-                        pids_ln = set(re.findall(r"(?:^|\s)(\d+)/[^\s/]+\s*$", ln))
-                    per_line_pids.append(pids_ln)
-                all_lines_attributed = bool(per_line_pids) and all(bool(p) for p in per_line_pids)
-                listener_pids = {pid for s in per_line_pids for pid in s}
-                ttyd_ps = _su(adb_exe, "ps -ef 2>/dev/null | grep '[t]tyd' || true", serial=serial, check=False)
-                ps_lines = [ln.strip() for ln in ttyd_ps.splitlines() if ln.strip()]
-                # Require EVERY :1146 listener line to carry an attributed PID, EVERY listener PID to match a
-                # hardened ttyd executable bound to a safe non-cellular interface + exact login script, AND EVERY
-                # running ttyd executable in ps to satisfy the same hardened signature.
-                port_ttyd_lines = [ln for ln in ps_lines if any_ttyd_exec_re.match(ln)]
-                hardened_pids = {
-                    m.group("pid")
-                    for ln in port_ttyd_lines
-                    for m in (hardened_ttyd_ps_re.match(ln),)
-                    if m is not None
-                }
-                pid_matched_ok = all_lines_attributed and bool(listener_pids) and listener_pids.issubset(hardened_pids)
-                all_ttyd_hardened = bool(port_ttyd_lines) and all(bool(hardened_ttyd_ps_re.match(ln)) for ln in port_ttyd_lines)
-                if all_ttyd_hardened and pid_matched_ok:
-                    ports_ok = True
-                    hardened_ttyd_ok = True
+            listeners = _su(adb_exe, "ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null", serial=serial, check=False)
+            if ":2333" in listeners and ":1146" in listeners:
+                processes = _su(adb_exe, ANDROID_SERVICE_PROCESSES, serial=serial, check=False)
+                if android_services_verified(listeners, processes):
+                    services_ok = True
                     break
             time.sleep(2.5)
-        if not ports_ok or not hardened_ttyd_ok:
+        if not services_ok:
             raise RuntimeError(
                 "UFI-TOOLS (:2333) or hardened bound ttyd (:1146 with /data/adb/ufi-ttyd-login.sh and --interface) did not come up after cold reboot"
             )
@@ -1713,9 +1761,9 @@ def provision_android(
         return completed({
             "ufi_uid": ufi_uid,
             "ttyd_credentials_file": str(ttyd_cred_path),
-            "hardened_ttyd_verified": hardened_ttyd_ok,
+            "hardened_ttyd_verified": services_ok,
             "from_openwrt_flash": from_owrt_res,
-            "cold_reboot_ports_verified": ports_ok,
+            "cold_reboot_ports_verified": services_ok,
             "usb_config": usb_cfg,
             "returned_to_openwrt": returned_to_openwrt,
             "android_trial_rearm": trial_rearm_res,

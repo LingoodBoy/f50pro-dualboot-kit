@@ -330,9 +330,9 @@ def test_ufi_ttyd_hardening_and_profile3_rollback_token_cold_reboot(
         if id_out is not None:
             return id_out
         if "ss -tln" in script:
-            return 'LISTEN 0 128 0.0.0.0:2333 0.0.0.0:*\nLISTEN 0 128 192.168.0.1:1146 0.0.0.0:* users:(("ttyd",pid=999,fd=5))\n'
-        if "grep '[t]tyd'" in script:
-            return "root 999 1 0 ttyd --writable --port 1146 --interface br0 /data/adb/ufi-ttyd-login.sh\n"
+            return 'LISTEN 0 128 0.0.0.0:2333 0.0.0.0:* users:(("app",pid=42,fd=5))\nLISTEN 0 128 192.168.0.1:1146 0.0.0.0:* users:(("ttyd",pid=999,fd=5))\n'
+        if "ps -ef" in script:
+            return "u0_a123 42 1 0 com.minikano.f50_sms\nroot 999 1 0 ttyd --writable --port 1146 --interface br0 /data/adb/ufi-ttyd-login.sh\n"
         return ""
 
     with (
@@ -511,7 +511,7 @@ def test_openwrt_provisioning_hardening_guards(synthetic_env: dict[str, Path], t
         if "device-usb set-net" in cmd:
             return -1, "", ""  # simulated abrupt channel drop on live re-enumeration
         if "board_id=" in cmd:
-            return 0, "board_id=6\nusb_mode=ncm\nhost_hash=h1\n", ""
+            return 0, "board_id=6\nusb_get={\"net_current\":\"ncm\"}\nhost_hash=h1\n", ""
         return 0, "", ""
 
     with (
@@ -890,7 +890,7 @@ def test_kit_verify_and_static_guards(synthetic_env: dict[str, Path], tmp_path: 
         profile_id="1-android-ufi",
         host_routes={"usb_default_route_leak": True},
         openwrt={"reachable": False},
-        android={"reachable": True, "slot_suffix": "_a", "boot_completed": "1", "su_id": "0", "ports": "*:2333 127.0.0.1:1146"},
+        android={"reachable": True, "slot_suffix": "_a", "boot_completed": "1", "su_id": "0", "ports": "*:2333 127.0.0.1:1146", "ufi_services_verified": True},
     )
     assert ev_p1_leak["checks"]["host_route_isolation"]["status"] == "FAIL"
     assert ev_p1_leak["overall_status"] == "FAIL"
@@ -899,7 +899,7 @@ def test_kit_verify_and_static_guards(synthetic_env: dict[str, Path], tmp_path: 
         profile_id="1-android-ufi",
         host_routes={"usb_default_route_leak": False},
         openwrt={"reachable": False},
-        android={"reachable": True, "slot_suffix": "_a", "boot_completed": "1", "su_id": "0", "ports": "*:2333 127.0.0.1:1146"},
+        android={"reachable": True, "slot_suffix": "_a", "boot_completed": "1", "su_id": "0", "ports": "*:2333 127.0.0.1:1146", "ufi_services_verified": True},
     )
     assert ev_p1_clean["checks"]["host_route_isolation"]["status"] == "NOT_APPLICABLE"
     assert ev_p1_clean["overall_status"] == "PASS"
@@ -1424,7 +1424,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
             return (0, "6\n", "")
         if "ztecfg" in cmd or "persist" in cmd:
             return (0, "f" * 64 + "\n", "")  # wrong unit digest!
-        return (0, "usb_mode=ncm\nboard_id=6\n", "")
+        return (0, "usb_get={\"net_current\":\"ncm\"}\nboard_id=6\n", "")
 
     with (
         patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),

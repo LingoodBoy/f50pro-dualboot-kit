@@ -207,18 +207,24 @@ def test_a_finished_flash_settles_an_older_boot_flag_record(synthetic_env: dict[
         assert json.loads((out / name).read_text(encoding="utf-8")) == {"password": "kept"}, "the new system has a new key"
 
 
-def test_an_unsafe_boot_flag_is_refused_before_the_first_write(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+@pytest.mark.parametrize("other_bootable,reason", [
+    (True, "boot priority conflicts with suffix"),
+    (False, "missing bootable Android fallback"),
+])
+def test_an_unsafe_boot_flag_is_refused_before_the_first_write(
+    synthetic_env: dict[str, Path], tmp_path: Path, other_bootable: bool, reason: str,
+) -> None:
     """agy review 5 P2-5: with --allow-dirty-target it was refused only after every partition had been replaced."""
     out = tmp_path / "s" / "build"
     plan_path, _done = _flash(synthetic_env, out, PROFILE_2)
     dev = Device(synthetic_env["backup_dir"])
     misc, at = bytearray(dev.parts["misc"]), common.MISC_BC_OFFSET
-    # Exhaust both slots to reach the fallback check without selecting slot B.
-    for index in (12, 14):
-        misc[at + index] &= 0x0F
+    misc[at + 12] &= 0x0F  # slot a: no tries left and never marked successful
+    # Distinguish the earlier conflict guard from the fallback check when both slots are exhausted.
+    misc[at + 14] = 0x6E if other_bootable else 0x0E
     struct.pack_into("<I", misc, at + 28, zlib.crc32(bytes(misc[at : at + 28])))
     dev.parts["misc"] = bytes(misc)
-    with pytest.raises(RuntimeError, match="missing bootable Android fallback"):
+    with pytest.raises(RuntimeError, match=reason):
         _run_flash(plan_path, FlashSession(dev, out), allow_dirty_target=True)
     assert dev.writes == [] and _state(out, "flash-run", "flash_state.json")["device_mutated"] is False
 
