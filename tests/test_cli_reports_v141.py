@@ -110,6 +110,19 @@ def test_store_verification_recovers_without_replaying_settings(modular_device, 
     fresh.close.assert_called()
 
 
+@pytest.mark.parametrize("changed", [None, "boot", "slot"])
+def test_wifi_disconnect_after_success_without_updater_rechecks_device(modular_device, tmp_path, changed):
+    provision, events, _, fresh = modular_device
+    fresh.changed = changed
+    if changed:
+        with pytest.raises(RuntimeError, match="未能安全完成"):
+            provision(skip_openwrt_updater=True)
+        assert not (tmp_path / "openwrt_provision_report.json").exists()
+    else:
+        assert provision(skip_openwrt_updater=True)["openwrt_updater"]["skipped_by_flag"]
+    assert events == ["reload", "reconnect"]
+
+
 @pytest.mark.parametrize("skip", [False, True])
 def test_lost_wifi_reload_reply_requires_this_runs_receipt(modular_device, tmp_path, skip):
     provision, events, original, _ = modular_device
@@ -196,6 +209,24 @@ def test_inconclusive_bsp_probe_never_installs_legacy_overlays(modular_device, m
     assert not events
 
 
+def test_failed_reconfiguration_retires_the_old_success_until_next_success(modular_device, tmp_path):
+    provision, events, original, fresh = modular_device
+    report = tmp_path / "openwrt_provision_report.json"
+    provision()
+    saved = report.read_bytes()
+    events.clear()
+    original.missing_store = True
+    fresh.changed = "missing_store"
+    with pytest.raises(RuntimeError, match="store_status"):
+        provision()
+    assert not report.exists(), "auto --resume must not count the previous attempt as complete"
+    assert [p.read_bytes() for p in tmp_path.glob("openwrt_provision_report.replaced-*.json")] == [saved]
+    events.clear()
+    fresh.changed = None
+    provision()
+    assert json.loads(report.read_bytes())["openwrt_updater"]["store_verified"] is True
+
+
 def test_late_store_registration_is_reflected_in_final_report(modular_device):
     provision, _, original, _ = modular_device
     original.missing_store = True
@@ -227,14 +258,12 @@ def test_only_an_identified_pre_store_panel_can_skip_the_store(modular_device, p
         assert events[-2:] == ["restore", "cleanup"]
 
 
-@pytest.mark.parametrize("changed", ["prodnv", "vendor_boot_a"])
-def test_reconnect_rechecks_original_flash_plan_before_any_write(modular_device, monkeypatch, tmp_path, changed):
-    provision, events, _, fresh = modular_device
-    fresh.changed = changed
+@pytest.fixture
+def modular_plan(monkeypatch, tmp_path):
     monkeypatch.setattr(bb, "verify_backup_dir", lambda *a, **k: {"checks_passed": True})
     (tmp_path / "SHA256SUMS.txt").write_bytes(b"synthetic")
     partitions = {"prodnv": {"size_bytes": 4096, "sha256": "cd" * 32}}
-    plan = {
+    return {
         "profile": "3-dual-full", "android_slot": "a", "openwrt_slot": "b",
         "backup_dir": str(tmp_path), "backup_sha256sums_sha256": hashlib.sha256(b"synthetic").hexdigest(),
         "device_identity": {
@@ -242,8 +271,33 @@ def test_reconnect_rechecks_original_flash_plan_before_any_write(modular_device,
             "firmware_build": {"vendor_boot_a_size_bytes": 4096, "vendor_boot_a_sha256": "cd" * 32},
         },
     }
+
+
+def test_moved_plan_cannot_leave_an_unidentified_success_in_the_original_workspace(
+    modular_device, modular_plan, tmp_path,
+):
+    _, events, _, _ = modular_device
+    original = tmp_path / "original"
+    original.mkdir()
+    saved = original / "openwrt_provision_report.json"
+    saved.write_bytes(b"{}")
+    plan_path = tmp_path / "copied.json"
+    plan_path.write_text(json.dumps(dict(modular_plan, out_dir=str(original))), encoding="utf-8")
+    options = dict(profile_id="3-dual-full", isolate_host=False, reboot_after=False, plan_path=plan_path)
+    with pytest.raises(ValueError, match="--out-dir"):
+        po.provision_openwrt(**options)
+    assert not events and saved.read_bytes() == b"{}"
+    po.provision_openwrt(out_dir=original, **options)
+    assert json.loads(saved.read_bytes())["openwrt_updater"]["store_verified"] is True
+    assert [p.read_bytes() for p in original.glob("openwrt_provision_report.replaced-*.json")] == [b"{}"]
+
+
+@pytest.mark.parametrize("changed", ["prodnv", "vendor_boot_a"])
+def test_reconnect_rechecks_original_flash_plan_before_any_write(modular_device, modular_plan, changed):
+    provision, events, _, fresh = modular_device
+    fresh.changed = changed
     with pytest.raises(RuntimeError, match="mismatch"):
-        provision(plan)
+        provision(modular_plan)
     assert events == ["verify", "reload", "reconnect"]
     fresh.close.assert_called()
 
@@ -295,6 +349,24 @@ def test_mac_interactive_backup_can_trigger_reboot_without_password_in_argv(mac_
     assert "test-input-only" not in captured.err + captured.out
 
 
+@pytest.mark.parametrize("interactive", [False, True])
+def test_auto_first_backup_offers_the_same_reboot_options(mac_backup, monkeypatch, tmp_path, capsys, interactive):
+    _, reached, *_ = mac_backup
+    monkeypatch.setattr(kit, "fetch_and_extract", lambda **kw: {})
+    monkeypatch.setattr(bb, "resolve_tool", lambda *a, **kw: tmp_path / "fake")
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "macos")
+    args = ["auto", "--execute", "--confirm-mu3356", "--work-dir", str(tmp_path), "--profile", "2-dual-stock-openwrt"]
+    if interactive:
+        with pytest.raises(reached):
+            kit.main(args)
+        assert "test-input-only" not in capsys.readouterr().err
+    else:
+        monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+        with pytest.raises(TimeoutError, match="未提供原厂后台密码"):
+            kit.main([*args, "--secrets-stdin"])
+        assert capsys.readouterr().err.count("手动重启") == 1
+
+
 def test_backup_still_detects_adb_after_a_slow_boot(mac_backup, monkeypatch):
     args, reached, devices, download = mac_backup
     monkeypatch.setattr(sys, "stdin", io.StringIO())
@@ -334,6 +406,64 @@ def test_mac_backup_distinguishes_no_reboot_from_missing_usb_and_allows_retry(
     if case != "sent":
         assert diagnose_failure(str(err.value))["fix_action"] == "focus_webui_password"
     assert not list((tmp_path / "backup").iterdir())
+
+
+@pytest.mark.parametrize("failure", ["late_disconnect", "launch", "occupied"])
+def test_prelaunch_failure_only_removes_the_empty_log_from_this_attempt(
+    mac_backup, monkeypatch, tmp_path, failure,
+):
+    args, reached, devices, download = mac_backup
+    log = tmp_path / "backup" / "spd_dump_backup.log"
+    open_log = bb._open_tool_log
+    launch = bb.subprocess.Popen
+    if failure == "late_disconnect":
+        def dropped(*a, **kw):
+            fh = open_log(*a, **kw)
+            devices.clear()
+            return fh
+
+        monkeypatch.setattr(bb, "_open_tool_log", dropped)
+        expected = bb.UnsupportedDeviceModel
+    else:
+        def failed(*a, **kw):
+            if failure == "occupied":
+                log.write_bytes(b"existing log data")
+            raise OSError("mocked launch failure")
+
+        monkeypatch.setattr(bb.subprocess, "Popen", failed)
+        expected = OSError
+    with pytest.raises(expected):
+        kit.main(args)
+    devices[:] = [download]
+    monkeypatch.setattr(bb, "_open_tool_log", open_log)
+    monkeypatch.setattr(bb.subprocess, "Popen", launch)
+    if failure == "occupied":
+        with pytest.raises(FileExistsError):
+            kit.main(args)
+        assert log.read_bytes() == b"existing log data"
+    else:
+        assert not log.exists()
+        with pytest.raises(reached):
+            kit.main(args)
+
+
+@pytest.mark.parametrize("output", ["", "diagnostic output\n"])
+def test_prehandshake_exit_allows_retry_only_when_the_log_is_empty(
+    mac_backup, monkeypatch, tmp_path, output,
+):
+    args, reached, *_ = mac_backup
+    log = tmp_path / "backup" / "spd_dump_backup.log"
+    proc = MagicMock(stdout=io.StringIO(output), stdin=None)
+    proc.poll.return_value = proc.wait.return_value = 1
+    with monkeypatch.context() as m:
+        m.setattr(bb.subprocess, "Popen", lambda *a, **kw: proc)
+        with pytest.raises(RuntimeError, match="backup failed rc=1"):
+            kit.main(args)
+    if output:
+        assert output in log.read_text(encoding="utf-8")
+    else:
+        with pytest.raises(reached):
+            kit.main(args)
 
 
 def test_original_issue_25_points_to_reboot_instead_of_driver_installation():

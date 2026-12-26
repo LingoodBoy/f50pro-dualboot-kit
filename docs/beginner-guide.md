@@ -160,7 +160,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ```
 
 - **期间发生了什么**：脚本会调用原厂 WebUI 接口自动重启设备进入 `SPRD4:AutoD` 模式，并读取全部原厂分区到 `build\my-f50pro\backup\`，然后自动重启回原系统。
-- **未填写原厂后台密码时**，在隐藏输入提示处直接按回车。若程序提示手动重启，请先核实机身标签为 MU3356、系统可正常启动且只接着这一台设备，再从设备后台重启一次。保持 USB 连接，不要拔插或恢复出厂设置。
+- **v1.4.1 需要你在上面的隐藏输入提示中填写原厂后台密码才能通过后台自动重启**。跳过密码且没有其他重启通道时，v1.4.1 可能等到超时。含后续修复的源码版会在自动重启未触发时提示手动操作。看到提示后，请先核实机身标签为 MU3356、系统可正常启动且只接着这一台设备，再从设备后台重启一次。保持 USB 连接，不要拔插或恢复出厂设置。
 - **成功标志**：输出 JSON 显示 **`"checks_passed": true`**。
 - **⚠️ 重要动作**：备份完成后，把 `D:\f50pro-kit\f50pro-dualboot-kit\build\my-f50pro\backup` 整个文件夹**复制一份存到 D 盘其他位置或网盘**作为保底备份！
 
@@ -183,15 +183,15 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 - 也可以打开 `build\my-f50pro\build\flash_plan.json` 看一眼写入清单，确认被禁止分区（`FORBIDDEN_PARTITIONS`）写入数为 0。
 
 #### 步骤 A3：正式开始刷机与自动配网（加 `--execute`）
-**当前源码版和正式图形版已内置官方更新公钥**，方案 2 和 3 可直接使用。源码版如设置过空值，请在 PowerShell 执行 `Remove-Item Env:F50PRO_PATCH_PUBKEY_HEX -ErrorAction SilentlyContinue` 来恢复默认值。
-
-**仅使用旧版 v1.4.1 源码时**，请先对照正式发布包里的 `pubkey.usign` 核对公钥，再在当前 PowerShell 窗口设置：
+**按本教程下载的 v1.4.1 源码没有内置发布公钥**。使用方案 2 或 3 时，请先对照正式发布包里的 `pubkey.usign` 核对公钥，再在当前 PowerShell 窗口设置。下面的方法 B 也需要这一步。
 
 ```powershell
 $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058"
 ```
 
-旧版 macOS / Linux 使用 `export F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058`。使用 `sudo` 时要把变量传给运行 `kit.py` 的进程。不需要设备端在线更新时，可加 `--skip-openwrt-updater`。
+使用 v1.4.1 源码的 macOS / Linux 用户请运行 `export F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058`。需要管理员权限时，把命令开头换成 `sudo env F50PRO_PATCH_PUBKEY_HEX="$F50PRO_PATCH_PUBKEY_HEX" .venv/bin/python scripts/kit.py`，保留原有子命令和参数。如果选择 `--skip-openwrt-updater` 放弃设备端在线更新，就可以跳过公钥设置。
+
+正式图形版和含后续修复的源码版已内置公钥。仅在使用这类源码版且变量为空时，可用 `Remove-Item Env:F50PRO_PATCH_PUBKEY_HEX -ErrorAction SilentlyContinue` 恢复默认值。
 
 确认预览没问题后，执行正式刷入命令。**注意这里强烈建议加上 `--wifi-password` 和 `--generate-password`**，自己定好 OpenWrt 的 Wi-Fi 密码并随机生成安全的管理员 root 密码：
 
@@ -333,9 +333,10 @@ $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25
    - macOS 占用 USB 刷机口必须有管理员权限，所以 `backup`、`flash`、`auto --execute` 要**整条命令用 `sudo` 运行**（会提示输入 Mac 开机密码）。不要只加 `--spd-mode sudo`：那样读回的文件归 `root` 所有，后面会报 `Errno 13: Permission denied`。
    - Mac 读不到 USB 线那头的型号，请先看机身标签，**确认写的是 `MU3356`** 才能加 `--confirm-mu3356`；`MU3353` / `MU5353`（焕新版）一进刷机模式就变砖。例：
      ```bash
-     sudo .venv/bin/python scripts/kit.py backup --output-dir build/my-f50pro/backup --authorize-device-reboot --confirm-mu3356
+     mkdir -p build/my-device/backup
+     sudo -v && .venv/bin/python -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass('原厂后台密码: '))))" | sudo .venv/bin/python scripts/kit.py backup --output-dir build/my-device/backup --authorize-device-reboot --confirm-mu3356 --secrets-stdin
      ```
-   - 当前版本在交互式终端会单独提示输入设备后台密码。请先确认可访问接在 USB 上的这台设备的原厂后台。Mac 需要时可连它的原厂 Wi-Fi 来访问后台，仍须核对机身标签。后续计划和刷写见 [macOS 分步说明](multi-platform-host.md)。
+   - 先用普通账户创建上面的目录。确认可以登录 USB 所接设备的原厂后台，必要时连接它的原厂 Wi-Fi。完成 Mac 权限确认后，上面的命令会隐藏输入原厂后台密码。v1.4.1 不会主动询问密码，须保留管道和 `--secrets-stdin`。备份成功后按 [macOS 分步说明](multi-platform-host.md)继续生成计划，沿用 `--work-dir build/my-device`。
 
 3. **安卓手机 / 平板 OTG（Termux）**：
    - 请务必从 **F-Droid** 安装 `Termux` 和 `Termux:API`（勿用 Google Play 旧版）。
@@ -354,8 +355,8 @@ $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25
   - `build\my-f50pro\build\flash-run\flash_failure_report.json`
 - 方案 1 会改写当前安卓启动分区，方案 3 也可能正在补写安卓。发现未完成的分区时，保留本机备份、原工作目录和原方案，按核查结果补写并读回验证。只解锁不会修复分区。无法确认状态时请先导出脱敏诊断报告求助。
 - **只有在核查确认相关启动分区完整、下一启动目标安全后**，才可以开机继续未完成的配置。
-  - 图形版：再点一次「③ 开始正式刷入」，在「分区上次已经写好」的提示里选「是」。
-  - 命令行版：在原来的 `kit.py auto … --execute` 命令后面加 `--reuse-backup --resume`。
+  - **v1.4.1 请勿直接重跑正式刷入**。旧版 `auto --execute --reuse-backup --resume` 在计划或验收记录不匹配时可能重新刷写。保留原备份、计划和读回记录。确认已完成刷写和读回后，只按[第 6 步](../AGENT-FLASH.md#step-6-os-provisioning)继续尚未完成的配置。无法确认时请停止。
+  - 使用已修复续跑逻辑的版本时，只有确认分区已完整写入并通过校验，才可沿用原工作目录、原计划和原方案进行续跑。程序拒绝续跑时请保留现场，不要去掉 `--resume` 重试。
 - **提示「拒绝开始：上次刷机写到一半中断了」**：用原来的方案重新刷完，再换别的方案。没写完的系统在补写完整之前不能启动，解锁也不会让它变得能启动。
 
 #### 启动槽急救需要哪些文件？
@@ -377,7 +378,7 @@ $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25
    - **报错 `0x8b wrong mode`** 时先按 Q1 核查。只有确认没有未完成写入、启动槽完整且启动目标明确时，才可断电等待 5 秒，再直插主板后置 USB 口。
    - 隐藏输入时使用当前的原厂后台密码。
    - 如果电脑以前装过老版展锐串口驱动（`SPRD U2S Diag` 抢占了 `1782:4D00`），可用 **Zadig**（`Options -> List All Devices`）在刷机窗口将 `1782:4D00` 强行替换为 **WinUSB**；
-   - 若不知道原厂 WebUI 密码，请先接好唯一一台已核对标签的 MU3356。看到「等待原 USB 端口进入下载模式」时，保持连接并在设备上手动重启。全程不要换线、换端口或换设备。无法读取端口、出现多台候选设备或检测到换插时会停止。不同设备在同一个端口进入下载模式时可能呈现相同标识，端口检查不能替代核对机身标签。
+   - v1.4.1 不会提示手动重启。请按步骤 A1 确认原厂后台地址和密码后再备份。使用含后续修复的源码版时，「等待原 USB 端口进入下载模式」表示程序还在尝试自动重启。请等到明确提示「手动重启」后再操作，并确认只接着这一台能正常启动、标签为 MU3356 的设备。全程不要换线、换端口或换设备。
 
 ### Q2.5：升级过中兴官方 OTA，原厂安卓在 `_b` 槽怎么办？
 - `v1.1.5+` 会在离线解析备份 `misc+2048` BCAB 时**自动识别原厂安卓当前所在槽位（`_a` 或 `_b`）**：

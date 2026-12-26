@@ -37,6 +37,7 @@ from common import (
     compute_unit_identity_digest,
     derive_expected_rollback_bcab,
     detect_host_platform,
+    has_link_or_reparse_in_ancestry,
     is_link_or_reparse,
     opposite_slot,
     parse_boot_control,
@@ -2779,6 +2780,18 @@ def validate_openwrt_wifi_ssid(wifi_ssid: str | None) -> None:
         )
 
 
+def _retire_provision_report(folder: Path) -> None:
+    """Only a completed run may leave the success file used by auto --resume."""
+    report = folder / "openwrt_provision_report.json"
+    try:
+        report.lstat()
+    except FileNotFoundError:
+        return
+    if has_link_or_reparse_in_ancestry(report) or not report.is_file():
+        raise ValueError(f"Refusing linked or non-file OpenWrt report: {report}")
+    report.rename(folder / f"openwrt_provision_report.replaced-{time.time_ns()}.json")
+
+
 def provision_openwrt(
     *,
     profile_id: str,
@@ -2927,6 +2940,17 @@ def provision_openwrt(
         if sha256_file(bdir / "SHA256SUMS.txt") != exp_sums:
             raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
 
+    # The plan may be a copy. Never rename files solely on the strength of a
+    # path inside its JSON, or leave a separate auto workspace claiming success.
+    report_dirs = {out_dir} if out_dir is not None else set()
+    if plan_path is not None:
+        report_dirs.add(plan_path.parent)
+    if plan_obj and plan_obj.get("out_dir"):
+        original = Path(plan_obj["out_dir"])
+        if (all(original.resolve() != folder.resolve() for folder in report_dirs)
+                and (original / "openwrt_provision_report.json").is_file()):
+            raise ValueError("原计划目录仍有 OpenWrt 成功报告，请使用原计划文件或用 --out-dir 指定原目录。")
+
     host_key_dir = (
         out_dir
         or (cred_file.parent if cred_file is not None else None)
@@ -3021,6 +3045,11 @@ def provision_openwrt(
             requested_mode=usb_net_mode,
             persist_mode=usb_net_persist,
         )
+
+        # A standalone retry may direct output elsewhere or omit --out-dir altogether.
+        # Retire the old result after identity checks but before the first device write.
+        for folder in report_dirs:
+            _retire_provision_report(folder)
 
         # Commit permanent boot to OpenWrt ONLY AFTER per-unit identity, runtime A/B slot, and misc preimage/readback verification.
         _ssh_exec_fn = lambda c, t: ssh_run(ssh, c, check=False, timeout=t)[:2]
@@ -3146,27 +3175,27 @@ def provision_openwrt(
                     _merge_credentials(ct, wifi_rec, host=openwrt_host)
                     if not _read_credentials(ct.with_suffix(".pending.json")).get("password"):
                         ct.with_suffix(".pending.json").unlink(missing_ok=True)
-            if not skip_openwrt_updater:
-                def verify(session):
-                    if modular_info["is_modular"]:
+            while True:
+                try:
+                    if skip_openwrt_updater:
+                        # First channel after reload. Removing this one empty receipt is
+                        # idempotent, but a dead connection must not reach later writes.
+                        ssh_run(ssh, f"rmdir {marker}", check=False, timeout=5)
+                    elif modular_info["is_modular"]:
                         updater_res["store_verified"] = _verify_remote_modular_store_ubus(
-                            session, required=True, allow_legacy=not updater_res.get("store_verified"),
+                            ssh, required=True, allow_legacy=not updater_res.get("store_verified"),
                         )
                         if not updater_res["store_verified"]:
                             updater_res["store_skipped"] = "legacy_panel"
                     else:
-                        _verify_remote_openwrt_updater_ubus(session)
-
-                while True:
-                    try:
-                        verify(ssh)
-                        break
-                    except Exception as exc:
-                        if not _is_ssh_transport_drop(exc):
-                            raise
-                        rb_preserve = True
-                        reconnect_once()
-                        rb_preserve = False
+                        _verify_remote_openwrt_updater_ubus(ssh)
+                    break
+                except Exception as exc:
+                    if not _is_ssh_transport_drop(exc):
+                        raise
+                    rb_preserve = True
+                    reconnect_once()
+                    rb_preserve = False
         except BaseException as outer_exc:
             if rb_preserve:
                 if isinstance(outer_exc, Exception):
@@ -3194,7 +3223,7 @@ def provision_openwrt(
         finally:
             if not rb_preserve and updater_rb_ctx.get("stage_q"):
                 _remove_remote_stage(ssh, updater_rb_ctx["stage_q"])
-            elif not rb_preserve and outer_cmd_done:
+            elif not skip_openwrt_updater and not rb_preserve and outer_cmd_done:
                 try:
                     ssh_run(ssh, f"rmdir {marker}", check=False, timeout=5)
                 except Exception:

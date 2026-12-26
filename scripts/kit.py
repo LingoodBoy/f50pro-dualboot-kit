@@ -603,6 +603,23 @@ def _resumed_inside_android(
     )
 
 
+def _backup_webui_password(args: argparse.Namespace) -> str | None:
+    """Offer hidden input only for an authorized, interactive Mac backup."""
+    if (args.webui_password is not None or not getattr(args, "confirm_mu3356", False)
+            or args.secrets_stdin or sys.stdin is None or not sys.stdin.isatty()
+            or detect_host_platform() != "macos"):
+        return args.webui_password
+    import getpass
+    import warnings
+
+    # Never let getpass fall back to echoing the password on the terminal.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        return getpass.getpass(
+            "仅在已连接这台 MU3356 的原厂后台时输入后台密码以自动重启，其他情况按回车跳过："
+        )
+
+
 def run_auto(args: argparse.Namespace) -> dict[str, Any]:
     """Execute offline dry-run plan by default, or authorized live end-to-end provisioning when --execute is set."""
     if not args.execute:
@@ -760,7 +777,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             backup_dir,
             out_dir / "flash-run",
             tools_dir=tools_dir,
-            webui_password=args.webui_password,
+            webui_password=_backup_webui_password(args),
             webui_host=args.webui_host,
             openwrt_host=args.openwrt_host,
             auth_context=pre_auth_ctx,
@@ -1273,22 +1290,10 @@ def main(argv: list[str] | None = None) -> int:
             out = verify_backup_dir(odir, require_complete_table=True, require_existing_manifest=True)
         else:
             assert_preflight_ready(operation="backup", tools_dir=args.tools_dir)
-            if (args.authorize_device_reboot and args.confirm_mu3356 and args.webui_password is None
-                    and not args.secrets_stdin and detect_host_platform() == "macos"
-                    and sys.stdin is not None and sys.stdin.isatty()):
-                import getpass
-                import warnings
-
-                # Never let getpass fall back to echoing the password on the terminal.
-                with warnings.catch_warnings():
-                    warnings.simplefilter("error", getpass.GetPassWarning)
-                    args.webui_password = getpass.getpass(
-                        "仅在已连接这台 MU3356 的原厂后台时输入后台密码以自动重启，其他情况按回车跳过："
-                    )
             out = run_brom_backup(
                 odir,
                 tools_dir=args.tools_dir,
-                webui_password=args.webui_password,
+                webui_password=_backup_webui_password(args) if args.authorize_device_reboot else args.webui_password,
                 webui_host=args.webui_host,
                 openwrt_host=args.openwrt_host,
                 auth_context=_saved_openwrt_auth(args, odir.parent / "build"),

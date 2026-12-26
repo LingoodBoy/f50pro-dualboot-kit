@@ -21,9 +21,9 @@ This document defines the strict deterministic execution protocol for any AI cod
 - **`MU3353` (F50 Pro 焕新版) and `MU5353` (U30 Pro 焕新版) are never supported.** They use the Unisoc V610, do not run Android, and brick when `spd_dump` kicks them into download mode. Never start `spd_dump` next to one, never relax the model check, and never retry with other flashing tools.
 - If the kit stops with `the device model is unverified`, ask the human to read the model on the device label. The kit accepts only a model read over the USB cable from a device booted into Android; a model read over Wi-Fi or the LAN may belong to another device. The label is the only way on macOS and Termux, and when the device runs OpenWrt or Profile 3 Android, or is already in download mode. A changed WebUI address needs `--webui-host` (HTTP, not HTTPS). Pass `--confirm-mu3356` **only** after they confirm it says `MU3356`; never on your own judgement, and ask again for every command after a device may have been swapped.
 - If it stops with `more than one device it could catch`, have the human unplug every other ZTE / OpenWrt device. There is no flag to skip this.
-- This checkout pins the official Release `pubkey.usign` public key for OpenWrt provisioning. Older v1.4.1 source checkouts need `F50PRO_PATCH_PUBKEY_HEX` as documented in the README.
+- For profiles 2 and 3 with in-device updates enabled, the v1.4.1 tag used in Step 1 requires `F50PRO_PATCH_PUBKEY_HEX`. Verify the key against the Release `pubkey.usign` and follow [step A3](docs/beginner-guide.md) before flashing. Only source revisions with the later fix include the default key.
 - After a standalone `kit.py backup`, continue with `kit.py auto --reuse-backup` on the same `--work-dir`; `auto` without it refuses to back up into a non-empty directory.
-- If all partitions were written and verified but a later step failed, boot the device into OpenWrt (Profile 1: Android) and repeat the same `kit.py auto … --execute` with `--reuse-backup --resume`: it keeps the plan that was flashed and does not write the partitions again.
+- Keep the original backup, plan and readback records. On v1.4.1, `auto --execute --reuse-backup --resume` can fall back to flashing if the records do not match. Do not use it to retry configuration. Only after confirming the flash completed, the readback passed and the boot target is safe, continue with the authorized unfinished operation in Step 6 using the original plan. Stop if the evidence is incomplete.
 
 ## Step 1: Pinned Clone, Bootstrap (Per-Platform Selectable) & Strict Preflight
 
@@ -63,7 +63,7 @@ Expected assertions before proceeding:
 Ask the user for:
 - Which profile they want: `1-android-ufi`, `2-dual-stock-openwrt`, or `3-dual-full` (default recommendation: `3-dual-full`)
 - Whether to include clean offline OpenClash (`--openclash`)
-- Stock ZTE WebUI password (if automated reboot-into-BROM is desired; otherwise keep only the verified MU3356 connected and restart it in place at the host USB wait prompt. Never swap devices)
+- Have the user enter the stock WebUI password locally via the hidden prompt for automated reboot. The pinned v1.4.1 tag has no manual restart prompt. In a later version offering one, act only on the explicit manual restart instruction with a single verified, bootable MU3356 connected. Never swap devices.
 
 Run read-only BROM dump (on macOS or Linux without udev rules run the whole command under `sudo`; on rooted Android Termux add `--spd-mode su`; on non-root Termux add `--spd-mode termux-usb --usb-dev /dev/bus/usb/XXX/YYY` with target already in `1782:4d00` autodloader):
 
@@ -136,7 +136,7 @@ Confirm output reports `"status": "FLASH_AND_READBACK_VERIFIED"`. Every written 
 
 ### If Profile `2-dual-stock-openwrt` or `3-dual-full` (OpenWrt on `_{openwrt_slot}`):
 
-- For `provision-openwrt` and `auto` on Profiles 2 and 3, keep the built-in Ed25519 publisher key unless you maintain your own signing keys. Source users can override it with `F50PRO_PATCH_PUBKEY_HEX` (64 hex characters). An empty or malformed override stops installation.
+- To install the updater on the v1.4.1 source tag, pass the verified 64-hex `F50PRO_PATCH_PUBKEY_HEX` to the process running `provision-openwrt` or `auto --execute`. See the [README](README.md) for shell and `sudo` examples. Later revisions with the default key still reject empty or malformed overrides.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py provision-openwrt `

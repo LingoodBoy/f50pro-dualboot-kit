@@ -104,20 +104,20 @@ Linux 和 macOS 的方案 1、3 会把构建时指定的 ADB 公钥写入安卓�
    mkdir -p build/my-device/backup
 
    # 仅在物理 BROM 备份（--authorize-device-reboot）或实机 --execute 时整条命令用 sudo；机身标签写的是 MU3356 才能加 --confirm-mu3356：
-   sudo .venv/bin/python scripts/kit.py backup --output-dir build/my-device/backup --authorize-device-reboot --confirm-mu3356
+   sudo -v && .venv/bin/python -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass('原厂后台密码: '))))" | sudo .venv/bin/python scripts/kit.py backup --output-dir build/my-device/backup --authorize-device-reboot --confirm-mu3356 --secrets-stdin
 
    # 备份校验通过后，再以普通用户生成离线计划。
    .venv/bin/python scripts/kit.py plan --profile 3-dual-full --work-dir build/my-device --openclash
    ```
 4. **macOS 网络服务精准关联与隔离**：`host_network.py` 通过 `networksetup -listnetworkserviceorder` 严格分离 `Hardware Port`、`BSD Device` 与用户重命名的 `Network Service` 并结合 `system_profiler SPUSBDataType` 校验 VID/PID，仅隔离真实 F50 Pro USB 接口 (`management` 模式配置 `192.168.77.12` 空网关，`internet-exit` 模式可放行路由)，并在多设备或用户自定义配置下拒绝盲目覆盖。
 5. **macOS 实测注意事项（来自 #14 用户实机反馈）**：
-   - **备份时提示输入密码**。完成 Mac 的权限确认后，当前源码版会在交互式终端隐藏输入原厂后台密码。先确认可访问这台设备的后台，必要时连它的原厂 Wi-Fi。若设备正常启动且只有这一台 MU3356，按回车跳过后可等程序提示，再保持 USB 连接并通过后台手动重启。脚本调用可继续用 `--secrets-stdin`。
-   - **OpenWrt 配置时 SSH 断开**。热点重载后可能需要重新连接。先在工作目录的 `build/openwrt-credentials.pending.json` 中查找本次的 Wi-Fi 密码。设置确认后，密码会保存在 `build/openwrt-credentials.json` 中。不要公开这两个文件。
-   - 程序只重连一次，会核对 SSH 指纹、设备身份、槽位和本次启动标识。如果没有收到重载命令的返回结果，还要检查本次重载的完成记录。无法确认时会停止，请保留工作目录和设备当前状态，不要重新刷机。
-   - **扩展商店检查失败**。如果提示 `store_status` 不可用，请检查扩展盘是否挂载、扩展面板能否正常打开。只有核实为不带商店的旧面板时才会记录 `store_skipped: legacy_panel`。
+   - **上面下载的是 v1.4.1**。先确认可以登录 USB 所接设备的原厂后台，必要时连它的原厂 Wi-Fi。备份命令先用 `sudo -v` 确认 Mac 权限，再隐藏输入原厂后台密码，通过 `--secrets-stdin` 传入。v1.4.1 自身不会询问密码或提示手动重启。方案 2、3 配置 OpenWrt 前，请按[入门指南步骤 A3](beginner-guide.md)核对并设置发布公钥。
+   - **仅含后续修复的源码版**在 Mac 交互终端执行独立备份或一键流程首次备份时，未传入密码才会主动询问。若按回车跳过，等程序明确提示手动重启后，确认只有一台能正常启动的 MU3356，保持 USB 连接并通过后台重启一次。
+   - **后续修复版的 SSH 断线处理**。热点重载后可能需要重新连接。先查看工作目录的 `build/openwrt-credentials.pending.json`，设置确认后查看 `build/openwrt-credentials.json`。不要公开凭据。程序最多重连一次，核对 SSH 指纹、设备身份、槽位和启动标识。若重载回执丢失，还要核实完成记录。无法确认时请保留工作目录和设备状态，不要重新刷机。
+   - **后续修复版的扩展商店检查**。如果提示 `store_status` 不可用，请检查扩展盘是否挂载、扩展面板能否正常打开。只有核实为不带商店的旧面板时才会记录 `store_skipped: legacy_panel`。
    - **备份和刷写都要整条命令用 `sudo`**：只给 `spd_dump` 提权（`--spd-mode sudo`）时，读回校验文件 `*_rb.bin` 归 `root` 所有，普通用户的 Python 随后读取会报 `Errno 13: Permission denied`。请用 `sudo .venv/bin/python scripts/kit.py ...`，不要加 `--spd-mode sudo`。
    - **备份和刷机前要先读到型号**：工具启动 `spd_dump` 前必须通过 USB 线从原厂安卓后台读到型号是 `MU3356`（`MU3353` / `MU5353` 焕新版一进刷机模式就变砖）。原厂安卓的 USB 网卡是 RNDIS，Mac 没有这个驱动，只插 USB 线读不到，会停在 `the device model is unverified`（#23）。请看机身标签，确认是 `MU3356` 后加 `--confirm-mu3356` 重新运行。让 Mac 连上设备的 Wi-Fi 不能代替这一步：Wi-Fi 上的设备不一定就是 USB 线上的那一台。
-   - **首次连接 OpenWrt 的 USB 网络**：macOS 没有 RNDIS 驱动。如果 OpenWrt 首次启动后 USB 是 RNDIS，先连设备的 Wi-Fi，再在原来的 `kit.py auto … --execute` 命令后面加 `--reuse-backup --resume --usb-net-mode ncm --usb-net-persist` 接着完成设置，冷重启一次后即可用 USB 直连。
+   - **首次连接 OpenWrt 的 USB 网络**。Mac 无法通过 RNDIS 连接时，先连设备的 Wi-Fi。v1.4.1 的 `auto --execute --reuse-backup --resume` 在记录不匹配时可能重新刷写，请勿用它重试配置。先核实刷写和读回已全部通过、启动目标安全。若只剩 OpenWrt 配置，按[第 6 步](../AGENT-FLASH.md#step-6-os-provisioning)使用原计划单独运行 `provision-openwrt`，需要固定 NCM 时加 `--usb-net-mode ncm --usb-net-persist`。无法确认时请保留原工作目录并停止。
    - **数据线**：用 USB-A 扩展坞加 A-to-C 线比较稳定，可避开 C-to-C 线重新枚举时的协商延迟。
 
 ---

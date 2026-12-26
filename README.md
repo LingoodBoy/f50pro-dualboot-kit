@@ -118,6 +118,14 @@ This creates `.venv`, installs `paramiko`, `pyserial`, and `pytest`, downloads &
 
 ### 2. Strict Preflight, Read-Only Probe, Explicit Backup & Offline Plan Boundaries
 
+**OpenWrt updates on the v1.4.1 source tag**. For profiles 2 and 3, compare the key below with the Release `pubkey.usign` before using it. Set it in the same shell before step 5a, step 5b or `provision-openwrt`. If you omit in-device updates with `--skip-openwrt-updater`, you can skip this step.
+
+```bash
+export F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058
+```
+
+In PowerShell, use the assignment in [step A3](docs/beginner-guide.md). When a command needs `sudo`, use `sudo env F50PRO_PATCH_PUBKEY_HEX="$F50PRO_PATCH_PUBKEY_HEX" .venv/bin/python scripts/kit.py …` so only the specified key needs forwarding. See the [Mac backup instructions](docs/multi-platform-host.md) for password input and USB model checks. Source revisions with the later fix include this default key and reject empty or malformed overrides.
+
 ```bash
 # 1. Host tools + modules strict preflight (zero device contact; exits non-zero if missing)
 .venv/bin/python scripts/kit.py preflight --strict --operation backup
@@ -155,8 +163,6 @@ This creates `.venv`, installs `paramiko`, `pyserial`, and `pytest`, downloads &
 ```
 
 > Windows PowerShell: use `.\.venv\Scripts\python.exe` and end continued lines with a backtick `` ` `` instead of `\`.
->
-> **OpenWrt updates** use the official publisher key included in this checkout. For v1.4.1 source checkouts, set `F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058` after comparing it with the Release `pubkey.usign`. The current CLI still accepts an explicit publisher key. An empty or malformed override stops installation. Use `--skip-openwrt-updater` to omit in-device updates.
 >
 > **`the device model is unverified`:** the kit will not start `spd_dump` unless the stock WebUI reports `MU3356` over the USB cable, because MU3353 / MU5353 brick on entering download mode. It cannot be read when the device is off, already in download mode, running OpenWrt, or running Profile 3 Android (its USB network is off by default), nor from macOS (no RNDIS driver) or Termux. A model read over Wi-Fi, the LAN or HTTPS does not count, because it may belong to another device. If the WebUI address was changed, pass `--webui-host`. Otherwise read the model on the device label. Only if it says `MU3356`, rerun with `--confirm-mu3356`; every command needs its own confirmation.
 >

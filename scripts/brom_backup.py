@@ -1571,8 +1571,9 @@ def _usb_port_snapshot() -> list[_UsbTarget] | None:
 class _DownloadGate:
     """Do the long wait in Python, before the native tool can kick an arbitrary download port."""
 
-    def __init__(self, **trigger_args: Any):
+    def __init__(self, *, allow_manual_restart: bool = False, **trigger_args: Any):
         self.initial = _usb_port_snapshot()
+        self.allow_manual_restart = allow_manual_restart
         self.download: _UsbTarget | None = None
         self.disconnected = False
         self.trigger_args = trigger_args
@@ -1598,7 +1599,7 @@ class _DownloadGate:
             raise UnsupportedDeviceModel("等待下载期间 USB 端口或设备发生变化，已停止。请重新核对 MU3356。")
         return device
 
-    def wait(self, mode: str, wait_sec: int, reboot_timeout: float = 90.0, *, backup: bool = False) -> None:
+    def wait(self, mode: str, wait_sec: int, reboot_timeout: float = 90.0) -> None:
         # Non-root Termux passes a single authorized fd, with both kick and discovery disabled.
         self.fd_only = mode == "termux-usb"
         if self.fd_only:
@@ -1627,7 +1628,7 @@ class _DownloadGate:
                 else:
                     detail = "未确认自动重启。请检查这台设备的原厂后台能否登录，地址改过时请指定 --webui-host。"
                 raise TimeoutError("find port failed: 原 USB 端口未在规定时间内进入下载模式，未启动 spd_dump。" + detail)
-            if (backup and device and device[1] == 0x19D2 and not manual_prompted and not self.reboot_info
+            if (self.allow_manual_restart and device and device[1] == 0x19D2 and not manual_prompted and not self.reboot_info
                     and not self.trigger_args.get("webui_password") and now >= start + reboot_timeout):
                 # Keep the full automatic window for slow ADB starts. No blocking probes during manual restart.
                 manual_prompted = True
@@ -2303,6 +2304,9 @@ def _sanitize_operational_log_line(line: str) -> str:
     out = re.sub(r"([A-Za-z]:[/\\]+Users[/\\]+)[^/\\\"'<>:|?*\r\n]+(?=[/\\])", r"\1<USER>", out, flags=re.I)  # may hold spaces
     out = re.sub(r"([A-Za-z]:[/\\]+Users[/\\]+)[^/\\\s\"']+", r"\1<USER>", out, flags=re.I)
     out = re.sub(r"(/(?:Users|home)/)[^/\s\"']+", r"\1<USER>", out)
+    # JSON may escape even the field name. Decode labels only, never log decoded values.
+    out = re.sub(r'"((?:\\u[0-9a-fA-F]{4}|[\w-])+)"(?=\s*:)',
+                 lambda m: '"' + json.loads(m[0]).replace("-", "_") + '"', out) if "\\u" in out else out
     # An unquoted password can contain spaces and punctuation. Never consume the next diagnostic line.
     out = re.sub(
         r"((?<![A-Za-z0-9])(?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|密码|口令)[\"'”]?"
@@ -2349,6 +2353,23 @@ def _open_tool_log(path: Path, mode: str) -> Any:
         raise ValueError(f"Refusing linked log file: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     return path.open(mode, encoding="utf-8")
+
+
+def _discard_empty_backup_log(path: Path, handle: Any) -> None:
+    """Undo only our exclusive creation after a failure before handshake."""
+    try:
+        try:
+            opened = os.fstat(handle.fileno())
+        finally:
+            handle.close()  # Windows cannot unlink an open file.
+        if has_link_or_reparse_in_ancestry(path):
+            return
+        current = path.lstat()
+        if (current.st_nlink == 1 and current.st_size == 0 and opened.st_ino
+                and os.path.samestat(opened, current)):
+            path.unlink()
+    except OSError:
+        pass  # Preserve the launch error and leave uncertain files untouched.
 
 
 # FDL2 drops the link ~15-20 s after the last host command (pass8 2026-12-05); ping at >= 4 s idle.
@@ -2770,13 +2791,15 @@ def open_sprd4_session(
     log_path: Path | None = None,
     session_cls: type[SpdSession] = SpdSession,
     webui_trigger_fn: Callable[..., dict[str, Any]] | None = None,
+    allow_manual_restart: bool = False,
 ) -> tuple[SpdSession, dict[str, Any] | None]:
     """Connect interactive SPRD4 FDL2 session with multi-transport reboot and pre-handshake race retries."""
     reboot_info: dict[str, Any] | None = None
     last_exc: Exception | None = None
     gate = _DownloadGate(webui_password=webui_password, webui_host=webui_host,
                          openwrt_host=openwrt_host, auth_context=auth_context, adb_serial=adb_serial,
-                         tools_dir=tools_dir, webui_trigger_fn=webui_trigger_fn)
+                         tools_dir=tools_dir, webui_trigger_fn=webui_trigger_fn,
+                         allow_manual_restart=allow_manual_restart)
     for attempt in range(1, 5):
         cand = session_cls(
             spd_dump,
@@ -2877,6 +2900,7 @@ def run_brom_backup_session(
         cwd=output_dir,
         log_name="spd_dump_session.log",
         log_path=flash_run_dir / "spd_dump_session.log",
+        allow_manual_restart=not incomplete_before_backup,
     )
     try:
         sess.send_line(["skip_confirm", "1"])
@@ -2942,7 +2966,8 @@ def run_brom_backup(
         raise RuntimeError("上次写入没有完成，普通备份会自动重启。请先在原工作目录核查并补写完整。")
     gate = _DownloadGate(webui_password=webui_password, webui_host=webui_host,
                          openwrt_host=openwrt_host, auth_context=auth_context, adb_serial=adb_serial,
-                         tools_dir=tools_dir, webui_trigger_fn=trigger_zte_webui_reboot)
+                         tools_dir=tools_dir, webui_trigger_fn=trigger_zte_webui_reboot,
+                         allow_manual_restart=True)
     refuse_unsupported_model_before_spd_dump(webui_host)
     _ensure_clean_backup_dir(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2972,9 +2997,9 @@ def run_brom_backup(
         if attempt > 1:
             refuse_unsupported_model_before_spd_dump(webui_host, checked_before=True)
         # A wait or login failure must leave an empty backup directory usable on retry.
-        gate.wait(launch_meta.get("mode", "direct"), wait_sec, backup=True)
+        gate.wait(launch_meta.get("mode", "direct"), wait_sec)
         reboot_info = gate.reboot_info or reboot_info
-        log_fh = _open_tool_log(log_path, "w" if attempt == 1 else "a")
+        log_fh = _open_tool_log(log_path, "x" if attempt == 1 else "a")
         try:
             gate.check_download()
             proc = subprocess.Popen(
@@ -2990,10 +3015,14 @@ def run_brom_backup(
                 **win_no_window_kwargs(),
             )
         except BaseException:
-            log_fh.close()
+            if attempt == 1:
+                _discard_empty_backup_log(log_path, log_fh)
+            else:
+                log_fh.close()
             raise
 
         reader_thread = None
+        handshake_seen = False
         try:
             lines: queue.Queue[str | None] = queue.Queue()
             banner = f"\n--- pre-handshake retry attempt {attempt} ---\n" if attempt > 1 else None
@@ -3004,7 +3033,6 @@ def run_brom_backup(
                 daemon=True,
             )
             reader_thread.start()
-            handshake_seen = False
             deadline = time.monotonic() + wait_sec + 900
             tail = []
             while time.monotonic() < deadline:
@@ -3050,8 +3078,13 @@ def run_brom_backup(
                     proc.stdin.close()
             if reader_thread is not None and reader_thread.is_alive():
                 reader_thread.join(timeout=2)
-            log_fh.close()
-            if proc.poll() is None:
+            stopped = proc.poll() is not None
+            if (attempt == 1 and not handshake_seen and stopped
+                    and (reader_thread is None or not reader_thread.is_alive())):
+                _discard_empty_backup_log(log_path, log_fh)
+            else:
+                log_fh.close()
+            if not stopped:
                 raise RuntimeError("未确认备份进程已退出，请勿接入其他设备！ / spd_dump may still be running")
         if rc == 0:
             break
