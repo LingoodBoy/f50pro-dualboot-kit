@@ -981,6 +981,8 @@ def _validate_plan_safety_impl(plan: dict[str, Any], recorded_plan: tuple[Path, 
                 raise ValueError("OpenWrt trial boot requires backed-up boot control data")
             baseline = (bdir_p / "misc").read_bytes()
             stock = parse_boot_control(baseline)
+            if stock["slots"][android_slot]["verity_corrupted"]:
+                raise ValueError("Backed-up Android fallback is marked verity_corrupted")
             and_bootable = bool(
                 stock["slots"][android_slot]["successful"] or stock["slots"][android_slot]["tries_remaining"]
             )
@@ -1558,6 +1560,8 @@ def execute_flash(
         reconciling_committed_bcab = False
         any_write_attempted = False
         active_slot = str(plan.get("expected_live_misc_suffix") or f"_{android_slot}")[1:]
+        # A responsive diagnostic channel does not establish a safe boot target.
+        unsafe_boot_control = True
         failed_stage = "precheck_gpt"
 
         def _op_key(o: dict[str, Any]) -> tuple[str, str, int]:
@@ -1642,7 +1646,7 @@ def execute_flash(
                 return data, False, False
             bcab = parse_boot_control(before_full)
             fallback = (bcab.get("slots") or {}).get(android_slot) or {}
-            if bcab.get("suffix") not in (f"_{android_slot}", f"_{openwrt_slot}") or not (
+            if fallback.get("verity_corrupted") or bcab.get("suffix") not in (f"_{android_slot}", f"_{openwrt_slot}") or not (
                 fallback.get("successful") or fallback.get("tries_remaining")
             ):
                 raise RuntimeError(
@@ -1676,6 +1680,9 @@ def execute_flash(
             live_bcab_pre = parse_boot_control(live_misc_pre)
             active_slot = str(live_bcab_pre.get("suffix") or "")[1:]
             next_slot = preferred_slot(live_bcab_pre)
+            if live_bcab_pre["slots"][android_slot]["verity_corrupted"]:
+                raise RuntimeError(f"Android _{android_slot} is marked verity_corrupted. Refusing to rely on this slot.")
+            unsafe_boot_control = next_slot is None
             if next_slot and next_slot != active_slot:
                 active_slot = next_slot  # the failure path must protect the slot that would actually boot
                 # Expired OpenWrt trials fall back to Android and can be rearmed after full readback below.
@@ -2164,6 +2171,7 @@ def execute_flash(
             )
             safe_abort_reboot = bool(
                 not any_write_attempted
+                and not unsafe_boot_control
                 and not boots_half_written
                 and diag.get("responsive") is True
                 and diag.get("transport_lost") is False
@@ -2180,7 +2188,10 @@ def execute_flash(
                 diag["note"] = _abort_note(abort_reset_sent, earlier)
             else:
                 abort_reset_sent = False
-                if boots_half_written and not any_write_attempted:
+                if unsafe_boot_control and not any_write_attempted:
+                    diag["note"] = "未能确认安全的下次启动目标，未写入，也未发送重启命令。"
+                    print(f"[WARN] {diag['note']}", file=sys.stderr, flush=True)
+                elif boots_half_written and not any_write_attempted:
                     diag["note"] = (
                         f"这次没有写入，也没有让设备重启：它要启动的 _{active_slot} 槽上次没有写完整。"
                         "请先解决上面的错误，再用同一个方案重新刷完 / nothing written and not restarted: "
@@ -2607,6 +2618,7 @@ def execute_rollback_a(
 
         any_write_attempted = False
         rollback_boot_unsafe = bool(unfinished_partitions(out_dir / "flash-run"))
+        rollback_boot_confirmed = False
         failed_stage = "precheck_gpt"
         try:
             before_tbl = sess.table("before.xml")
@@ -2627,6 +2639,10 @@ def execute_rollback_a(
                 live_bcab = parse_boot_control(before_full)
             except ValueError as exc:  # damaged: like every other unexpected state, --allow-unexpected-misc replaces it
                 live_bcab = {"suffix": f"damaged: {exc}"}
+            else:
+                if live_bcab["slots"][android_slot]["verity_corrupted"]:
+                    raise RuntimeError(f"Cannot roll back to Android _{android_slot} marked verity_corrupted.")
+                rollback_boot_confirmed = preferred_slot(live_bcab) is not None
             live_slice = before_full[2048:2080]
             live_misc_state = "unexpected"
             if live_slice == rb_data:
@@ -2703,6 +2719,7 @@ def execute_rollback_a(
             # Before a successful rollback the next boot may still target the interrupted system.
             safe_abort_reboot = bool(
                 not any_write_attempted
+                and rollback_boot_confirmed
                 and not rollback_boot_unsafe
                 and diag.get("responsive") is True
                 and diag.get("transport_lost") is False

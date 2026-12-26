@@ -35,6 +35,7 @@ from common import (
     build_android_trial_bcab_with_openwrt_fallback,
     build_slot_bcab_block,
     compute_unit_identity_digest,
+    has_link_or_reparse_in_ancestry,
     is_interrupted_write,
     normalize_sha256,
     opposite_slot,
@@ -58,7 +59,7 @@ from provision_openwrt import (
     _probe_remote_identity_and_usb_mode,
     _read_remote_misc_state,
     _verify_misc_bcab_preimage,
-    _verify_post_reboot_slot,
+    _verify_openwrt_runtime_slot,
     connect_ssh,
     open_remote_fs,
     sftp_get_bytes,
@@ -160,7 +161,7 @@ def _adb(adb_exe: Path, args: list[str], *, serial: str | None = None, check: bo
         bool(args)
         and args[0] not in ("reboot", "get-state", "connect")
         and not re.search(r"/system/bin/sh /data/adb/switch-to-openwrt\.sh(?! --dry-run)", cmd_str)
-        and not re.search(r"(?:^|[;&|\s])reboot(?:\s|$)", cmd_str)
+        and not re.search(r"(?:^|[;&|\s])(?:/system/bin/)?reboot(?:\s|$)", cmd_str)
     )
     attempts = 8 if allow_transport_retry else 1
     last_res: subprocess.CompletedProcess[str] | None = None
@@ -482,6 +483,16 @@ echo "Android rollback timer is not armed" >&2
 exit 1"""
 
 
+def _require_return_timer_command(boot_id: str) -> str:
+    """The new boot must have armed rollback by itself, with neither override present."""
+    return f'[ "$(cat /proc/sys/kernel/random/boot_id)" = {shlex.quote(boot_id)} ] &&\n' + """
+    [ "$(getprop init.svc.f50pro_android_test_return)" = running ] &&
+    [ -f /dev/.f50pro-return-timer-armed ] &&
+    [ ! -e /data/local/tmp/f50pro-keep-android-test ] &&
+    [ ! -e /data/adb/f50pro-android-test-complete ] ||
+    { echo "Android rollback timer is not armed after cold reboot" >&2; exit 1; }"""
+
+
 def _guard_bcab_write(before: bytes, after_sha: str) -> str:
     """Check live misc in the writing shell, including every transport retry."""
     return (
@@ -588,21 +599,25 @@ def _read_android_misc_checked(
     adb_exe: Path, *, serial: str | None, android_slot: str, openwrt_slot: str, label: str, accept_permanent: bool
 ) -> dict[str, Any]:
     """Only accept the exact Android states permitted by the corresponding recovery script."""
+    pre = _android_read_misc_state(adb_exe, serial=serial)
+    _check_android_bcab(pre["bcab"], android_slot, openwrt_slot, label, accept_permanent=accept_permanent)
+    return pre
+
+
+def _check_android_bcab(bcab: bytes, android_slot: str, openwrt_slot: str, label: str, *, accept_permanent: bool) -> None:
     if openwrt_slot != opposite_slot(android_slot):
         raise ValueError("Invalid Android/OpenWrt slot pair")
-    pre = _android_read_misc_state(adb_exe, serial=serial)
     try:
-        pre_info = parse_boot_control(b"\x00" * 2048 + pre["bcab"])
+        pre_info = parse_boot_control(b"\x00" * 2048 + bcab)
     except ValueError as exc:
         raise RuntimeError(f"Corrupt live misc+2048 BCAB before {label}: {exc}") from exc
     ow_off = 12 if openwrt_slot == "a" else 14
-    if sha256_bytes(pre["bcab"]) not in android_return_hashes(android_slot, manual=accept_permanent):
+    if sha256_bytes(bcab) not in android_return_hashes(android_slot, manual=accept_permanent):
         raise RuntimeError(
             f"Unexpected live misc+2048 BCAB before {label} (suffix={pre_info.get('suffix')!r}, "
-            f"openwrt_byte=0x{pre['bcab'][ow_off]:02x}); expected Android _{android_slot} trial with OpenWrt "
+            f"openwrt_byte=0x{bcab[ow_off]:02x}); expected Android _{android_slot} trial with OpenWrt "
             f"_{openwrt_slot} fallback 0xFE."
         )
-    return pre
 
 
 def _detect_adb_serial(adb_exe: Path) -> str:
@@ -647,12 +662,17 @@ def _android_write_bcab_verified(
     remote_tmp = "/data/local/tmp/f50pro-bcab.bin"
     _adb(adb_exe, ["push", str(stage_file), remote_tmp], serial=serial)
     _record_android_stage(plan_obj, "ANDROID_BOOT_FLAG_WRITING", [], ["misc+2048"])
+    guard = _guard_bcab_write(pre["bcab"], new_sha)
+    if accept_permanent:
+        # A power loss after selecting the trial must never leave the old
+        # completion token in place. Recheck misc after the durability barrier.
+        guard += "rm -f /data/adb/f50pro-android-test-complete && sync || exit 4; " + guard
     _su(
         adb_exe,
         f'S={remote_tmp}; M=/dev/block/by-name/misc; '
         'saved=$(base64 < "$S") || exit 3; '
         f'[ "$saved" = "{base64.b64encode(new_bcab).decode("ascii")}" ] || exit 3; '
-        f'{_guard_bcab_write(pre["bcab"], new_sha)}'
+        f"{guard}"
         "printf '%s' \"$saved\" | base64 -d | "
         'dd of="$M" bs=1 seek=2048 count=32 conv=notrunc 2>/dev/null || exit 5; sync',
         serial=serial,
@@ -667,15 +687,18 @@ def _android_write_bcab_verified(
     return {"label": label, "bcab_sha256": new_sha, "preimage_bcab_hex": pre["bcab"].hex()}
 
 
-def _switch_to_openwrt(adb_exe: Path, *, serial: str | None, boot_id: str) -> None:
+def _switch_to_openwrt(
+    adb_exe: Path, *, serial: str | None, boot_id: str, retry_command: str | None = None,
+) -> None:
     """Run the switch script on Android and make sure that the device really went down.
 
     _adb never repeats this command, and the answer is lost when USB drops at the wrong moment. Waiting for OpenWrt
     would then end in a timeout that says nothing about the device still being in Android.
     """
+    command = retry_command or "/system/bin/sh /data/adb/switch-to-openwrt.sh"
     for _ in range(2):
         try:
-            said = _su(adb_exe, "/system/bin/sh /data/adb/switch-to-openwrt.sh", serial=serial, check=False)
+            said = _su(adb_exe, command, serial=serial, check=False)
         except RuntimeError:  # adb hung, as it can when the device goes down
             said = ""
         abort = next((ln.split("ABORT:", 1)[1].strip() for ln in said.splitlines() if "ABORT:" in ln), None)
@@ -1044,9 +1067,7 @@ def apply_slot_a_from_openwrt(
                 staged_remote.append((part, spec, remote_img))
 
             # Even when both images already match, the trial still changes the boot flag.
-            rc, running, _ = ssh_run(ssh, "cat /run/mu300/linux-slot", check=False, timeout=10)
-            if rc or running.strip() != openwrt_slot:
-                raise RuntimeError("无法确认当前运行的是计划中的 OpenWrt 槽，拒绝写入安卓。")
+            _verify_openwrt_runtime_slot(_probe_remote_identity_and_usb_mode(ssh, require_linux_slot=True), plan)
             if staged_remote:
                 # A power cut must not start the slot we are about to overwrite.
                 state = _verify_misc_bcab_preimage(
@@ -1116,6 +1137,51 @@ def _render_switch_script(android_slot: str, target: bytes, *, stock: bytes | No
             .replace("__SWITCH_HASHES__", "|".join(android_return_hashes(android_slot, manual=True, stock=stock)))
             .replace("__SWITCH_BASE64__", base64.b64encode(target).decode("ascii"))
             .replace("__SWITCH_SHA256__", sha256_bytes(target)))
+
+
+def _android_rollback_token(plan: dict[str, Any], android_slot: str) -> str:
+    stage = plan.get("android_a_stage")
+    if not isinstance(stage, dict):
+        return ""
+    key = str(stage.get("init_boot_part") or f"init_boot_{android_slot}")
+    image = stage.get(key) or stage.get("init_boot_a") or {}
+    return str(stage.get("rollback_token") or image.get("meta", {}).get("rollback_token") or "").strip()
+
+
+def _pending_return_command(
+    adb_exe: Path, *, serial: str, plan: dict[str, Any], plan_sha: str, live: bytes, android_slot: str,
+) -> tuple[str, str]:
+    """Resume a completed Android setup without admitting OpenWrt to the Android write allowlist."""
+    folder = Path(plan["out_dir"])
+    state = folder / "android_provision_state.json"
+    used = folder / ".rollback_token_disarmed"
+    token = _android_rollback_token(plan, android_slot)
+    other = opposite_slot(android_slot)
+    fail = "无法核实上次切回 OpenWrt 的进度，已停止，未改写启动选择。请核对原计划、完成记录和设备当前状态。"
+    if not token or any(not p.is_file() or has_link_or_reparse_in_ancestry(p) for p in (state, used)):
+        raise RuntimeError(fail)
+    record = read_json(state)
+    if (not isinstance(record, dict) or record.get("profile") != plan["profile"]
+            or record.get("plan_sha256") != plan_sha or record.get("status") != "ANDROID_RETURN_PENDING"
+            or record.get("openwrt_bcab_sha256") != sha256_bytes(live)
+            or token not in used.read_text(encoding="utf-8").splitlines()
+            or _known_good_openwrt_bcab(folder, other).read_bytes() != live):
+        raise RuntimeError(fail)
+    boot_id = _read_boot_id_with_adb_recovery(adb_exe, serial=serial, expected_slot=f"_{android_slot}")
+    if (not boot_id or boot_id != record.get("return_boot_id")
+            or _su(adb_exe, "cat /data/adb/f50pro-android-test-complete", serial=serial) != token):
+        raise RuntimeError(fail)
+    # Execute the verified template directly. An older installed script could
+    # ignore --reboot-only and perform another write if misc changed meanwhile.
+    done_sha = sha256_bytes((token + "\n").encode())
+    guard = (
+        f'[ "$(cat /proc/sys/kernel/random/boot_id)" = {shlex.quote(boot_id)} ] && '
+        'done_hash=$(sha256sum < /data/adb/f50pro-android-test-complete) && '
+        f'[ "${{done_hash%% *}}" = "{done_sha}" ] || '
+        '{ echo "ABORT: Android completion changed"; exit 1; }\n'
+        'set -- --reboot-only\n'
+    )
+    return boot_id, guard + _render_switch_script(android_slot, live)
 
 
 def _verify_approved_backup(plan: dict[str, Any]) -> None:
@@ -1283,6 +1349,7 @@ def provision_android(
 
     fallback_probe: Callable[[], str | None] | None = None
     trial_bcab: bytes | None = None
+    probe_pin = None
     if dual_boot:
         probe_pin = _resolve_saved_openwrt_pin(
             plan,
@@ -1318,25 +1385,54 @@ def provision_android(
         confirm_weak_identity=confirm_weak_identity,
         context_label="Android ADB",
     )
+    setup_state = out_dir / "android_provision_state.json"
+    setup = {"profile": profile_id, "plan_sha256": sha256_bytes(plan_raw), "device_mutated": True}
+
+    def return_and_verify(boot_id: str, retry_command: str | None = None) -> None:
+        _switch_to_openwrt(adb_exe, serial=serial, boot_id=boot_id, retry_command=retry_command)
+        time.sleep(10)
+        ret_wait_kw: dict[str, Any] = {
+            "passwords": ctx.candidate_passwords(),
+            "isolate_host": isolate_host,
+            "target_iface": target_iface,
+            "snapshot_path": snap_path,
+            "expected_plan": plan,
+            "confirm_weak_identity": confirm_weak_identity,
+        }
+        if probe_pin is not None:
+            ret_wait_kw["pinned_host_key"] = probe_pin
+        ssh_b = wait_for_openwrt_ssh(ctx.host, **ret_wait_kw)
+        try:
+            verify_openwrt_target_identity(ssh_b, plan, confirm_weak_identity=confirm_weak_identity)
+            _verify_openwrt_runtime_slot(_probe_remote_identity_and_usb_mode(ssh_b), plan)
+        finally:
+            ssh_b.close()
+
+    def completed(details: dict[str, Any]) -> dict[str, Any]:
+        result = {
+            "status": "ANDROID_PROVISIONED", "profile": profile_id, "auth_context": ctx.to_public_metadata(),
+            "resumed_after_slot_stage": resumed_stage, **details,
+        }
+        write_json(out_dir / "android_provision_report.json", result)
+        write_json(setup_state, {**setup, "status": "ANDROID_PROVISIONED"})
+        return result
+
     permanent_resume = False
     if resumed_stage is not None:
         # Both partitions were just compared with the plan: that settles an earlier interrupted record.
         _settle_android_slot_record(plan, sorted(resumed_stage["verified_partitions"]))
-        # Checked before anything is changed: without the completion marker every boot returns to OpenWrt after 480 s.
-        resumed_misc = _read_android_misc_checked(
-            adb_exe,
-            serial=serial,
-            android_slot=android_slot,
-            openwrt_slot=openwrt_slot,
-            label="Android provisioning",
-            accept_permanent=True,
-        )
+        live = _android_read_misc_state(adb_exe, serial=serial)["bcab"]
+        if return_to_openwrt and live[:4] == f"_{openwrt_slot}\0\0".encode():
+            boot_id, retry = _pending_return_command(
+                adb_exe, serial=serial, plan=plan, plan_sha=setup["plan_sha256"], live=live, android_slot=android_slot,
+            )
+            return_and_verify(boot_id, retry)
+            return completed({"returned_to_openwrt": True, "resumed_openwrt_return": True})
+        _check_android_bcab(live, android_slot, openwrt_slot, "Android provisioning", accept_permanent=True)
         # Old return scripts only test for BCAB magic. Never reactivate them on a
         # permanent Android boot, even if provisioning fails before the next trial.
-        permanent_resume = resumed_misc["bcab"][12 if openwrt_slot == "a" else 14] == 0x0F
+        permanent_resume = live[12 if openwrt_slot == "a" else 14] == 0x0F
     unit_id = (plan.get("device_identity") or {}).get("unit_identity_sha256")
-    setup_state = out_dir / "android_provision_state.json"
-    setup = {"profile": profile_id, "plan_sha256": sha256_bytes(plan_raw), "device_mutated": True}
     write_json(setup_state, {**setup, "status": "ANDROID_PROVISIONING"})
     if dual_boot:
         _known_good_openwrt_bcab(out_dir, openwrt_slot)
@@ -1348,7 +1444,8 @@ def provision_android(
             "'[ \"$(getprop sys.boot_completed)\" = 1 ] || rm -f \"$K\"' > \"$F\" && chmod 755 \"$F\"",
             serial=serial,
         )
-    # A permanent boot keeps its DONE marker until the trial is written and verified.
+    # Keep DONE through setup. Invalidate it inside the guarded trial write,
+    # and only reactivate the current boot's timer after verified readback.
     pause_marker_active = not permanent_resume
     switched_to_openwrt = False
     try:
@@ -1440,7 +1537,8 @@ def provision_android(
                 with (Path(plan["backup_dir"]) / "misc").open("rb") as misc:
                     misc.seek(MISC_BC_OFFSET)
                     stock = misc.read(32)
-            sw_txt = _render_switch_script(android_slot, live_bc.read_bytes(), stock=stock)
+            return_target = live_bc.read_bytes()
+            sw_txt = _render_switch_script(android_slot, return_target, stock=stock)
             tmp_sw.write_text(sw_txt, encoding="utf-8", newline="\n")
             _install_on_device(
                 adb_exe,
@@ -1569,15 +1667,7 @@ def provision_android(
             )
 
         # Disarm the 480s failsafe rollback ONLY after verified cold-boot root + hardened services pass.
-        rollback_token = ""
-        stage_info = plan.get("android_a_stage")
-        if isinstance(stage_info, dict):
-            ib_key = str(stage_info.get("init_boot_part") or f"init_boot_{android_slot}")
-            rollback_token = str(
-                stage_info.get("rollback_token")
-                or (stage_info.get(ib_key) or stage_info.get("init_boot_a") or {}).get("meta", {}).get("rollback_token")
-                or ""
-            ).strip()
+        rollback_token = _android_rollback_token(plan, android_slot)
         if rollback_token:
             # Record disarmed token locally BEFORE writing the device marker so future rebuilds NEVER reuse a disarmed token.
             disarmed_p = out_dir / ".rollback_token_disarmed"
@@ -1588,45 +1678,23 @@ def provision_android(
             )
             existing_toks.add(rollback_token)
             disarmed_p.write_text("\n".join(sorted(existing_toks)) + "\n", encoding="utf-8")
-            _su(
-                adb_exe,
-                f"printf '%s\\n' {shlex.quote(rollback_token)} > /data/adb/f50pro-android-test-complete",
-                serial=serial,
-            )
+            mark_done = f"printf '%s\\n' {shlex.quote(rollback_token)} > /data/adb/f50pro-android-test-complete"
         else:
-            _su(adb_exe, "touch /data/adb/f50pro-android-test-complete", serial=serial)
+            mark_done = "touch /data/adb/f50pro-android-test-complete"
+        if dual_boot:
+            # Each transport retry must verify this boot and its own live timer.
+            mark_done = _require_return_timer_command(post_boot_id) + "\n" + mark_done
+        _su(adb_exe, mark_done, serial=serial)
 
         usb_cfg = _adb(adb_exe, ["shell", "getprop", "persist.sys.usb.config"], serial=serial)
         returned_to_openwrt = False
         if dual_boot and return_to_openwrt:
-            _switch_to_openwrt(adb_exe, serial=serial, boot_id=post_boot_id)
+            write_json(setup_state, {
+                **setup, "status": "ANDROID_RETURN_PENDING", "return_boot_id": post_boot_id,
+                "openwrt_bcab_sha256": sha256_bytes(return_target),
+            })
+            return_and_verify(post_boot_id)
             switched_to_openwrt = True
-            time.sleep(10)
-            ret_pin = _resolve_saved_openwrt_pin(
-                plan,
-                explicit_pin=(
-                    ssh_host_key_sha256
-                    or ((from_owrt_res or {}).get("ssh_host_key_sha256") if isinstance(from_owrt_res, dict) else None)
-                ),
-                auth_context=ctx,
-                credentials_file=cred_path,
-            )
-            ret_wait_kw: dict[str, Any] = {
-                "passwords": ctx.candidate_passwords(),
-                "isolate_host": isolate_host,
-                "target_iface": target_iface,
-                "snapshot_path": snap_path,
-                "expected_plan": plan,
-                "confirm_weak_identity": confirm_weak_identity,
-            }
-            if ret_pin is not None:
-                ret_wait_kw["pinned_host_key"] = ret_pin
-            ssh_b = wait_for_openwrt_ssh(ctx.host, **ret_wait_kw)
-            try:
-                verify_openwrt_target_identity(ssh_b, plan, confirm_weak_identity=confirm_weak_identity)
-                _verify_post_reboot_slot(_probe_remote_identity_and_usb_mode(ssh_b), plan)
-            finally:
-                ssh_b.close()
             returned_to_openwrt = True
         permanent_android_res: dict[str, Any] | None = None
         if dual_boot and not return_to_openwrt:
@@ -1642,24 +1710,17 @@ def provision_android(
                 plan_obj=plan,
             )
 
-        res = {
-            "status": "ANDROID_PROVISIONED",
-            "profile": profile_id,
+        return completed({
             "ufi_uid": ufi_uid,
             "ttyd_credentials_file": str(ttyd_cred_path),
             "hardened_ttyd_verified": hardened_ttyd_ok,
-            "auth_context": ctx.to_public_metadata(),
             "from_openwrt_flash": from_owrt_res,
-            "resumed_after_slot_stage": resumed_stage,
             "cold_reboot_ports_verified": ports_ok,
             "usb_config": usb_cfg,
             "returned_to_openwrt": returned_to_openwrt,
             "android_trial_rearm": trial_rearm_res,
             "android_permanent_bcab": permanent_android_res,
-        }
-        write_json(out_dir / "android_provision_report.json", res)
-        write_json(setup_state, {**setup, "status": "ANDROID_PROVISIONED"})
-        return res
+        })
     except BaseException:  # Ctrl+C too
         if pause_marker_active and not switched_to_openwrt:
             try:

@@ -186,8 +186,8 @@ class _OpenWrt:
     def run(self, _ssh: object, cmd: str, *, check: bool = True, timeout: float = 60.0) -> tuple[int, str, str]:
         out = ""
         self.commands.append(cmd)
-        if cmd == "cat /run/mu300/linux-slot":
-            return 0, "b", ""
+        if cmd.startswith("printf 'board_id="):
+            return 0, "linux_slot=b\ncmdline=androidboot.slot_suffix=_b", ""
         if "MISC_BCAB=" in cmd:
             if self.cut_at == "probe":
                 raise PowerCut
@@ -238,6 +238,7 @@ def test_a_half_written_android_slot_blocks_switching_to_it_until_it_is_finished
     ow, openwrt_misc = _OpenWrt(dev), dev.parts["misc"]
     monkeypatch.setattr(pa, "wait_for_openwrt_ssh", lambda *_a, **_k: MagicMock(_f50pro_host_key="cd" * 32))
     monkeypatch.setattr(pa, "ssh_run", ow.run)
+    monkeypatch.setattr("provision_openwrt.ssh_run", ow.run)
     monkeypatch.setattr(pa, "sftp_put_bytes", ow.put)
     monkeypatch.setattr(pa, "open_remote_fs", lambda _ssh: MagicMock())
     monkeypatch.setattr(pa, "_verify_openwrt_target_identity", lambda *_a, **_k: {"verified": True})

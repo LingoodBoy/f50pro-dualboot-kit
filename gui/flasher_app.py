@@ -1689,6 +1689,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self.webui_host_var.trace_add("write", self._on_webui_host_var_changed)
             self.webui_pw_var = tk.StringVar(value="")
             self.wifi_ssid_var = tk.StringVar(value="F50Pro-OpenWrt")
+            self._wifi_ssid_edited = False
+            self.wifi_ssid_var.trace_add("write", lambda *_: setattr(self, "_wifi_ssid_edited", True))
             self.auto_wifi_pw_var = tk.BooleanVar(value=True)
             self.wifi_pw_var = tk.StringVar(value="")
             self.gen_root_pw_var = tk.BooleanVar(value=True)
@@ -1762,6 +1764,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 "webui_host": webui_host,
                 "webui_pw": webui_pw,
                 "wifi_ssid": wifi_ssid,
+                "wifi_ssid_edited": self._wifi_ssid_edited,
                 "auto_wifi_pw": bool(self.auto_wifi_pw_var.get()),
                 "wifi_pw": wifi_pw,
                 "gen_root_pw": bool(self.gen_root_pw_var.get()),
@@ -4405,7 +4408,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if cfg["webui_pw"] != "":
                     secrets_payload["webui_password"] = cfg["webui_pw"]
                 if prof in ("2-dual-stock-openwrt", "3-dual-full"):
-                    args += ["--wifi-ssid", cfg["wifi_ssid"]]
+                    if not resume or cfg["wifi_ssid_edited"]:
+                        args += ["--wifi-ssid", cfg["wifi_ssid"]]
                     # The worker can reuse a pending key if the previous run stopped after configuring Wi-Fi.
                     if not cfg["auto_wifi_pw"]:
                         secrets_payload["wifi_password"] = cfg["wifi_pw"]

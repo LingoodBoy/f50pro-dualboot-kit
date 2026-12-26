@@ -1891,9 +1891,9 @@ def generate_strong_password(length: int = 16) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
-def _probe_remote_identity_and_usb_mode(ssh) -> dict[str, str]:
+def _probe_remote_identity_and_usb_mode(ssh, *, require_linux_slot: bool = False) -> dict[str, str]:
     """Read non-PII hardware board_id, hashed machine marker, live A/B slot markers, and active USB net mode over SSH."""
-    _, out, _ = ssh_run(
+    rc, out, _ = ssh_run(
         ssh,
         "printf 'board_id=%s\\ncmdline=%s\\nbootargs=%s\\nlinux_slot=%s\\nandroid_slot=%s\\nusb_get=%s\\nusb_mode=%s\\nhost_hash=%s\\n' "
         "\"$(cat /proc/driver/board_id 2>/dev/null || echo unknown)\" "
@@ -1912,11 +1912,16 @@ def _probe_remote_identity_and_usb_mode(ssh) -> dict[str, str]:
     usb_get_raw = ""
     raw_linux_slot = ""
     raw_android_slot = ""
+    seen_slot_fields: set[str] = set()
     for ln in out.splitlines():
         if "=" in ln:
             k, v = ln.split("=", 1)
             key = k.strip()
             val = v.strip()
+            if require_linux_slot and key in ("cmdline", "bootargs", "linux_slot", "android_slot"):
+                if key in seen_slot_fields or (key.endswith("_slot") and val and val.lower() not in ("a", "b")):
+                    raise RuntimeError(f"Cannot verify OpenWrt runtime slot: invalid or duplicate {key}.")
+                seen_slot_fields.add(key)
             if key == "cmdline":
                 cmdline = val
             elif key == "bootargs":
@@ -1929,6 +1934,8 @@ def _probe_remote_identity_and_usb_mode(ssh) -> dict[str, str]:
                 raw_android_slot = val.lower()
             elif key in res and val:
                 res[key] = val
+    if require_linux_slot and (rc != 0 or not raw_linux_slot):
+        raise RuntimeError("Cannot verify OpenWrt runtime slot: failed to read /run/mu300/linux-slot.")
     evidence_txt = f"{cmdline} {bootargs}"
     if res["board_id"] == "unknown" and evidence_txt.strip():
         m_bid = re.search(r"\bzteboot\.zte_boardid=(\d+)\b", evidence_txt)
@@ -1972,13 +1979,13 @@ def _probe_remote_identity_and_usb_mode(ssh) -> dict[str, str]:
     return res
 
 
-def _verify_post_reboot_slot(live: dict[str, str], plan: dict[str, Any]) -> None:
+def _verify_openwrt_runtime_slot(live: dict[str, str], plan: dict[str, Any]) -> None:
     """The same device and a new boot ID do not establish which slot started."""
     expected = str(plan.get("openwrt_slot") or "").strip().lower()
     observed = live.get("linux_slot") or "unknown"
     if live.get("slot_evidence_conflict") or expected not in ("a", "b") or observed != expected:
         raise RuntimeError(
-            f"Cannot verify OpenWrt runtime slot after reconnect: observed {observed!r}, expected {expected!r}."
+            f"Cannot verify OpenWrt runtime slot: observed {observed!r}, expected {expected!r}."
         )
 
 
@@ -2277,7 +2284,7 @@ def _apply_usb_net_mode_transition(
             verify_openwrt_target_identity(ssh2, expected_plan, confirm_weak_identity=confirm_weak_identity)
         post_identity = _probe_remote_identity_and_usb_mode(ssh2)
         if expected_plan is not None:
-            _verify_post_reboot_slot(post_identity, expected_plan)
+            _verify_openwrt_runtime_slot(post_identity, expected_plan)
     except BaseException:
         ssh2.close()
         raise
@@ -2304,6 +2311,7 @@ def _apply_usb_net_mode_transition(
 
     post_mode = (post_identity.get("usb_mode") or "unknown").strip().lower()
     intent["reconnected"] = True
+    intent["device_rebooted"] = bool(old_boot_id)
     intent["post_usb_mode"] = post_mode
     if post_mode != target_mode:
         intent["mode_mismatch"] = True
@@ -2631,6 +2639,8 @@ def _verify_misc_bcab_preimage(
     # Android trial (successful=0) with proven OpenWrt fallback (0xFE): OpenWrt itself is the bootable fallback.
     pre_is_android_trial = pre_bcab in android_trial_fallback_bcab_variants(android_slot, expected_ow_slot)
     pre_and = (pre_info.get("slots") or {}).get(android_slot) or {}
+    if pre_and.get("verity_corrupted"):
+        raise RuntimeError(f"Android fallback _{android_slot} marked verity_corrupted on {context_label}")
     rescued = _matches_openwrt_rescue(plan_obj, expected_ow_slot, pre_bcab)
     if not (pre_and.get("successful") or pre_and.get("tries_remaining")) and not pre_is_android_trial and not rescued:
         raise RuntimeError(
@@ -3362,7 +3372,7 @@ def provision_openwrt(
                 verify_openwrt_target_identity(ssh2, plan_obj, confirm_weak_identity=confirm_weak_identity)
             post_reboot_id = _probe_remote_identity_and_usb_mode(ssh2)
             if plan_obj is not None:
-                _verify_post_reboot_slot(post_reboot_id, plan_obj)
+                _verify_openwrt_runtime_slot(post_reboot_id, plan_obj)
             live_after = (post_reboot_id.get("usb_mode") or "").strip().lower()
             if live_after in ("ncm", "ecm", "rndis"):
                 final_live_usb_mode = live_after
@@ -3371,6 +3381,7 @@ def provision_openwrt(
 
     result = {
         "status": "OPENWRT_PROVISIONED",
+        "device_rebooted": bool(reboot_after or (transition_meta or {}).get("device_rebooted")),
         "plan_sha256": plan_sha256,
         "board_id": board_id,
         "device_identity_verified": device_identity_verified,

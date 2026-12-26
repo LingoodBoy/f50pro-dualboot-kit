@@ -79,6 +79,33 @@ def test_only_a_mix_of_planned_and_backed_up_sectors_counts_as_our_own_interrupt
     assert not is_interrupted_write(half, target[:-1], before) and not is_interrupted_write(half, target, b"")
 
 
+def test_rejected_flash_with_no_bootable_slot_must_not_reset(synthetic_env, tmp_path):
+    out = tmp_path / "s" / "build"
+    plan_path, _ = _flash(synthetic_env, out, PROFILE_3)
+    dev = Device(synthetic_env["backup_dir"])
+    session = FlashSession(dev, out)
+    damaged = bytearray(build_slot_bcab_block("a"))
+    damaged[13] = 1
+    struct.pack_into("<I", damaged, 28, zlib.crc32(damaged[:28]))
+    misc = dev.parts["misc"]
+    dev.parts["misc"] = misc[:2048] + bytes(damaged) + misc[2080:]
+    with pytest.raises(RuntimeError):
+        _run_flash(plan_path, session, allow_dirty_target=True)
+    assert not dev.writes and session.closed_reboot is False
+
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    (fresh / "misc").write_bytes(dev.parts["misc"])
+    assert kit._unsafe_to_restart(tmp_path / "empty", fresh)
+
+    preview = fi.execute_rollback_a(plan_path)
+    rb = FlashSession(dev, out)
+    with pytest.raises(RuntimeError, match="verity_corrupted"):
+        fi.execute_rollback_a(plan_path, execute=True, active_session=rb, allow_unexpected_misc=True,
+                              expected_plan_sha256=preview["plan_sha256"], expected_rollback_sha256=preview["rollback_sha256"])
+    assert not dev.writes and rb.closed_reboot is False
+
+
 def test_a_partition_cut_off_halfway_is_finished_by_the_next_run(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
     out = tmp_path / "s" / "build"
     plan_path, done = _flash(synthetic_env, out, PROFILE_3)
@@ -171,6 +198,7 @@ def android_stage(synthetic_env: dict[str, Path], tmp_path: Path, monkeypatch: p
     ow = _OpenWrt(dev)
     monkeypatch.setattr(pa, "wait_for_openwrt_ssh", lambda *_a, **_k: MagicMock(_f50pro_host_key="cd" * 32))
     monkeypatch.setattr(pa, "ssh_run", ow.run)
+    monkeypatch.setattr("provision_openwrt.ssh_run", ow.run)
     monkeypatch.setattr(pa, "sftp_put_bytes", ow.put)
     monkeypatch.setattr(pa, "sftp_get_bytes", lambda _fs, path: ow.tmp[path])
     monkeypatch.setattr(pa, "open_remote_fs", lambda _ssh: MagicMock())
@@ -418,6 +446,7 @@ def android_resume(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     ("--wifi-ssid", "F50Pro-OpenWrt"), ("--zonename", "Asia/Shanghai"), ("--timezone", "CST-8"),
     ("--openclash", "--stay-android"), ("--wifi-password", "changed-wifi"),
     ("--root-password", "changed-root", "--stay-android"),
+    ("--usb-net-mode", "rndis"), ("--usb-net-persist",),
 ])
 def test_android_resume_rejects_unapplied_openwrt_options(android_resume, options):
     with pytest.raises(ValueError, match="provision-openwrt") as exc:
@@ -425,6 +454,22 @@ def test_android_resume_rejects_unapplied_openwrt_options(android_resume, option
     assert options[0] in str(exc.value)
     for private in ("SavedNetwork", "saved-wifi", "saved-root", "changed-wifi", "changed-root"):
         assert private not in str(exc.value)
+
+
+def test_android_resume_requires_matching_usb_mode_and_requested_persistence(android_resume):
+    usb = {"final_usb_net_mode": "ncm", "permanent": False}
+    report = {"final_usb_net_mode": "ncm", "usb_net_plan": usb}
+    assert android_resume("--usb-net-mode", "ncm", **report) == {"slot": "_a"}
+    assert android_resume("--usb-net-mode", "preserve", **report) == {"slot": "_a"}
+    with pytest.raises(ValueError, match="--usb-net-mode"):
+        android_resume("--usb-net-mode", "rndis", **report)
+    with pytest.raises(ValueError, match="--usb-net-persist"):
+        android_resume("--usb-net-mode", "ncm", "--usb-net-persist", **report)
+    usb["permanent"] = True
+    assert android_resume("--usb-net-mode", "ncm", "--usb-net-persist", **report) == {"slot": "_a"}
+    report["final_usb_net_mode"] = "ecm"
+    with pytest.raises(ValueError, match="--usb-net-mode"):
+        android_resume("--usb-net-mode", "ncm", "--usb-net-persist", **report)
 
 
 def test_android_resume_allows_omitted_or_matching_settings(android_resume, monkeypatch):

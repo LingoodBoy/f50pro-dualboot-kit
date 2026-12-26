@@ -104,10 +104,11 @@ def test_p0_1_flash_failure_never_reboots_or_switches_slot(
     ):
         with pytest.raises(RuntimeError, match="Live GPT partition table differs"):
             execute_flash(out2 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
-    sess2.close.assert_called_once_with(reboot=True)
+    sess2.close.assert_called_once_with(reboot=False)
     sess2.cmd.assert_not_called()
     state2 = json.loads((out2 / "flash-run" / "flash_state.json").read_text(encoding="utf-8"))
-    assert state2["device_mutated"] is False and state2["safe_abort_reboot"] is True and state2["reset_sent"] is True and state2["failed_stage"] == "precheck_gpt"
+    assert state2["device_mutated"] is False and state2["safe_abort_reboot"] is False
+    assert state2["reset_sent"] is False and state2["failed_stage"] == "precheck_gpt"
 
     # Scenario 3: USB disconnect mid-write (LIBUSB_ERROR_NO_DEVICE) -> stops writes, skips diagnostic probe, no reset
     out3 = synthetic_env["out_dir"] / "p0_1_usb"
@@ -206,12 +207,12 @@ def test_p0_2_swapped_identical_model_device_rejected(
             execute_flash(out_a / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
 
     sess_b.cmd.assert_not_called()
-    sess_b.close.assert_called_once_with(reboot=True)
+    sess_b.close.assert_called_once_with(reboot=False)
     state = json.loads((out_a / "flash-run" / "flash_state.json").read_text(encoding="utf-8"))
     assert state["failed_stage"] == "precheck_identity"
     assert state["device_mutated"] is False
-    assert state["safe_abort_reboot"] is True
-    assert state["reset_sent"] is True
+    assert state["safe_abort_reboot"] is False
+    assert state["reset_sent"] is False
 
     # Same Device A hardware, but board_id or USB topology mismatch must ALSO abort before writes
     sess_a = MagicMock()

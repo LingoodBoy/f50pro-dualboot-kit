@@ -1287,6 +1287,7 @@ def parse_boot_control(misc_bytes: bytes) -> dict[str, Any]:
             "priority": info & 0x0F,
             "tries_remaining": (info >> 4) & 0x07,
             "successful": bool((info >> 7) & 0x01),
+            "verity_corrupted": bool(blk[idx + 1] & 1),
             "raw_byte": info,
         }
     return {
@@ -1300,7 +1301,7 @@ def parse_boot_control(misc_bytes: bytes) -> dict[str, Any]:
 
 
 def _is_bootable(slot: dict[str, Any]) -> bool:
-    return bool(slot["priority"] and (slot["successful"] or slot["tries_remaining"]))
+    return bool(not slot.get("verity_corrupted") and slot["priority"] and (slot["successful"] or slot["tries_remaining"]))
 
 
 def preferred_slot(misc_info: dict[str, Any]) -> str | None:
@@ -1317,8 +1318,7 @@ def validate_openwrt_bcab(block: bytes, slot: str) -> None:
     info = parse_boot_control(bytes(MISC_BC_OFFSET) + block)
     if info["version"] != 1 or info["nb_slot"] != 2:
         raise ValueError("Unsupported OpenWrt BCAB version or slot count")
-    if (info["suffix"] != f"_{slot}" or preferred_slot(info) != slot
-            or block[13 if slot == "a" else 15] & 1):
+    if info["suffix"] != f"_{slot}" or preferred_slot(info) != slot:
         raise ValueError(f"OpenWrt BCAB does not select a bootable _{slot} slot")
     if not info["slots"][slot]["successful"] and not _is_bootable(info["slots"][opposite_slot(slot)]):
         raise ValueError("OpenWrt trial BCAB lacks a bootable Android fallback")
@@ -1432,6 +1432,8 @@ def build_trial_bcab(current_blk: bytes, target_slot: str, tries: int = 3) -> by
     blk = bytearray(current_blk)
     blk[:4] = f"_{target_slot}".encode("ascii") + b"\x00\x00"
     active_off, fallback_off = (12, 14) if target_slot == "a" else (14, 12)
+    if blk[fallback_off + 1] & 1:
+        raise ValueError("OpenWrt trial cannot rely on an Android fallback marked verity_corrupted")
     blk[active_off] = 15 | (tries << 4)
     blk[active_off + 1] &= ~1
     fb_byte = blk[fallback_off]
@@ -1453,6 +1455,8 @@ def derive_expected_rollback_bcab(stock_bcab: bytes, android_slot: str) -> bytes
         info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + stock_bcab)
     except ValueError:
         return canonical
+    if info["slots"][android_slot]["verity_corrupted"]:
+        raise ValueError("Refusing Android rollback to a slot marked verity_corrupted")
     if info.get("suffix") == f"_{android_slot}" and preferred_slot(info) == android_slot:
         return stock_bcab
     return canonical

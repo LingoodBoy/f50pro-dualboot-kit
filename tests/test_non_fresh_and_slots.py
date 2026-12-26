@@ -1760,6 +1760,7 @@ def test_v125_prewrite_safe_reboot_and_8mib_boot_log_drift(
     # 3. kit.run_auto single-session build_profile failure before execute_flash -> brom_sess.close(reboot=True)
     ws_k = tmp_path / "v125_kit_ws"
     (ws_k / "backup").mkdir(parents=True)
+    (ws_k / "backup" / "misc").write_bytes(bytes(2048) + build_slot_bcab_block("a"))
     fake_brom_sess = MagicMock()
     auto_args = SimpleNamespace(
         execute=True,
@@ -2106,8 +2107,8 @@ def test_v1210_android_trial_bcab_layout_crc_and_variants() -> None:
             assert blk[ow_off] == 0xFE
             info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + blk)
             assert info["suffix"] == f"_{and_slot}"
-            assert info["slots"][and_slot] == {"priority": 15, "tries_remaining": tries, "successful": False, "raw_byte": 15 | (tries << 4)}
-            assert info["slots"][ow_slot] == {"priority": 14, "tries_remaining": 7, "successful": True, "raw_byte": 0xFE}
+            assert info["slots"][and_slot] == {"priority": 15, "tries_remaining": tries, "successful": False, "verity_corrupted": False, "raw_byte": 15 | (tries << 4)}
+            assert info["slots"][ow_slot] == {"priority": 14, "tries_remaining": 7, "successful": True, "verity_corrupted": False, "raw_byte": 0xFE}
         # Differs from the old permanent `mu300-next-boot android` layout (0xFF / 0x0F).
         assert build_android_trial_bcab_with_openwrt_fallback(and_slot, ow_slot) != build_slot_bcab_block(and_slot, trial=False)
         variants = android_trial_fallback_bcab_variants(and_slot, ow_slot)
@@ -2162,8 +2163,8 @@ def test_v1210_apply_slot_a_arms_trial_bcab_and_adb_wait_fails_fast_on_openwrt_f
 
     def _ssh(_client, cmd, *, check=True, timeout=60.0):
         cmds.append(cmd)
-        if cmd == "cat /run/mu300/linux-slot":
-            return 0, "b", ""
+        if cmd.startswith("printf 'board_id="):
+            return 0, "linux_slot=b", ""
         if "MISC_BCAB=" in cmd:
             return 0, _misc_probe_reply(misc_state), ""
         if "blockdev --getsize64" in cmd:
@@ -2193,6 +2194,7 @@ def test_v1210_apply_slot_a_arms_trial_bcab_and_adb_wait_fails_fast_on_openwrt_f
     with (
         patch("provision_android.wait_for_openwrt_ssh", return_value=ssh_mock),
         patch("provision_android.ssh_run", side_effect=_ssh),
+        patch("provision_openwrt.ssh_run", side_effect=_ssh),
         patch("provision_android.verify_target_identity_with_runner", return_value={"verified": True}),
         patch("provision_android.open_remote_fs", return_value=MagicMock()),
         patch("provision_android.sftp_put_bytes"),
@@ -2312,7 +2314,10 @@ def test_v1210_apply_slot_a_arms_trial_bcab_and_adb_wait_fails_fast_on_openwrt_f
         assert pa._make_openwrt_fallback_probe(pinned_ctx, plan, openwrt_slot="b", pinned_host_key="cd" * 32)() is None
 
 
-def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_commits_permanent(tmp_path: Path) -> None:
+@pytest.mark.parametrize("timer_stops_after_reboot", [False, True])
+def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_commits_permanent(
+    tmp_path: Path, timer_stops_after_reboot: bool,
+) -> None:
     """Profile 3 re-arms the identical trial BCAB before the cold reboot; --stay-android promotes to permanent BCAB."""
     import json
 
@@ -2361,6 +2366,8 @@ def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_
         return ""
 
     def _fake_su(_exe, scmd: str, **_k):
+        if timer_stops_after_reboot and "adb reboot" in events and "init.svc." in scmd:
+            raise RuntimeError("timer stopped on second boot")
         events.append("su " + scmd)
         if "MISC_BCAB=" in scmd:
             return f"MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\nMISC_HEAD={'1' * 64}\nMISC_BCAB={android_misc['bcab'].hex()}\nMISC_TAIL={'2' * 64}\n"
@@ -2393,6 +2400,13 @@ def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_
         patch("provision_android._su", side_effect=_fake_su),
         patch("provision_android.time.sleep"),
     ):
+        if timer_stops_after_reboot:
+            with pytest.raises(RuntimeError, match="timer stopped on second boot"):
+                pa.provision_android(plan_path=plan_p, tools_dir=tools, return_to_openwrt=False)
+            assert not any("> /data/adb/f50pro-android-test-complete" in e for e in events)
+            assert android_misc["bcab"] == trial_a
+            assert not (out / "android_provision_report.json").exists()
+            return
         res = pa.provision_android(plan_path=plan_p, tools_dir=tools, return_to_openwrt=False)
 
     assert res["status"] == "ANDROID_PROVISIONED" and res["returned_to_openwrt"] is False
@@ -2403,6 +2417,8 @@ def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_
     disarm_idx = next(i for i, e in enumerate(events) if "f50pro-android-test-complete" in e and "printf" in e)
     perm_idx = max(i for i, e in enumerate(events) if e.startswith("su ") and "f50pro-bcab.bin" in e and "seek=2048" in e)
     assert rearm_idx < keep_rm_idx < reboot_idx < disarm_idx < perm_idx
+    assert "init.svc.f50pro_android_test_return" in events[disarm_idx]
+    assert "/proc/sys/kernel/random/boot_id" in events[disarm_idx]
     assert res["android_trial_rearm"]["bcab_sha256"] == sha256_bytes(trial_a)
     assert res["android_permanent_bcab"]["bcab_sha256"] == sha256_bytes(build_slot_bcab_block("a", trial=False))
     assert android_misc["bcab"] == build_slot_bcab_block("a", trial=False)

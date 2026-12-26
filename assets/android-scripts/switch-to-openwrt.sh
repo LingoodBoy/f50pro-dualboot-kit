@@ -35,6 +35,10 @@ block_hash() {
   echo "${digest%% *}"
 }
 before=$(block_hash) || { log "ABORT: unreadable misc"; exit 1; }
+if [ "${1:-}" = "--reboot-only" ] && [ "$before" != "__SWITCH_SHA256__" ]; then
+  log "ABORT: OpenWrt boot selection changed before retry"
+  exit 1
+fi
 case "$before" in
   __SWITCH_SHA256__|__SWITCH_HASHES__) ;;
   *) log "ABORT: unexpected Android boot control"; exit 1 ;;

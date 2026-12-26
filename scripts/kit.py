@@ -558,11 +558,8 @@ def _finished_flash(run_dir: Path) -> dict[str, Any]:
     return {**rec, "resumed_from_verified_flash": True}
 
 
-def _would_start_half_written(out_dir: Path, backup_dir: Path) -> bool:
-    """Would the device boot a slot that an earlier write left incomplete? Judged from the backup that was just made."""
-    unfinished = unfinished_partitions(out_dir / "flash-run")
-    if not unfinished:
-        return False
+def _unsafe_to_restart(out_dir: Path, backup_dir: Path) -> bool:
+    """Use the fresh backup even when there is no previous write record."""
     try:
         misc = parse_boot_control((backup_dir / "misc").read_bytes())
         active = preferred_slot(misc)
@@ -570,6 +567,9 @@ def _would_start_half_written(out_dir: Path, backup_dir: Path) -> bool:
             return True
     except (OSError, ValueError):
         return True  # cannot tell: then the user decides when it is powered on again
+    unfinished = unfinished_partitions(out_dir / "flash-run")
+    if not unfinished:
+        return False
     os_name = "android" if active == recorded_android_slot(out_dir) else "openwrt"
     return bool(unfinished_in_slot(unfinished, active, os_name))
 
@@ -600,6 +600,16 @@ def _check_resumed_openwrt_settings(args: argparse.Namespace, report: dict[str, 
         requested = getattr(args, key, None)
         if requested is not None and requested != report.get(key):
             conflicts.append("--" + key.replace("_", "-"))
+    usb = report.get("usb_net_plan")
+    mode = getattr(args, "usb_net_mode", "auto")
+    final = report.get("final_usb_net_mode", report.get("usb_mode"))
+    if mode not in ("auto", "preserve") and final != mode:
+        conflicts.append("--usb-net-mode")
+    if getattr(args, "usb_net_persist", False) and (
+        not isinstance(usb, dict) or usb.get("permanent") is not True
+        or final not in ("ecm", "ncm", "rndis") or usb.get("final_usb_net_mode") != final
+    ):
+        conflicts.append("--usb-net-persist")
     if getattr(args, "openclash", False):
         installed = report.get("openclash")
         size = installed.get("core_bytes") if isinstance(installed, dict) else None
@@ -643,7 +653,14 @@ def _resumed_inside_android(
         or not (PROFILES[args.profile]["openwrt"] and PROFILES[args.profile]["android_root"])
     ):
         return None
+    legacy_resume = legacy is not None and legacy.init_boot is not None
+    retired = False
     try:
+        if legacy_resume and not done.exists():
+            # An interruption after returning to OpenWrt can occur after the
+            # old report was retired. Use it for defaults only, never to skip SSH.
+            done = max(out_dir.glob("openwrt_provision_report.replaced-*.json"), default=done)
+            retired = True
         if (not done.is_file() or has_link_or_reparse_in_ancestry(done)
                 or done.stat().st_mtime_ns < flashed.stat().st_mtime_ns):
             return None
@@ -655,11 +672,25 @@ def _resumed_inside_android(
     proof = report.get("device_identity_verified")
     unit = (plan.get("device_identity") or {}).get("unit_identity_sha256")
     digest = (steps.get("flash") or {}).get("plan_sha256")
-    unbound = legacy is not None and legacy.init_boot is not None and "plan_sha256" not in report
+    unbound = legacy_resume and "plan_sha256" not in report
     if (not digest or (not unbound and report.get("plan_sha256") != digest) or not unit
             or not isinstance(proof, dict) or proof.get("verified") is not True
             or proof.get("unit_identity_sha256") != unit):
         return None
+    if unbound or retired:
+        # These defaults remain valid after returning to OpenWrt. Do not
+        # forward passwords, paths or arbitrary report fields to the worker.
+        for key in ("wifi_ssid", "zonename", "timezone"):
+            if hasattr(args, key) or key not in report:
+                continue
+            value = report[key]
+            if not isinstance(value, str) or not value.strip() or not value.isprintable():
+                raise ValueError(f"旧版 OpenWrt 报告中的 {key} 无效，请显式指定 --{key.replace('_', '-')}")
+            if key == "wifi_ssid":
+                validate_openwrt_wifi_ssid(value)
+            setattr(args, key, value)
+        if retired:
+            return None
     evidence = _detect_completed_slot_stage(
         resolve_tool("adb", tools_dir), plan, serial=args.adb_serial, android_slot=str(plan.get("android_slot") or "a").lower(),
         legacy=legacy,
@@ -706,6 +737,8 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
 
     if PROFILES[args.profile]["openwrt"]:
         # Bad input must stop the run before the device is rebooted or written, not after flashing.
+        if getattr(args, "usb_net_persist", False) and getattr(args, "usb_net_mode", "auto") in ("auto", "preserve"):
+            raise ValueError("--usb-net-persist 需要显式指定 --usb-net-mode 为 ncm、ecm 或 rndis。")
         validate_openwrt_wifi_password(getattr(args, "wifi_password", None))
         validate_openwrt_wifi_ssid(getattr(args, "wifi_ssid", None))
     expected_image_sha256 = normalize_sha256(getattr(args, "expected_resume_init_boot_sha256", None))
@@ -915,26 +948,28 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                     raise
                 # execute_flash closes the session itself once it has used it; still open means it refused before.
                 restart = not getattr(brom_sess, "_closed", True)
-            if restart and _would_start_half_written(out_dir, backup_dir):
+            if restart and _unsafe_to_restart(out_dir, backup_dir):
                 restart = False
                 print(
-                    "[WARN] 没有让设备重启：它要启动的系统上次没有写完整。请先解决上面的错误，再用原来的方案重新刷完 / "
-                    "Not restarted: the system it would boot is still half written.",
+                    "[WARN] 未能确认下次启动目标有效且已写完整，未发送重启命令。请保持连接并先做只读核查。 / "
+                    "Not restarted: the next boot target is unknown, damaged or still half written.",
                     file=sys.stderr,
                     flush=True,
                 )
             brom_sess.close(reboot=restart)
             raise
 
-    steps["device_mutated"] = bool(steps["flash"].get("device_mutated", True))
-    reset_sent = bool(steps["flash"].get("reset_sent", True))
-    steps["device_rebooted"] = reset_sent
-    steps["device_mutations"].append("brom_flash_and_reset" if reset_sent else "brom_flash_without_confirmed_reset")
-    if not reset_sent and not steps["flash"].get("resumed_from_verified_flash"):
-        raise RuntimeError(
-            "Flash writes and readback succeeded, but BROM reset was not confirmed sent "
-            f"(close_warning={steps['flash'].get('close_warning')!r}); power-cycle/reset the device before provisioning."
-        )
+    # On resume the flash result is historical evidence only.
+    if steps["brom_session_mode"] != "resumed_after_verified_flash":
+        steps["device_mutated"] = bool(steps["flash"].get("device_mutated", True))
+        reset_sent = bool(steps["flash"].get("reset_sent", True))
+        steps["device_rebooted"] = reset_sent
+        steps["device_mutations"].append("brom_flash_and_reset" if reset_sent else "brom_flash_without_confirmed_reset")
+        if not reset_sent:
+            raise RuntimeError(
+                "Flash writes and readback succeeded, but BROM reset was not confirmed sent "
+                f"(close_warning={steps['flash'].get('close_warning')!r}); power-cycle/reset the device before provisioning."
+            )
 
     # Read again: writing a new root filesystem retires the SSH host key recorded for the old one.
     pre_auth_ctx = resolve_auth_context(
@@ -944,6 +979,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None) or _saved_host_key(hk_file),
     )
     profile = PROFILES[args.profile]
+    args = argparse.Namespace(**vars(args))  # Keep recovered defaults local to this run.
     in_android = _resumed_inside_android(args, steps, plan, out_dir, tools_dir, legacy=legacy)
 
     def setup_openwrt() -> None:
@@ -971,6 +1007,9 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             ssh_host_key_sha256=pre_auth_ctx.ssh_host_key_sha256,
         )
         steps["device_mutations"].append("provision_openwrt_ssh")
+        steps["device_mutated"] = True
+        if steps["provision_openwrt"].get("device_rebooted") is True:
+            steps["device_rebooted"] = True
         if not args.no_host_isolate:
             steps["host_network_mutated"] = True
 
@@ -1009,6 +1048,10 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             allow_dirty_target=bool(getattr(args, "allow_dirty_target", False)),
         )
         steps["device_mutations"].append("provision_android_adb")
+        steps["device_mutated"] = True
+        if (steps["provision_android"].get("cold_reboot_ports_verified") is True
+                or steps["provision_android"].get("returned_to_openwrt") is True):
+            steps["device_rebooted"] = True
         if not args.no_host_isolate:
             steps["host_network_mutated"] = True
         if defer_openwrt:

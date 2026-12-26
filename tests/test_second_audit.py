@@ -278,7 +278,9 @@ def test_the_lock_of_the_running_attempt_is_not_an_earlier_write(synthetic_env: 
     sess = Refuses(dev, out)
     with pytest.raises(RuntimeError, match="short read"):
         _run_flash(plan_path, sess)
-    assert sess.closed_reboot is True and dev.writes == [], "the untouched device goes back to Android"
+    report = json.loads((run / "flash_failure_report.json").read_text(encoding="utf-8"))
+    assert not report["boots_half_written"] and report["earlier_interruption"] is None
+    assert sess.closed_reboot is False and dev.writes == [], "no reset before identity and boot checks"
     assert lock.settle_failure() and unfinished_partitions(run) == set()
 
     # Closed while it was still waiting for the device: the Android slot is as it was.
@@ -1180,19 +1182,34 @@ def test_a_switch_that_did_not_happen_is_reported_at_once(monkeypatch: pytest.Mo
     switch("")
 
 
-def test_already_written_android_still_requires_the_planned_running_slot(android_stage, monkeypatch):
-    _out, _plan, _dev, ow, stage = android_stage
-    stage()
+@pytest.mark.parametrize("already_written", [False, True])
+@pytest.mark.parametrize("evidence", [
+    "linux_slot=a", "linux_slot=b\ncmdline=androidboot.slot_suffix=_a",
+    "linux_slot=b\nandroid_slot=b", "linux_slot=b\nbootargs=sprdboot.slot_suffix=_a", "",
+    "android_slot=a", "linux_slot=invalid\nandroid_slot=a", "cmdline=androidboot.slot_suffix=_b",
+    "linux_slot=a\nlinux_slot=b", "linux_slot=b\nandroid_slot=invalid", "error",
+])
+def test_android_stage_requires_consistent_running_slot(android_stage, monkeypatch, already_written, evidence):
+    _out, _plan, dev, ow, stage = android_stage
+    if already_written:
+        stage()
+    dev.writes.clear()
     ow.commands.clear()
 
     def wrong_slot(ssh, cmd, **kw):
+        if cmd.startswith("printf 'board_id="):
+            if evidence == "error":
+                return 1, "linux_slot=b", ""
+            return 0, evidence, ""
         if cmd == "cat /run/mu300/linux-slot":
-            return 0, "a", ""
+            return 0, evidence.partition("=")[2].split("\n")[0], ""
         return ow.run(ssh, cmd, **kw)
 
     monkeypatch.setattr(pa, "ssh_run", wrong_slot)
-    with pytest.raises(RuntimeError, match="OpenWrt 槽"):
+    monkeypatch.setattr("provision_openwrt.ssh_run", wrong_slot)
+    with pytest.raises(RuntimeError, match="OpenWrt 槽|OpenWrt runtime slot"):
         stage()
+    assert not dev.writes
     assert not any("seek=2048" in cmd or "default-boot" in cmd or cmd == "reboot" for cmd in ow.commands)
 
 

@@ -2015,8 +2015,8 @@ def test_apply_slot_a_allow_dirty_target_snapshots_before_write(
 
     def _run_allow(client, cmd, *, check=True, timeout=60.0):
         cmds_allow.append(cmd)
-        if cmd == "cat /run/mu300/linux-slot":
-            return 0, "b", ""
+        if cmd.startswith("printf 'board_id="):
+            return 0, "linux_slot=b", ""
         if "MISC_BCAB=" in cmd:
             bcab = Path(next(op["file"] for op in plan["operations"]
                              if op["op"] == "wof" and op["partition"] == "misc")).read_bytes()
@@ -2045,6 +2045,7 @@ def test_apply_slot_a_allow_dirty_target_snapshots_before_write(
     with (
         patch("provision_android.wait_for_openwrt_ssh", return_value=MagicMock()),
         patch("provision_android.ssh_run", side_effect=_run_allow),
+        patch("provision_openwrt.ssh_run", side_effect=_run_allow),
         patch("provision_android.open_remote_fs", return_value=MagicMock()),
         patch("provision_android.sftp_get_bytes", return_value=live_dirty_ib),
         patch("provision_android.sftp_put_bytes"),

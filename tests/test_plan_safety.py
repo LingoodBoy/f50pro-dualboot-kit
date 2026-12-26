@@ -680,7 +680,9 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
 
     rb_exp = Path(plan_rb["rollback_file"]).read_bytes()
     weird_bc = bytearray(build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=3))
-    weird_bc[13] = 99  # mismatched Android verity/priority field -> not compatible_openwrt_slot
+    # Exercise the snapshot override using unexpected reserved bits. A set
+    # verity_corrupted bit is a hard stop even with --allow-unexpected-misc.
+    weird_bc[13] = 0x62
     struct.pack_into("<I", weird_bc, 28, zlib.crc32(bytes(weird_bc[:28])) & 0xFFFFFFFF)
     weird_misc = bytearray((synthetic_env["backup_dir"] / "misc").read_bytes())
     weird_misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = bytes(weird_bc)
@@ -846,7 +848,7 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         )
     assert pa_res["status"] == "ANDROID_PROVISIONED" and pa_res["returned_to_openwrt"] is True
     assert val_calls["n"] >= 2
-    probe_return.assert_called_once()
+    assert probe_return.call_count == 2  # Before any slot write, and on return from Android.
     assert seen_pins == [hk_hex, hk_hex]
     assert seen_targets == ["a:b:3"]
     assert "trustos_a" in written_parts and "init_boot_a" in written_parts

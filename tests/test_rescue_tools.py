@@ -266,13 +266,13 @@ def test_classify_live_slots_factory_unit_empty_super_b_zero_writes(tmp_path: Pa
     rep_open = rt.classify_live_slots(work, active_session=sess_open, reset_after=False)
     assert rep_open["reset_sent"] is False and sess_open.closed_reboot is None
 
-    # Non-F50 Pro GPT layout is refused before any head read; session is reset back to its untouched OS.
+    # An unrecognized GPT does not establish a safe boot target.
     alien = _factory_device()
     del alien.table["prodnv"]
     sess_alien = FakeSess(alien)
     with pytest.raises(RuntimeError, match="not an F50 Pro"):
         rt.classify_live_slots(work, active_session=sess_alien)
-    assert alien.reads == [] and sess_alien.closed_reboot is True
+    assert alien.reads == [] and sess_alien.closed_reboot is False
 
 
 def test_classify_slot_rules_openwrt_rootfs_and_android_init_boot() -> None:
@@ -458,6 +458,35 @@ def test_execute_digest_and_argument_gates(tmp_path: Path) -> None:
 # ----------------------------------------------------------------------------------------------------------------------
 # Dual-boot unit and OpenWrt with empty Android
 # ----------------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("damaged,healthy", [("a", "b"), ("b", "a")])
+def test_rescue_never_offers_verity_corrupted_slot_as_target_or_fallback(tmp_path, damaged, healthy):
+    dev = _dual_boot_device()
+    block = bytearray(DUAL_BOOT_BCAB)
+    block[13 if damaged == "a" else 15] |= 1
+    struct.pack_into("<I", block, 28, zlib.crc32(block[:28]))
+    dev.images["misc"] = _misc(bytes(block))
+    work = tmp_path / "build"
+    prev, sess = _preview(dev, work)
+    assert [t["slot"] for t in prev["targets"]] == [healthy]
+    assert sess.closed_reboot is False
+    target_block = bytes.fromhex(prev["targets"][0]["bcab_hex"])
+    target = parse_boot_control(_misc(target_block))
+    assert target["slots"][healthy]["successful"]
+    assert target["slots"][damaged]["raw_byte"] == 0x0F
+    assert target["slots"][damaged]["verity_corrupted"]
+    assert "verity_corrupted" in prev["unbootable_slots"][0]["reason"]
+    with pytest.raises(ValueError):
+        _preview(dev, work, target=healthy, mode="trial")
+    with pytest.raises(ValueError):
+        _preview(dev, work, target=damaged, mode="permanent")
+    assert not dev.writes
+    _execute(dev, work, prev, target=healthy)
+    assert dev.writes == [("misc", 2048, target_block)]
+    repeated, _ = _preview(dev, work)
+    assert [t["slot"] for t in repeated["targets"]] == [healthy]
+    assert "verity_corrupted" in repeated["unbootable_slots"][0]["reason"]
+
+
 def test_dual_boot_preview_lists_all_targets_and_rescues_only_misc(tmp_path: Path) -> None:
     dev = _dual_boot_device()
     work = tmp_path / "build"
@@ -622,6 +651,7 @@ def test_corrupted_misc_crc_still_rescues_to_verified_slot(tmp_path: Path) -> No
     work = tmp_path / "build"
     prev, _ = _preview(dev, work)
     assert prev["misc"]["bcab_valid"] is False and "CRC32 mismatch" in prev["misc"]["bcab_error"]
+    assert prev["reset_blocked"] and not prev["reset_sent"]
     assert prev["preimage_bcab_hex"] == bytes(broken).hex() and prev["misc_info"] is None
     res, _ = _execute(dev, work, prev, target="a")
     assert res["status"] == "RESCUE_SLOT_VERIFIED" and res["live_misc_state"] == "exact_match"

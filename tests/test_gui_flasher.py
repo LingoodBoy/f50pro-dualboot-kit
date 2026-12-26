@@ -1405,11 +1405,11 @@ def test_issue1_symmetric_post_ota_android_b_openwrt_a_initramfs_build_rollback_
     )
     assert rb_res["status"] == "ROLLBACK_A_VERIFIED" and rb_res["reset_sent"] is True
 
-    # 7b. Controlled rollback ALSO succeeds after OpenWrt runtime-rearms canonical BCAB even when stock misc had distinct verity/reserved bytes
+    # 7b. A canonical OpenWrt re-arm permits rollback when stock reserved bytes differ.
     noncanon_bdir = tmp_path / "post_ota_noncanon_backup"
     shutil.copytree(b_active_dir, noncanon_bdir)
     noncanon_stock_bc = bytearray(bcab_b)
-    noncanon_stock_bc[15] = 0x01  # slot_b verity/flags byte differing from canonical 0x00 (keeps slot_b successful=True!)
+    noncanon_stock_bc[15] = 0x80  # Use a reserved bit. Bit zero would flag a damaged Android slot.
     noncanon_stock_bc[16] = 0x55  # non-zero stock reserved tail byte
     struct.pack_into("<I", noncanon_stock_bc, 28, zlib.crc32(bytes(noncanon_stock_bc[:28])) & 0xFFFFFFFF)
     nc_misc = bytearray((noncanon_bdir / "misc").read_bytes())
@@ -1423,13 +1423,13 @@ def test_issue1_symmetric_post_ota_android_b_openwrt_a_initramfs_build_rollback_
     (noncanon_bdir / "SHA256SUMS.txt").write_text("\n".join(nc_sums) + "\n", encoding="utf-8")
     out2_nc = tmp_path / "out_p2_noncanon"
     build_profile(backup_dir=noncanon_bdir, profile_id="2-dual-stock-openwrt", out_dir=out2_nc, tools_dir=tools_copy)
-    # Confirm initramfs retarget preserved non-canonical stock slot_b verity byte & reserved tail
+    # Preserve both reserved fields while retargeting the trial.
     nc_boot_a = (out2_nc / "stage3" / "boot_a.6.12.94.img").read_bytes()
     nc_ksz, nc_rsz = struct.unpack_from("<II", nc_boot_a, 8)
     nc_roff = 4096 + ((nc_ksz + 4095) // 4096) * 4096
     nc_entries = {e["name"]: e["data"] for e in parse_newc_cpio(decompress_lz4_legacy(nc_boot_a[nc_roff : nc_roff + nc_rsz]))}
     assert nc_entries["etc/misc-bc-slot-b.bin"] == bytes(noncanon_stock_bc)
-    assert nc_entries["etc/misc-bc-slot-a-trial.bin"][15] == 0x01 and nc_entries["etc/misc-bc-slot-a-trial.bin"][16] == 0x55
+    assert nc_entries["etc/misc-bc-slot-a-trial.bin"][15:17] == noncanon_stock_bc[15:17]
     plan2_nc_p = out2_nc / "flash_plan.json"
     dry_rb_nc = execute_rollback_a(plan2_nc_p, tools_dir=tools_copy, execute=False)
     # Canonical OpenWrt runtime-rearmed slot _a block (tries=4, successful=1, verity=0x00, zero reserved tail)

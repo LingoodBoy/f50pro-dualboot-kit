@@ -145,7 +145,7 @@ reboot() { echo reboot; }
 
 
 @pytest.mark.parametrize("slot", ["a", "b"])
-@pytest.mark.parametrize("bad", ["disabled", "lower", "invalid_version", "invalid_slot_count", "verity", "no_fallback"])
+@pytest.mark.parametrize("bad", ["disabled", "lower", "invalid_version", "invalid_slot_count", "verity", "no_fallback", "fallback_verity"])
 def test_return_target_must_actually_boot_openwrt(tmp_path, slot, bad):
     import zlib
     import build_images as bi
@@ -165,6 +165,9 @@ def test_return_target_must_actually_boot_openwrt(tmp_path, slot, bad):
         raw[9] = 1
     elif bad == "no_fallback":
         raw[target] = 0x1F
+    elif bad == "fallback_verity":
+        raw[target], raw[other] = 0x1F, 0x9E
+        raw[other + 1] |= 1
     else:
         raw[target + 1] |= 1
     data = bytes(raw[:28]) + zlib.crc32(raw[:28]).to_bytes(4, "little")
@@ -177,11 +180,25 @@ def test_return_target_must_actually_boot_openwrt(tmp_path, slot, bad):
         bi._render_return_script(android, "sample", data)
 
 
+@pytest.mark.parametrize("slot", ["a", "b"])
+def test_trial_cannot_be_built_from_corrupted_android_fallback(slot):
+    import zlib
+    from common import build_slot_bcab_block, build_trial_bcab, opposite_slot, parse_boot_control, preferred_slot
+
+    raw = bytearray(build_slot_bcab_block(opposite_slot(slot)))
+    raw[15 if slot == "a" else 13] |= 1
+    block = bytes(raw[:28]) + zlib.crc32(raw[:28]).to_bytes(4, "little")
+    assert preferred_slot(parse_boot_control(bytes(2048) + block)) is None
+    with pytest.raises(ValueError, match="verity"):
+        build_trial_bcab(block, slot)
+
+
 @pytest.mark.parametrize("android,other", [("a", "b"), ("b", "a")])
 @pytest.mark.parametrize("case", [
     "trial", "permanent", "dry", "short", "bad_target_crc", "replaced_target", "wrong_live",
     "bad_live_crc", "changed_live", "readback_failure", "write_failure", "unreadable_boot",
     "stock", "stock_decrement", "stock_success", "unapproved_stock", "sync_failure", "changed_source", "already_selected",
+    "retry_selected", "retry_changed",
 ])
 def test_manual_switch_regular_files(tmp_path, case, android, other):
     from common import build_android_trial_bcab_with_openwrt_fallback, build_slot_bcab_block, build_trial_bcab
@@ -191,7 +208,7 @@ def test_manual_switch_regular_files(tmp_path, case, android, other):
     if case == "permanent":
         live = build_slot_bcab_block(android)
     stock = None
-    if case == "already_selected":
+    if case in ("already_selected", "retry_selected"):
         live = expected
     if case in ("stock", "stock_decrement", "stock_success", "unapproved_stock"):
         import zlib
@@ -228,6 +245,8 @@ def test_manual_switch_regular_files(tmp_path, case, android, other):
     setup = "getprop() { echo _" + android + "; }\nsync() { :; }\n"
     if case == "dry":
         setup += "set -- --dry-run\n"
+    if case.startswith("retry_"):
+        setup += "set -- --reboot-only\n"
     if case == "sync_failure":
         setup += "sync() { return 1; }\n"
     if case == "changed_source":
@@ -236,10 +255,10 @@ def test_manual_switch_regular_files(tmp_path, case, android, other):
         setup += "sync() { printf X | dd of=./misc bs=1 seek=2048 conv=notrunc 2>/dev/null; }\n"
     if case == "readback_failure":
         setup += 'dd() { command dd "$@" || return 1; case " $* " in *" of=./misc "*) printf X | command dd of=./misc bs=1 seek=2048 conv=notrunc 2>/dev/null ;; esac; }\n'
-    if case in ("write_failure", "already_selected"):
+    if case in ("write_failure", "already_selected", "retry_selected"):
         setup += 'dd() { case " $* " in *" of=./misc "*) return 1 ;; esac; command dd "$@"; }\n'
     output = run_shell(tmp_path, setup + "(\n" + body + "\n) || echo stopped\n")
-    if case in ("trial", "permanent", "stock", "changed_source", "stock_decrement", "stock_success", "already_selected"):
+    if case in ("trial", "permanent", "stock", "changed_source", "stock_decrement", "stock_success", "already_selected", "retry_selected"):
         assert output[-1] == "mock-reboot"
         assert misc.read_bytes() == before[:2048] + expected + b"tail"
     elif case == "dry":
@@ -313,3 +332,64 @@ sleep() { :; }
     assert result == {"stopped": ["restart"], "running": []}.get(status, ["restart", "refused"])
     assert not done.exists() and (tmp_path / "f50pro-keep-android-test").exists()
     assert arm.exists() == (status in ("stopped", "running"))
+
+
+@pytest.mark.parametrize("case", ["power_loss", "sync_failed", "changed", "staging_error"])
+def test_permanent_rearm_invalidates_completion_before_trial_is_durable(tmp_path, monkeypatch, case):
+    import provision_android as pa
+    from common import build_android_trial_bcab_with_openwrt_fallback, build_slot_bcab_block
+
+    old = build_slot_bcab_block("a", trial=False)
+    trial = build_android_trial_bcab_with_openwrt_fallback("a", "b", tries=3)
+    misc = tmp_path / "misc"
+    misc.write_bytes(bytes(2048) + old + b"tail")
+    done = tmp_path / "f50pro-android-test-complete"
+    done.write_text("same-plan")
+    monkeypatch.setattr(pa, "_android_read_misc_state", lambda *a, **kw: {"bcab": old})
+    monkeypatch.setattr(pa, "_adb", lambda *a, **kw: "")
+
+    def interrupt(adb, cmd, **kwargs):
+        script = cmd.replace("/dev/block/by-name/misc", "./misc").replace("/data/local/tmp/", "./").replace("/data/adb/", "./")
+        if case == "staging_error":
+            (tmp_path / "f50pro-bcab.bin").write_bytes(old)
+        sync = {
+            "power_loss": 'if [ ! -f f50pro-android-test-complete ]; then echo cleared; fi',
+            "sync_failed": "return 1",
+            "changed": 'printf X | dd of=./misc bs=1 seek=2048 conv=notrunc 2>/dev/null',
+            "staging_error": ":",
+        }[case]
+        output = run_shell(tmp_path, "sync() { " + sync + "; }\n(\n" + script + "\n) || echo refused\n")
+        assert output == (["cleared", "cleared"] if case == "power_loss" else ["refused"])
+        raise InterruptedError
+
+    monkeypatch.setattr(pa, "_su", interrupt)
+    with pytest.raises(InterruptedError):
+        pa._android_write_bcab_verified(
+            tmp_path / "adb", trial, serial=None, stage_file=tmp_path / "f50pro-bcab.bin",
+            android_slot="a", openwrt_slot="b", label="rearm", plan_obj={"out_dir": str(tmp_path)},
+            accept_permanent=True,
+        )
+    expected = {"power_loss": trial, "changed": b"X" + old[1:]}.get(case, old)
+    assert misc.read_bytes() == bytes(2048) + expected + b"tail"
+    assert done.exists() == (case == "staging_error")
+
+
+@pytest.mark.parametrize("state", ["running", "stopped", "missing", "paused", "completed", "restarted"])
+def test_second_boot_requires_a_live_unpaused_timer(tmp_path, state):
+    import provision_android as pa
+
+    if state != "missing":
+        (tmp_path / ".f50pro-return-timer-armed").touch()
+    if state == "completed":
+        (tmp_path / "f50pro-android-test-complete").touch()
+    if state == "paused":
+        (tmp_path / "f50pro-keep-android-test").touch()
+    (tmp_path / "boot_id").write_text("other" if state == "restarted" else "second")
+    check = pa._require_return_timer_command("second").replace("/proc/sys/kernel/random/boot_id", "./boot_id")
+    assert "ctl.start" not in check
+    check = check.replace("/data/local/tmp/", "./").replace("/data/adb/", "./").replace("/dev/", "./")
+    service = "stopped" if state == "stopped" else "running"
+    script = 'getprop() { [ "$1" = init.svc.f50pro_android_test_return ] && echo ' + service + '; }\n'
+    result = run_shell(tmp_path, script + "(\n" + check + "\ntouch accepted\n) || echo refused\n")
+    assert result == ([] if state == "running" else ["refused"])
+    assert (tmp_path / "accepted").exists() == (state == "running")

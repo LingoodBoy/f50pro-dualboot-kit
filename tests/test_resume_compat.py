@@ -61,24 +61,63 @@ def test_old_preview_and_resume_keep_original_plan_and_receipts(monkeypatch, syn
         argv.extend(["--expected-resume-init-boot-sha256", digest])
     assert kit.main(argv) == 0
     assert done == (["android"] if profile == PROFILE_1 else ["openwrt", "android"])
+    current = read_json(session / "auto_execution_report.json")
+    assert current["flash"]["resumed_from_verified_flash"] is True
+    assert not any(op.startswith("brom_flash") for op in current["device_mutations"])
+    assert current["device_mutated"] is True and current["device_rebooted"] is False
     assert sha256_file(path) == sha and [p.read_bytes() for p in receipts] == before
     if profile == PROFILE_3:
         # In v1.4.1 the OpenWrt success report did not carry the plan hash.
         plan = read_json(path)
         proof = {"verified": True, "unit_identity_sha256": plan["device_identity"]["unit_identity_sha256"]}
-        write_json(out / "openwrt_provision_report.json", {"status": "OPENWRT_PROVISIONED", "device_identity_verified": proof})
+        settings = {"wifi_ssid": "SavedNetwork", "zonename": "Asia/Singapore", "timezone": "SGT-8"}
+        receipt = out / "openwrt_provision_report.json"
+        report = {"status": "OPENWRT_PROVISIONED", "device_identity_verified": proof, **settings}
+        write_json(receipt, report)
         stage = plan["android_a_stage"]
         adb, su = _fake_android({**stage, "init_boot_a": {**stage["init_boot_a"], "sha256": digest}})
         monkeypatch.setattr(pa, "_adb", adb)
         monkeypatch.setattr(pa, "_su", su)
         monkeypatch.setattr(kit, "resolve_tool", lambda *a: out / "adb")
         monkeypatch.setattr(kit, "provision_android", lambda **kw: done.append("android") or {"returned_to_openwrt": True})
+        applied = []
+
+        def configure(**kw):
+            done.append("openwrt")
+            applied.append({k: kw[k] for k in settings})
+            return {"status": "OPENWRT_PROVISIONED"}
+
+        monkeypatch.setattr(kit, "provision_openwrt", configure)
         done.clear()
         with pytest.raises(ValueError, match="provision-android"):
             kit.main([*argv, "--stay-android"])
         assert not done
         assert kit.main(argv) == 0
         assert done == ["android", "openwrt"]
+        assert applied == [settings]
+        assert read_json(session / "auto_execution_report.json")["device_rebooted"] is True
+        assert kit.main([*argv, "--wifi-ssid", "NewNetwork"]) == 0
+        assert applied[-1] == {**settings, "wifi_ssid": "NewNetwork"}
+        done.clear()
+        for mode in ("auto", "preserve"):
+            with pytest.raises(ValueError, match="--usb-net-persist"):
+                kit.main([*argv, "--usb-net-mode", mode, "--usb-net-persist"])
+        assert not done
+        with monkeypatch.context() as back:
+            back.setattr(kit, "_detect_completed_slot_stage", lambda *a, **kw: None)
+            assert kit.main(argv) == 0
+            assert applied[-1] == settings
+            assert done == ["openwrt", "android"]
+            done.clear()
+            receipt.rename(out / "openwrt_provision_report.replaced-12345.json")
+            assert kit.main(argv) == 0
+            assert applied[-1] == settings
+            assert done == ["openwrt", "android"]
+            done.clear()
+        write_json(receipt, {**report, "timezone": "bad\nvalue"})
+        with pytest.raises(ValueError, match="--timezone"):
+            kit.main(argv)
+        assert not done
     write_json(receipts[0], {**read_json(receipts[0]), "plan_sha256": "0" * 64})
     with pytest.raises(ValueError, match="cannot resume") as error:
         kit.main(argv)
@@ -88,6 +127,104 @@ def test_old_preview_and_resume_keep_original_plan_and_receipts(monkeypatch, syn
     with pytest.raises(ValueError, match="flash_state"):
         kit.main(argv[:argv.index("--resume")])
     assert sha256_file(path) == sha
+
+
+def test_resume_after_switch_selected_openwrt_but_sync_failed(monkeypatch, synthetic_env, tmp_path):
+    from unittest.mock import Mock
+    from common import build_android_trial_bcab_with_openwrt_fallback, build_slot_bcab_block, build_trial_bcab
+
+    out = tmp_path / "s" / "build"
+    path, _ = _flash(synthetic_env, out, PROFILE_3)
+    plan = read_json(path)
+    stage = plan["android_a_stage"]
+    good = build_trial_bcab(build_slot_bcab_block("a"), "b", tries=6)
+    (out / "known-good-b-bcab.bin").write_bytes(good)
+    live = {"bcab": build_android_trial_bcab_with_openwrt_fallback("a", "b")}
+    boot = {"id": "11111111-1111-4111-8111-111111111111"}
+    second = "22222222-2222-4222-8222-222222222222"
+    events = []
+    fake_adb, fake_su = _fake_android(stage)
+
+    def adb(exe, args, **kw):
+        if args == ["reboot"]:
+            boot["id"] = second
+        if "install" in args or "push" in args or "reboot" in args:
+            events.append(args[0])
+        if args[-1] == "/proc/sys/kernel/random/boot_id":
+            return boot["id"]
+        if "pm" in args:
+            return "package:com.minikano.f50_sms uid:10123"
+        return fake_adb(exe, args, **kw)
+
+    def su(exe, cmd, **kw):
+        if cmd == "/system/bin/sh /data/adb/switch-to-openwrt.sh":
+            live["bcab"] = good
+            return "ABORT: misc sync failed"
+        if "--reboot-only" in cmd:
+            events.append("retry")
+            return "misc+2048 verified OK; rebooting to OpenWrt _b"
+        if cmd == "cat /data/adb/f50pro-android-test-complete":
+            return boot.get("done", "")
+        if "> /data/adb/f50pro-android-test-complete" in cmd:
+            boot["done"] = stage["rollback_token"]
+        if "ss -tlnp" in cmd:
+            return ('LISTEN 0 1 127.0.0.1:2333 *:* users:(("ufi",pid=43,fd=4))\n'
+                    'LISTEN 0 1 127.0.0.1:1146 *:* users:(("ttyd",pid=44,fd=5))')
+        if "ps -ef" in cmd:
+            return ("u0 43 1 0 com.minikano.f50_sms\n"
+                    "root 44 1 0 ttyd --writable --port 1146 --interface lo /data/adb/ufi-ttyd-login.sh")
+        return fake_su(exe, cmd, **kw)
+
+    ssh = Mock()
+    monkeypatch.setattr(pa, "resolve_tool", lambda *_: tmp_path / "adb")
+    monkeypatch.setattr(pa, "_adb", adb)
+    monkeypatch.setattr(pa, "_su", su)
+    monkeypatch.setattr(pa, "_android_read_misc_state", lambda *a, **k: live)
+    monkeypatch.setattr(pa, "_android_write_bcab_verified", lambda *a, **k: events.append("write") or {})
+    monkeypatch.setattr(pa, "apply_slot_a_from_openwrt", lambda *a, **kw: pytest.fail("unexpected flash"))
+    monkeypatch.setattr(pa, "wait_for_adb_slot_a", lambda *a, **kw: "_a")
+    monkeypatch.setattr(pa, "verify_target_identity_with_runner", lambda *a, **kw: {})
+    monkeypatch.setattr(pa, "wait_for_openwrt_ssh", lambda *a, **kw: ssh)
+    monkeypatch.setattr(pa, "verify_openwrt_target_identity", lambda *a, **kw: events.append("unit"))
+    monkeypatch.setattr(pa, "_probe_remote_identity_and_usb_mode", lambda *_: {"linux_slot": "b"})
+    monkeypatch.setattr(pa.time, "sleep", lambda _: None)
+
+    def provision(**kw):
+        return pa.provision_android(plan_path=path, tools_dir=synthetic_env["tools_dir"], serial="S", **kw)
+
+    with pytest.raises(RuntimeError, match="misc sync failed"):
+        provision()
+    events.clear()
+    state = out / "android_provision_state.json"
+    record = read_json(state)
+    assert record["status"] == "ANDROID_RETURN_PENDING"
+    for key in ("plan_sha256", "openwrt_bcab_sha256", "return_boot_id"):
+        write_json(state, {**record, key: "incorrect"})
+        with pytest.raises(RuntimeError):
+            provision()
+    write_json(state, record)
+    with pytest.raises(RuntimeError):
+        provision(return_to_openwrt=False)
+    boot["done"] = "stale"
+    with pytest.raises(RuntimeError):
+        provision()
+    boot["done"] = stage["rollback_token"]
+    live["bcab"] = build_slot_bcab_block("b")
+    with pytest.raises(RuntimeError):
+        provision()
+    assert not events and read_json(state) == record
+    live["bcab"] = good
+    with monkeypatch.context() as wrong:
+        wrong.setattr(pa, "_probe_remote_identity_and_usb_mode", lambda *_: {"linux_slot": "a"})
+        with pytest.raises(RuntimeError):
+            provision()
+    assert events == ["retry", "unit"] and not (out / "android_provision_report.json").exists()
+    assert read_json(state) == record
+    events.clear()
+    result = provision()
+    assert result["returned_to_openwrt"] and result["resumed_openwrt_return"]
+    assert events == ["retry", "unit"] and ssh.close.call_count == 2
+    assert read_json(state)["status"] == "ANDROID_PROVISIONED"
 
 
 def test_linked_receipt_never_triggers_rebuild(monkeypatch, synthetic_env, tmp_path):
@@ -278,3 +415,4 @@ def test_window_gets_explicit_consent_for_supplement_only(monkeypatch, tmp_path,
     if approve:
         args = started[0]
         assert "--resume" in args and args[args.index("--expected-resume-init-boot-sha256") + 1] == "c" * 64
+        assert "--wifi-ssid" not in args

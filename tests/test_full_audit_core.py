@@ -213,7 +213,9 @@ def test_an_unsafe_boot_flag_is_refused_before_the_first_write(synthetic_env: di
     plan_path, _done = _flash(synthetic_env, out, PROFILE_2)
     dev = Device(synthetic_env["backup_dir"])
     misc, at = bytearray(dev.parts["misc"]), common.MISC_BC_OFFSET
-    misc[at + 12] &= 0x0F  # slot a: no tries left and never marked successful
+    # Exhaust both slots to reach the fallback check without selecting slot B.
+    for index in (12, 14):
+        misc[at + index] &= 0x0F
     struct.pack_into("<I", misc, at + 28, zlib.crc32(bytes(misc[at : at + 28])))
     dev.parts["misc"] = bytes(misc)
     with pytest.raises(RuntimeError, match="missing bootable Android fallback"):
@@ -554,9 +556,9 @@ def test_the_saved_password_is_used_to_reboot_a_set_up_openwrt(
     assert seen[0].password == "SetByTheKit1"
 
 
-@pytest.mark.parametrize("closed", [False, True])
-def test_a_flash_refused_before_it_began_lets_the_device_boot_again(
-    monkeypatch: pytest.MonkeyPatch, synthetic_env: dict[str, Path], tmp_path: Path, closed: bool
+@pytest.mark.parametrize("closed,has_misc", [(False, True), (True, True), (False, False)])
+def test_preflight_refusal_restarts_only_an_open_session_with_a_valid_boot_target(
+    monkeypatch: pytest.MonkeyPatch, synthetic_env: dict[str, Path], tmp_path: Path, closed: bool, has_misc: bool
 ) -> None:
     class Sess:
         _closed = closed
@@ -572,6 +574,10 @@ def test_a_flash_refused_before_it_began_lets_the_device_boot_again(
 
     Sess.rebooted = []
     _no_device(monkeypatch)
+    if has_misc:
+        backup = tmp_path / "s" / "backup"
+        backup.mkdir(parents=True)
+        (backup / "misc").write_bytes((synthetic_env["backup_dir"] / "misc").read_bytes())
     monkeypatch.setattr(kit, "run_brom_backup_session", lambda *_a, **_k: ({}, Sess()))
     monkeypatch.setattr(kit, "inspect_backup_dir", lambda *_a, **_k: {})
     plan = {"profile": PROFILE_2, "total_brom_write_bytes": 1}
@@ -579,7 +585,7 @@ def test_a_flash_refused_before_it_began_lets_the_device_boot_again(
     monkeypatch.setattr(kit, "execute_flash", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("Insufficient free disk space")))
     with pytest.raises(RuntimeError, match="Insufficient"):
         kit.main(["auto", "--profile", PROFILE_2, "--work-dir", str(tmp_path / "s"), "--tools-dir", str(synthetic_env["tools_dir"]), "--execute"])
-    assert Sess.rebooted == [not closed]
+    assert Sess.rebooted == [not closed and has_misc]
 
 
 def test_build_waits_for_a_running_flash(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -29,6 +29,7 @@ import re
 import secrets
 import shutil
 import struct
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,7 @@ from common import (
     opposite_slot,
     keep_unfinished_partitions,
     parse_boot_control,
+    preferred_slot,
     read_json,
     recorded_android_slot,
     refuse_unfinished_slot,
@@ -472,6 +474,13 @@ def _classify_with_session(
         )
         for s in ("a", "b")
     }
+    # Image headers cannot override a valid bootloader record of a failed
+    # integrity check. A CRC-invalid record carries no trustworthy slot bits.
+    if misc_info["bcab_valid"]:
+        for slot, rec in slots.items():
+            if misc_info["bcab"]["slots"][slot]["verity_corrupted"]:
+                rec.update(bootable=False, verity_corrupted=True, detected_role=f"{rec['os']}_verity_corrupted",
+                           reason=f"启动控制记录将 _{slot} 标记为损坏（verity_corrupted），不可作为启动或回退目标。")
     report: dict[str, Any] = {
         "schema": "f50pro-rescue-classify/v1",
         "device_mutated": False,
@@ -487,6 +496,12 @@ def _classify_with_session(
         "bootable_slots": [s for s in ("a", "b") if slots[s]["bootable"]],
     }
     return report, misc
+
+
+def _boot_control_allows_reset(report: dict[str, Any]) -> bool:
+    """Do not leave rescue mode via a corrupt selector or a known damaged slot."""
+    bcab = report["misc"]["bcab"]
+    return bool(bcab and preferred_slot(bcab) and not any(slot["verity_corrupted"] for slot in bcab["slots"].values()))
 
 
 def _incomplete_systems(build_dir: Path) -> set[str]:
@@ -562,15 +577,14 @@ def classify_live_slots(
 
     try:
         report, _misc = _classify_with_session(sess, work_dir)
-    except Exception as exc:
+    except Exception:
         if own_session or reset_after:
-            diag = _probe_failure_diag(sess, exc)
-            safe_reboot = bool(allow_reset and diag.get("responsive") is True and diag.get("transport_lost") is False)
-            _close_session(sess, reboot=safe_reboot)
+            _close_session(sess, reboot=False)
         raise
 
     reset_sent = False
     if reset_after:
+        allow_reset = allow_reset and _boot_control_allows_reset(report)
         reset_sent, close_err = _close_session(sess, reboot=allow_reset)
         if not allow_reset:
             report["reset_blocked"] = True
@@ -606,13 +620,13 @@ def compute_rescue_bcab(
     tgt = slots_info.get(target_slot) or {}
     opp_slot = opposite_slot(target_slot)
     opp = slots_info.get(opp_slot) or {}
-    if not tgt.get("bootable"):
+    if not tgt.get("bootable") or tgt.get("verity_corrupted"):
         raise ValueError(
             f"拒绝修复：槽位 _{target_slot} 不可启动（{tgt.get('reason') or '未通过启动完整性检测'}） / "
             f"Rescue refused: slot _{target_slot} is not bootable (os={tgt.get('os')!r})"
         )
     target_os = str(tgt.get("os"))
-    opp_bootable = bool(opp.get("bootable"))
+    opp_bootable = bool(opp.get("bootable")) and not opp.get("verity_corrupted")
     opp_os = str(opp.get("os"))
 
     if target_os == "android":
@@ -654,6 +668,14 @@ def compute_rescue_bcab(
             desc = f"切换到 _{target_slot} 的 OpenWrt（试启动 6 次），对面 _{opp_slot} 的有效原厂安卓作为兜底。"
     else:
         raise ValueError(f"Rescue refused: unsupported target os {target_os!r} on slot _{target_slot}")
+
+    if opp.get("verity_corrupted"):
+        # Selecting the healthy slot does not repair the other one. Retain
+        # the damage flag across a reboot and any subsequent rescue preview.
+        block = bytearray(bcab)
+        block[13 if opp_slot == "a" else 15] |= 1
+        struct.pack_into("<I", block, 28, zlib.crc32(block[:28]))
+        bcab = bytes(block)
 
     return bcab, {
         "slot": target_slot,
@@ -1074,7 +1096,7 @@ def _rescue_execute_phase(
             refuse_unfinished_slot(run_dir.parent, slot, str(rec.get("os")))
 
     backup_table, manifest_sha = _verified_rescue_backup(backup_dir, prev_identity, active_session)
-    allow_abort_reset = not _incomplete_systems(run_dir.parent)
+    allow_abort_reset = False
     earlier = unresolved_write(run_dir / "rescue_state.json")
     write_json(
         run_dir / "rescue_state.json",
@@ -1124,6 +1146,7 @@ def _rescue_execute_phase(
                 )
 
             failed_stage = "verify_target"
+            allow_abort_reset = _boot_control_allows_reset(live) and not _incomplete_systems(run_dir.parent)
             live_slot = live["slots"][target_slot]
             if not live_slot.get("bootable"):
                 raise RuntimeError(

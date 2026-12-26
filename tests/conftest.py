@@ -203,7 +203,7 @@ def make_synthetic_misc(active_slot: str = "_a", total_size: int = 0x100000) -> 
     blk[8], blk[9] = 1, 2  # version 1, two slots
     # Bytes 12 and 14 hold slots a and b: the active one priority 15 and successful, the other one lower or empty.
     if active_slot == "_a":
-        blk[12:14] = b"\xef\x6f"
+        blk[12], blk[14] = 0xEF, 0x6E
     else:
         blk[12], blk[14] = 0x6E, 0xEF
     struct.pack_into("<I", blk, 28, zlib.crc32(blk[:28]) & 0xFFFFFFFF)
