@@ -11,6 +11,7 @@ from common import read_json, sha256_bytes, sha256_file, write_json
 from test_full_audit import _gui
 from test_full_audit_core import _no_device
 from test_full_audit_writes import PROFILE_1, FlashSession, _run_flash, android_stage
+from test_interrupted_writes import PowerCut
 from test_rollback_old_plan import PROFILE_3, Device, _flash
 from test_review_v130 import _fake_android
 
@@ -137,6 +138,106 @@ def test_pending_old_stage_never_writes_an_obsolete_timer(monkeypatch, synthetic
     assert stage(expected_plan_sha256=sha)["init_boot_a"]["status"] == "already_written"
     dev.parts["init_boot_a"] = old_image.ljust(dev.table["init_boot_a"], b"\0")
     assert stage(expected_plan_sha256=sha)["init_boot_a"]["status"] == "already_written"
+
+
+def test_cut_during_timer_upgrade_can_resume_only_known_sectors(monkeypatch, synthetic_env, request):
+    with monkeypatch.context() as old:
+        old.setattr(build_images, "_render_return_script", _legacy_script)
+        out, _, dev, ow, stage = request.getfixturevalue("android_stage")
+        sha = _record(synthetic_env, out)
+        ow.cut_at = "init_boot_a"
+        with pytest.raises(PowerCut):
+            stage()
+    ow.cut_at = ""
+    path = out / "flash_plan.json"
+    digest = fi.execute_flash(path, execute=False)["resume_init_boot_sha256"]
+    approved = dict(expected_plan_sha256=sha, expected_resume_init_boot_sha256=digest)
+
+    # The second interruption leaves the new header, part of the old ramdisk and the stock tail.
+    write = dev.write
+
+    def cut_after_header(part, data):
+        assert part == "init_boot_a" and sha256_bytes(data) == digest
+        write(part, data[:4096])
+        raise PowerCut
+
+    with monkeypatch.context() as again:
+        again.setattr(dev, "write", cut_after_header)
+        with pytest.raises(PowerCut):
+            stage(**approved)
+    mixed = dev.parts["init_boot_a"]
+    dev.writes.clear()
+    with pytest.raises(ValueError, match="requires --expected-plan-sha256"):
+        stage(expected_resume_init_boot_sha256=digest)
+    with pytest.raises(ValueError, match="flash_plan.json mismatch"):
+        stage(**{**approved, "expected_plan_sha256": "0" * 64})
+    with pytest.raises(ValueError, match="expected-resume-init-boot-sha256"):
+        stage(expected_plan_sha256=sha)
+    with pytest.raises(ValueError, match="init_boot"):
+        stage(**{**approved, "expected_resume_init_boot_sha256": "0" * 64})
+    dev.parts["init_boot_a"] = mixed[:4096] + b"?" * 512 + mixed[4608:]
+    with pytest.raises(RuntimeError, match="stock SHA-256 mismatch"):
+        stage(**approved)
+    assert dev.writes == []
+
+    dev.parts["init_boot_a"] = mixed
+    result = stage(**approved)["init_boot_a"]
+    assert result["observed_preimage"] == "interrupted_write"
+    assert Path(result["pre_overwrite_snapshot"]["file"]).read_bytes() == mixed
+    assert dev.writes == ["init_boot_a"] and sha256_bytes(dev.parts["init_boot_a"]) == digest
+    assert sha256_file(path) == sha
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_v141_plan_resumes_across_0aa48ab_timer_upgrade(monkeypatch, synthetic_env, request, finished):
+    with monkeypatch.context() as old:
+        old.setattr(build_images, "_render_return_script", _legacy_script)
+        out, plan, dev, ow, stage = request.getfixturevalue("android_stage")
+        sha = _record(synthetic_env, out)
+    path = out / "flash_plan.json"
+    render = build_images._render_return_script
+
+    def previous(*args):
+        return render(*args).replace(b'[ "$(block_hash)" = "$before" ] || exit 1\n', b"")
+
+    # 0aa48ab wrote a supplement but kept the v1.4.1 plan and receipts unchanged.
+    with monkeypatch.context() as bridge:
+        bridge.setattr(build_images, "_render_return_script", previous)
+        previous_sha = fi.execute_flash(path, execute=False)["resume_init_boot_sha256"]
+        ow.cut_at = "misc+2048" if finished else "init_boot_a"
+        with pytest.raises(PowerCut):
+            stage(expected_plan_sha256=sha, expected_resume_init_boot_sha256=previous_sha)
+    ow.cut_at = ""
+    live = dev.parts["init_boot_a"]
+    assert (sha256_bytes(live) == previous_sha) is finished
+    dev.writes.clear()
+    current = fi.validate_plan_safety(plan, recorded_plan=(path, sha))
+    assert current.digest and current.digest != previous_sha
+    if finished:
+        result = stage(expected_plan_sha256=sha)["init_boot_a"]
+        assert result == {"status": "already_written", "sha256": previous_sha}
+        assert dev.writes == []
+        spec = plan["android_a_stage"]
+        adb, su = _fake_android({**spec, "init_boot_a": {**spec["init_boot_a"], "sha256": previous_sha}})
+        monkeypatch.setattr(pa, "_adb", adb)
+        monkeypatch.setattr(pa, "_su", su)
+        observed = pa._detect_completed_slot_stage(Path("adb"), plan, serial=None, android_slot="a", legacy=current)
+        assert observed["verified_partitions"]["init_boot_a"] == previous_sha
+    else:
+        with pytest.raises(ValueError, match="expected-resume-init-boot-sha256"):
+            stage(expected_plan_sha256=sha)
+        with pytest.raises(ValueError, match="init_boot"):
+            stage(expected_plan_sha256=sha, expected_resume_init_boot_sha256=previous_sha)
+        approved = dict(expected_plan_sha256=sha, expected_resume_init_boot_sha256=current.digest)
+        dev.parts["init_boot_a"] = live[:4096] + b"?" * 512 + live[4608:]
+        with pytest.raises(RuntimeError, match="stock SHA-256 mismatch"):
+            stage(**approved)
+        assert dev.writes == []
+        dev.parts["init_boot_a"] = live
+        result = stage(**approved)["init_boot_a"]
+        assert result["observed_preimage"] == "interrupted_write"
+        assert dev.writes == ["init_boot_a"] and dev.parts["init_boot_a"] == current.init_boot
+    assert sha256_file(path) == sha
 
 
 def test_unbound_ttyd_credentials_are_preserved_without_reuse(tmp_path):

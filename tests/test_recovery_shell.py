@@ -83,7 +83,7 @@ set -- ensure_ap
 
 @pytest.mark.parametrize("case", [
     "short", "damaged", "foreign", "wrong_live", "bad_crc", "wrong_suffix", "cancel",
-    "write_failure", "readback_failure", "valid_a", "valid_b", "valid_success",
+    "write_failure", "readback_failure", "valid_a", "valid_b", "valid_success", "changed_live",
 ])
 def test_rollback_checks_both_blocks_before_writing_regular_file(tmp_path, case):
     from common import build_android_trial_bcab_with_openwrt_fallback, build_slot_bcab_block, build_trial_bcab
@@ -125,6 +125,8 @@ reboot() { echo reboot; }
 """
     if case == "cancel":
         script += "is_disarmed() { return 0; }\n"
+    elif case == "changed_live":
+        script += 'is_disarmed() { printf X | dd of="$MISC" bs=1 seek=2048 conv=notrunc 2>/dev/null; return 1; }\n'
     elif case == "write_failure":
         script += 'dd() { case "$1" in of=*) return 1 ;; *) command dd "$@" ;; esac; }\n'
     elif case == "readback_failure":
@@ -132,7 +134,7 @@ reboot() { echo reboot; }
     output = run_shell(tmp_path, script + "(\n" + body + "\n) || echo stopped\n")
     if case == "cancel":
         assert not output and misc.read_bytes() == before
-    elif case == "readback_failure":
+    elif case in ("readback_failure", "changed_live"):
         assert output == ["stopped"] and misc.read_bytes()[2048:2049] == b"X"
     elif case.startswith("valid"):
         assert output == ["reboot"]
@@ -143,7 +145,7 @@ reboot() { echo reboot; }
 
 
 @pytest.mark.parametrize("slot", ["a", "b"])
-@pytest.mark.parametrize("bad", ["disabled", "lower", "invalid_version", "invalid_slot_count", "verity"])
+@pytest.mark.parametrize("bad", ["disabled", "lower", "invalid_version", "invalid_slot_count", "verity", "no_fallback"])
 def test_return_target_must_actually_boot_openwrt(tmp_path, slot, bad):
     import zlib
     import build_images as bi
@@ -161,6 +163,8 @@ def test_return_target_must_actually_boot_openwrt(tmp_path, slot, bad):
         raw[8] = 0
     elif bad == "invalid_slot_count":
         raw[9] = 1
+    elif bad == "no_fallback":
+        raw[target] = 0x1F
     else:
         raw[target + 1] |= 1
     data = bytes(raw[:28]) + zlib.crc32(raw[:28]).to_bytes(4, "little")
@@ -177,7 +181,7 @@ def test_return_target_must_actually_boot_openwrt(tmp_path, slot, bad):
 @pytest.mark.parametrize("case", [
     "trial", "permanent", "dry", "short", "bad_target_crc", "replaced_target", "wrong_live",
     "bad_live_crc", "changed_live", "readback_failure", "write_failure", "unreadable_boot",
-    "stock", "unapproved_stock", "sync_failure", "changed_source",
+    "stock", "stock_decrement", "stock_success", "unapproved_stock", "sync_failure", "changed_source", "already_selected",
 ])
 def test_manual_switch_regular_files(tmp_path, case, android, other):
     from common import build_android_trial_bcab_with_openwrt_fallback, build_slot_bcab_block, build_trial_bcab
@@ -186,11 +190,21 @@ def test_manual_switch_regular_files(tmp_path, case, android, other):
     live = build_android_trial_bcab_with_openwrt_fallback(android, other, tries=2)
     if case == "permanent":
         live = build_slot_bcab_block(android)
-    if case in ("stock", "unapproved_stock"):
+    stock = None
+    if case == "already_selected":
+        live = expected
+    if case in ("stock", "stock_decrement", "stock_success", "unapproved_stock"):
         import zlib
 
         raw = bytearray(build_slot_bcab_block(android))
         raw[11] = 1  # a reserved byte specific to this synthetic backup
+        active = 12 if android == "a" else 14
+        if case == "stock_success":
+            raw[active] = 0x2F
+        if case != "unapproved_stock":
+            stock = bytes(raw[:28]) + zlib.crc32(raw[:28]).to_bytes(4, "little")
+        if case in ("stock_decrement", "stock_success"):
+            raw[active] = 0xEF
         live = bytes(raw[:28]) + zlib.crc32(raw[:28]).to_bytes(4, "little")
     if case == "wrong_live":
         live = build_slot_bcab_block(other)
@@ -206,7 +220,7 @@ def test_manual_switch_regular_files(tmp_path, case, android, other):
     misc.write_bytes(before)
     from provision_android import _render_switch_script
 
-    source = _render_switch_script(android, expected, stock=live if case == "stock" else None)
+    source = _render_switch_script(android, expected, stock=stock)
     body = (source.replace("/dev/block/by-name/", "./").replace("/data/adb/", "./")
             .replace("/cache/", "./").replace("/sys/class/leds/", "./mock-leds/")
             .replace("-b ", "-f ").replace("exec /system/bin/reboot", "echo mock-reboot"))
@@ -222,10 +236,10 @@ def test_manual_switch_regular_files(tmp_path, case, android, other):
         setup += "sync() { printf X | dd of=./misc bs=1 seek=2048 conv=notrunc 2>/dev/null; }\n"
     if case == "readback_failure":
         setup += 'dd() { command dd "$@" || return 1; case " $* " in *" of=./misc "*) printf X | command dd of=./misc bs=1 seek=2048 conv=notrunc 2>/dev/null ;; esac; }\n'
-    if case == "write_failure":
+    if case in ("write_failure", "already_selected"):
         setup += 'dd() { case " $* " in *" of=./misc "*) return 1 ;; esac; command dd "$@"; }\n'
     output = run_shell(tmp_path, setup + "(\n" + body + "\n) || echo stopped\n")
-    if case in ("trial", "permanent", "stock", "changed_source"):
+    if case in ("trial", "permanent", "stock", "changed_source", "stock_decrement", "stock_success", "already_selected"):
         assert output[-1] == "mock-reboot"
         assert misc.read_bytes() == before[:2048] + expected + b"tail"
     elif case == "dry":
@@ -238,3 +252,64 @@ def test_manual_switch_regular_files(tmp_path, case, android, other):
             assert not (tmp_path / ".f50pro-switch-linux").exists()
             if case != "readback_failure":
                 assert misc.read_bytes() == before
+
+
+@pytest.mark.parametrize("profile", ["1-android-ufi", "3-dual-full"])
+def test_previous_pinned_timer_needs_matching_receipts(monkeypatch, synthetic_env, tmp_path, profile):
+    import build_images
+    import flash_images
+    from common import read_json, sha256_file
+    from test_resume_compat import _record
+    from test_rollback_old_plan import _flash
+
+    render = build_images._render_return_script
+
+    def previous(*args):
+        return render(*args).replace(b'[ "$(block_hash)" = "$before" ] || exit 1\n', b"")
+
+    with monkeypatch.context() as old:
+        old.setattr(build_images, "_render_return_script", previous)
+        path, _ = _flash(synthetic_env, tmp_path / "build", profile)
+        digest = sha256_file(path)
+    plan = read_json(path)
+    with pytest.raises(ValueError, match="overlay script"):
+        flash_images.validate_plan_safety(plan)
+    with pytest.raises(ValueError):
+        flash_images.validate_plan_safety(plan, recorded_plan=(path, digest))
+    with monkeypatch.context() as old:
+        old.setattr(build_images, "_render_return_script", previous)
+        assert _record(synthetic_env, path.parent) == digest
+    upgrade = flash_images.validate_plan_safety(plan, recorded_plan=(path, digest))
+    assert upgrade is not None and bool(upgrade.digest) == (profile == "3-dual-full")
+
+
+@pytest.mark.parametrize("status", ["stopped", "running", "denied", "no_marker"])
+def test_resume_restarts_stopped_rollback_after_clearing_old_completion(tmp_path, status):
+    import provision_android as pa
+
+    # Simulate init's two start events: an old DONE token stopped the service
+    # on this boot, leaving the volatile one-shot marker behind.
+    arm = tmp_path / ".f50pro-return-timer-armed"
+    done = tmp_path / "f50pro-android-test-complete"
+    arm.touch()
+    done.write_text("sample")
+    command = pa._pause_return_timer_command(dual_boot=True)
+    command = command.replace("/data/local/tmp/", "./").replace("/data/adb/", "./").replace("/dev/", "./")
+    script = """
+state=STATE
+getprop() { [ "$1" = init.svc.f50pro_android_test_return ] && echo "$state"; }
+setprop() {
+    [ "$1 $2" = "ctl.start f50pro_android_test_return" ] || exit 2
+    [ ! -e .f50pro-return-timer-armed ] && [ ! -e f50pro-android-test-complete ] || exit 3
+    echo restart
+    ACTION
+}
+sleep() { :; }
+""".replace("STATE", "running" if status == "running" else "stopped").replace("ACTION", {
+        "denied": "return 1",
+        "no_marker": "state=running",
+    }.get(status, "touch .f50pro-return-timer-armed; state=running"))
+    result = run_shell(tmp_path, script + "(\n" + command + "\n) || echo refused\n")
+    assert result == {"stopped": ["restart"], "running": []}.get(status, ["restart", "refused"])
+    assert not done.exists() and (tmp_path / "f50pro-keep-android-test").exists()
+    assert arm.exists() == (status in ("stopped", "running"))

@@ -42,7 +42,7 @@ from common import (
     write_json,
 )
 from host_network import audit_default_routes, public_route_audit
-from provision_android import _adb, _su, resolve_android_su_bin
+from provision_android import _adb, _su, resolve_android_su_bin, ttyd_listeners_are_bound
 from provision_openwrt import connect_ssh, ssh_run, verify_openwrt_target_identity, verify_target_identity_with_runner
 
 
@@ -341,7 +341,9 @@ def _probe_android(
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         su_bin = "su"
     q_id = shlex.quote("id -u")
-    q_ports = shlex.quote("ss -tln | grep -E ':(2333|1146) ' || true")
+    q_ports = shlex.quote(
+        "(ss -tln 2>/dev/null || netstat -tln 2>/dev/null) | grep -E ':(2333|1146)([[:space:]]|$)'"
+    )
     for key, args in (
         ("slot_suffix", ["shell", "getprop", "ro.boot.slot_suffix"]),
         ("boot_completed", ["shell", "getprop", "sys.boot_completed"]),
@@ -486,22 +488,30 @@ def evaluate_e2e_checks(
     # 2. Android Root / UFI-TOOLS checks
     if not need_and:
         checks["android_adb"] = _rec("NOT_APPLICABLE", "Profile leaves stock Android untouched / not required")
+        checks["android_boot_completed"] = _rec("NOT_APPLICABLE", "Profile does not require Android checks")
         checks["android_slot_a"] = _rec("NOT_APPLICABLE", "Profile does not require Android root checks")
         checks["android_su_root"] = _rec("NOT_APPLICABLE", "Profile does not require Android root checks")
         checks["android_ufi_services"] = _rec("NOT_APPLICABLE", "Profile does not require UFI-TOOLS")
     elif not test_an:
         checks["android_adb"] = _rec("NOT_TESTED", f"Target is currently booted into OpenWrt {expected_openwrt_slot}")
+        checks["android_boot_completed"] = _rec("NOT_TESTED", "Inactive Android slot")
         checks["android_slot_a"] = _rec("NOT_TESTED", f"Target is currently booted into OpenWrt {expected_openwrt_slot}")
         checks["android_su_root"] = _rec("NOT_TESTED", f"Target is currently booted into OpenWrt {expected_openwrt_slot}")
         checks["android_ufi_services"] = _rec("NOT_TESTED", f"Target is currently booted into OpenWrt {expected_openwrt_slot}")
     else:
         if not an_reachable:
             checks["android_adb"] = _rec("FAIL", str(android.get("reason") or "Android ADB unreachable"))
+            checks["android_boot_completed"] = _rec("FAIL", "Android ADB unavailable")
             checks["android_slot_a"] = _rec("FAIL", "Android ADB unavailable")
             checks["android_su_root"] = _rec("FAIL", "Android ADB unavailable")
             checks["android_ufi_services"] = _rec("FAIL", "Android ADB unavailable")
         else:
             checks["android_adb"] = _rec("PASS", "ADB device online")
+            boot_completed = android.get("boot_completed")
+            checks["android_boot_completed"] = _rec(
+                "PASS" if boot_completed == "1" else "FAIL",
+                f"sys.boot_completed={boot_completed or 'unavailable'} (expected 1)",
+            )
             slot_a_ok = android.get("slot_suffix") == expected_android_slot
             checks["android_slot_a"] = _rec(
                 "PASS" if slot_a_ok else "FAIL",
@@ -510,8 +520,13 @@ def evaluate_e2e_checks(
             su_ok = str(android.get("su_id", "")).strip() == "0"
             checks["android_su_root"] = _rec("PASS" if su_ok else "FAIL", f"su_id={android.get('su_id')!r}")
             ports_txt = str(android.get("ports", ""))
-            ports_ok = (":2333" in ports_txt) and (":1146" in ports_txt)
-            checks["android_ufi_services"] = _rec("PASS" if ports_ok else "FAIL", "Ports :2333/:1146 listening" if ports_ok else f"Missing listening ports ({ports_txt!r})")
+            if not re.search(r":2333(?=\s|$)", ports_txt) or not re.search(r":1146(?=\s|$)", ports_txt):
+                services = _rec("FAIL", "Missing listener on :2333 or :1146")
+            elif not ttyd_listeners_are_bound(ports_txt):
+                services = _rec("FAIL", "Wildcard or unverified bind address on ttyd :1146")
+            else:
+                services = _rec("PASS", "Ports :2333/:1146 listening, ttyd bound to a specific address")
+            checks["android_ufi_services"] = services
 
     any_fail = any(c["status"] == "FAIL" for c in checks.values())
     any_target_pass = any(k != "host_route_isolation" and c["status"] == "PASS" for k, c in checks.items())

@@ -890,7 +890,7 @@ def test_kit_verify_and_static_guards(synthetic_env: dict[str, Path], tmp_path: 
         profile_id="1-android-ufi",
         host_routes={"usb_default_route_leak": True},
         openwrt={"reachable": False},
-        android={"reachable": True, "slot_suffix": "_a", "su_id": "0", "ports": ":2333 :1146"},
+        android={"reachable": True, "slot_suffix": "_a", "boot_completed": "1", "su_id": "0", "ports": "*:2333 127.0.0.1:1146"},
     )
     assert ev_p1_leak["checks"]["host_route_isolation"]["status"] == "FAIL"
     assert ev_p1_leak["overall_status"] == "FAIL"
@@ -899,7 +899,7 @@ def test_kit_verify_and_static_guards(synthetic_env: dict[str, Path], tmp_path: 
         profile_id="1-android-ufi",
         host_routes={"usb_default_route_leak": False},
         openwrt={"reachable": False},
-        android={"reachable": True, "slot_suffix": "_a", "su_id": "0", "ports": ":2333 :1146"},
+        android={"reachable": True, "slot_suffix": "_a", "boot_completed": "1", "su_id": "0", "ports": "*:2333 127.0.0.1:1146"},
     )
     assert ev_p1_clean["checks"]["host_route_isolation"]["status"] == "NOT_APPLICABLE"
     assert ev_p1_clean["overall_status"] == "PASS"

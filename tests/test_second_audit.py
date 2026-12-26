@@ -1021,18 +1021,49 @@ def phone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Phone:
 
 
 @_NEEDS_SH
-def test_a_boot_flag_whose_answer_was_lost_is_written_again(phone: _Phone, tmp_path: Path) -> None:
+def test_a_boot_flag_whose_answer_was_lost_is_written_only_once(phone: _Phone, tmp_path: Path) -> None:
     """agy review 11 P1-1: the command deleted its own source, so the repeat failed and the record stayed open."""
     new = build_android_trial_bcab_with_openwrt_fallback("a", "b", tries=3)
     plan = {"out_dir": str(tmp_path / "s" / "build")}
+    phone.TOOLS += 'dd() { case " $* " in *" seek=2048 "*) echo write >> writes ;; esac; command dd "$@"; }; '
     phone.lose_answers_to = ["seek=2048"]
     pa._android_write_bcab_verified(
         Path("adb"), new, serial="S", stage_file=tmp_path / "x.bin", android_slot="a", openwrt_slot="b", label="t", plan_obj=plan
     )
     assert phone.lose_answers_to == [] and sum("seek=2048" in line for line in phone.log) == 2
+    assert (phone.root / "writes").read_text().splitlines() == ["write"]
     assert phone.misc.read_bytes()[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] == new
     assert list((phone.root / "data/local/tmp").iterdir()) == []
     assert rt.reconcile_workspace_state(tmp_path / "s")["status"] == "clean"
+
+
+@_NEEDS_SH
+@pytest.mark.parametrize("when", ["push", "lost_reply", "sync_error"])
+def test_boot_write_rechecks_the_live_block_even_on_usb_retry(phone, tmp_path, monkeypatch, when):
+    new = build_slot_bcab_block("a")
+    switched = build_slot_bcab_block("b")
+    if when == "lost_reply":
+        phone.lose_answers_to = ["seek=2048"]
+    if when == "sync_error":
+        phone.TOOLS += "sync() { return 1; }; "
+
+    def interrupt(cmd, **kwargs):
+        result = phone.adb(cmd, **kwargs)
+        if (when == "push" and "push" in cmd) or (when == "lost_reply" and result.stderr == "error: closed"):
+            with phone.misc.open("r+b") as handle:
+                handle.seek(MISC_BC_OFFSET)
+                handle.write(switched)
+        return result
+
+    monkeypatch.setattr(pa.subprocess, "run", interrupt)
+    with pytest.raises(RuntimeError, match="failed rc="):
+        pa._android_write_bcab_verified(
+            Path("adb"), new, serial="S", stage_file=tmp_path / "x.bin", android_slot="a", openwrt_slot="b",
+            label="t", plan_obj={"out_dir": str(tmp_path / "s" / "build")},
+        )
+    expected = new if when == "sync_error" else switched
+    assert phone.misc.read_bytes()[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] == expected
+    assert rt.reconcile_workspace_state(tmp_path / "s")["status"] != "clean"
 
 
 @_NEEDS_SH
@@ -1149,6 +1180,22 @@ def test_a_switch_that_did_not_happen_is_reported_at_once(monkeypatch: pytest.Mo
     switch("")
 
 
+def test_already_written_android_still_requires_the_planned_running_slot(android_stage, monkeypatch):
+    _out, _plan, _dev, ow, stage = android_stage
+    stage()
+    ow.commands.clear()
+
+    def wrong_slot(ssh, cmd, **kw):
+        if cmd == "cat /run/mu300/linux-slot":
+            return 0, "a", ""
+        return ow.run(ssh, cmd, **kw)
+
+    monkeypatch.setattr(pa, "ssh_run", wrong_slot)
+    with pytest.raises(RuntimeError, match="OpenWrt 槽"):
+        stage()
+    assert not any("seek=2048" in cmd or "default-boot" in cmd or cmd == "reboot" for cmd in ow.commands)
+
+
 def test_android_is_only_tried_once_openwrt_is_the_default(android_stage: Any) -> None:  # noqa: F811
     """agy review 11 P2-4: after a failed try OpenWrt would have come up once and then gone back to that Android for good."""
     _out, _plan, _dev, ow, stage = android_stage
@@ -1181,7 +1228,9 @@ def test_android_setup_can_be_repeated_after_android_counted_its_tries(monkeypat
     for android in (0xFF, 0x9F, 0x8F):
         live["bcab"] = block(android, 0x0F)
         assert pa._read_android_misc_checked(Path("adb"), **kw) is live
-    for android, openwrt in ((0x7F, 0x0F), (0xFF, 0x6F)):
+    live["bcab"] = block(0x0F, 0xFE)  # U-Boot consumed the last Android attempt on this boot.
+    assert pa._read_android_misc_checked(Path("adb"), **kw) is live
+    for android, openwrt in ((0x7F, 0x0F), (0xFF, 0x6F), (0x8D, 0xFE), (0x00, 0xFE), (0x7F, 0xFE)):
         live["bcab"] = block(android, openwrt)
         with pytest.raises(RuntimeError, match="fallback 0xFE"):
             pa._read_android_misc_checked(Path("adb"), **kw)
@@ -1311,17 +1360,28 @@ def test_ctrl_c_takes_the_pause_marker_away(android_setup_stopped_by: Any) -> No
     assert asked[-1] == "rm -f /data/local/tmp/f50pro-keep-android-test"
 
 
+@pytest.mark.parametrize("permanent", [False, True])
+def test_setup_failure_preserves_permanent_android_completion(android_setup_stopped_by, permanent):
+    asked = android_setup_stopped_by(InterruptedError, resumed=True, permanent=permanent)
+    assert any("mkdir -p /data/adb/magisk" in cmd for cmd in asked)
+    assert any("ctl.start" in cmd for cmd in asked) is not permanent
+    assert any("rm -f /data/adb/f50pro-android-test-complete" in cmd for cmd in asked) is not permanent
+
+
 @pytest.fixture
 def android_setup_stopped_by(synthetic_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     plan_path, _dev = _flash(synthetic_env, tmp_path / "s" / "build", PROFILE_3)
     asked: list[str] = []
 
-    def run(error: type[BaseException]) -> list[str]:
+    def run(error: type[BaseException], *, resumed=False, permanent=False) -> list[str]:
         def stop(*_a: Any, **_k: Any) -> str:
             raise error
 
         monkeypatch.setattr(pa, "resolve_tool", lambda *_a, **_k: tmp_path / "adb")
-        monkeypatch.setattr(pa, "_detect_completed_slot_stage", lambda *_a, **_k: None)
+        evidence = {"verified_partitions": {}} if resumed else None
+        live = build_slot_bcab_block("a") if permanent else build_android_trial_bcab_with_openwrt_fallback("a", "b")
+        monkeypatch.setattr(pa, "_detect_completed_slot_stage", lambda *_a, **_k: evidence)
+        monkeypatch.setattr(pa, "_android_read_misc_state", lambda *_a, **_k: {"bcab": live})
         monkeypatch.setattr(pa, "apply_slot_a_from_openwrt", lambda *_a, **_k: {})
         monkeypatch.setattr(pa, "wait_for_adb_slot_a", lambda *_a, **_k: "_a")
         monkeypatch.setattr(pa, "verify_target_identity_with_runner", lambda *_a, **_k: {})
@@ -1840,7 +1900,7 @@ def test_a_link_that_breaks_during_the_check_is_a_result(monkeypatch: pytest.Mon
 
 
 OPENWRT_UP = {"reachable": True, "model": "f50pro", "active_os": "openwrt", "slot_suffix": "_b", "luci_http_status": 200}
-ANDROID_UP = {"reachable": True, "slot_suffix": "_a", "su_id": "0", "ports": ":2333 :1146"}
+ANDROID_UP = {"reachable": True, "slot_suffix": "_a", "boot_completed": "1", "su_id": "0", "ports": "*:2333 127.0.0.1:1146"}
 
 
 @pytest.mark.parametrize(

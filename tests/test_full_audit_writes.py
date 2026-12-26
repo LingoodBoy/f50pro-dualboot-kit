@@ -386,6 +386,65 @@ def test_resuming_inside_android_does_not_wait_for_openwrt(monkeypatch: pytest.M
     assert resumed() is None
 
 
+@pytest.fixture
+def android_resume(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    steps = {"brom_session_mode": "resumed_after_verified_flash", "flash": {"plan_sha256": "ab" * 32}}
+    plan = {"android_slot": "a", "device_identity": {"unit_identity_sha256": "cd" * 32}}
+    monkeypatch.setattr(kit, "resolve_tool", lambda *_a: tmp_path / "adb")
+    monkeypatch.setattr(kit, "_detect_completed_slot_stage", lambda *_a, **_k: {"slot": "_a"})
+    write_json(tmp_path / "flash-run" / "flash_result.json", {})
+    report = {
+        "status": "OPENWRT_PROVISIONED", "plan_sha256": "ab" * 32,
+        "device_identity_verified": {"verified": True, "unit_identity_sha256": "cd" * 32},
+        "wifi_ssid": "SavedNetwork", "zonename": "Asia/Singapore", "timezone": "SGT-8", "openclash": None,
+        "password_updated": True, "credentials_file": str(tmp_path / "openwrt-credentials.json"),
+    }
+    receipt = tmp_path / "openwrt_provision_report.json"
+    credentials = tmp_path / "openwrt-credentials.json"
+    write_json(receipt, report)
+    write_json(credentials, {"wifi_ssid": "SavedNetwork", "wifi_password": "saved-wifi", "password": "saved-root"})
+
+    def resume(*options: str, **overrides: Any):
+        args = kit.build_parser().parse_args(["auto", "--profile", PROFILE_3, "--reuse-backup", "--resume", *options])
+        kit._merge_stdin_secrets(args)
+        if overrides:
+            write_json(receipt, dict(report, **overrides))
+        return kit._resumed_inside_android(args, steps, plan, tmp_path, tmp_path)
+
+    return resume
+
+
+@pytest.mark.parametrize("options", [
+    ("--wifi-ssid", "F50Pro-OpenWrt"), ("--zonename", "Asia/Shanghai"), ("--timezone", "CST-8"),
+    ("--openclash", "--stay-android"), ("--wifi-password", "changed-wifi"),
+    ("--root-password", "changed-root", "--stay-android"),
+])
+def test_android_resume_rejects_unapplied_openwrt_options(android_resume, options):
+    with pytest.raises(ValueError, match="provision-openwrt") as exc:
+        android_resume(*options)
+    assert options[0] in str(exc.value)
+    for private in ("SavedNetwork", "saved-wifi", "saved-root", "changed-wifi", "changed-root"):
+        assert private not in str(exc.value)
+
+
+def test_android_resume_allows_omitted_or_matching_settings(android_resume, monkeypatch):
+    assert android_resume() == {"slot": "_a"}
+    assert android_resume("--wifi-ssid", "SavedNetwork", "--zonename", "Asia/Singapore", "--timezone", "SGT-8") == {"slot": "_a"}
+    monkeypatch.setattr(kit.sys, "stdin", io.StringIO('{"wifi_password":"saved-wifi","root_password":"saved-root"}'))
+    assert android_resume("--secrets-stdin") == {"slot": "_a"}
+    assert android_resume(
+        "--wifi-ssid", "SavedNetwork", "--generate-password", "--openclash", openclash={"core_bytes": 1024},
+    ) == {"slot": "_a"}
+
+
+@pytest.mark.parametrize("options", [("--wifi-password", "saved-wifi"), ("--root-password", "saved-root"), ("--generate-password",)])
+def test_android_resume_needs_completed_credentials(android_resume, tmp_path, options):
+    path = tmp_path / "openwrt-credentials.json"
+    path.rename(path.with_suffix(".pending.json"))
+    with pytest.raises(ValueError, match=options[0]):
+        android_resume(*options)
+
+
 def test_android_stage_requires_an_openwrt_next_boot(android_stage: Any) -> None:
     from common import build_slot_bcab_block
 

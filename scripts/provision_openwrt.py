@@ -1972,6 +1972,16 @@ def _probe_remote_identity_and_usb_mode(ssh) -> dict[str, str]:
     return res
 
 
+def _verify_post_reboot_slot(live: dict[str, str], plan: dict[str, Any]) -> None:
+    """The same device and a new boot ID do not establish which slot started."""
+    expected = str(plan.get("openwrt_slot") or "").strip().lower()
+    observed = live.get("linux_slot") or "unknown"
+    if live.get("slot_evidence_conflict") or expected not in ("a", "b") or observed != expected:
+        raise RuntimeError(
+            f"Cannot verify OpenWrt runtime slot after reconnect: observed {observed!r}, expected {expected!r}."
+        )
+
+
 def _is_ssh_transport_drop(exc: BaseException) -> bool:
     if isinstance(exc, (EOFError, OSError)):
         return True
@@ -2262,13 +2272,15 @@ def _apply_usb_net_mode_transition(
             f"Timed out waiting for F50 Pro USB re-enumeration after {intent['from_mode']} -> {target_mode} switch: {exc}"
         ) from exc
 
-    if expected_plan is not None:
-        try:
+    try:
+        if expected_plan is not None:
             verify_openwrt_target_identity(ssh2, expected_plan, confirm_weak_identity=confirm_weak_identity)
-        except Exception:
-            ssh2.close()
-            raise
-    post_identity = _probe_remote_identity_and_usb_mode(ssh2)
+        post_identity = _probe_remote_identity_and_usb_mode(ssh2)
+        if expected_plan is not None:
+            _verify_post_reboot_slot(post_identity, expected_plan)
+    except BaseException:
+        ssh2.close()
+        raise
     if (
         (pre_identity["board_id"] != "unknown" and post_identity["board_id"] == "unknown")
         or (pre_identity["host_hash"] != "unknown" and post_identity["host_hash"] == "unknown")
@@ -3349,6 +3361,8 @@ def provision_openwrt(
             if plan_obj is not None:
                 verify_openwrt_target_identity(ssh2, plan_obj, confirm_weak_identity=confirm_weak_identity)
             post_reboot_id = _probe_remote_identity_and_usb_mode(ssh2)
+            if plan_obj is not None:
+                _verify_post_reboot_slot(post_reboot_id, plan_obj)
             live_after = (post_reboot_id.get("usb_mode") or "").strip().lower()
             if live_after in ("ncm", "ecm", "rndis"):
                 final_live_usb_mode = live_after

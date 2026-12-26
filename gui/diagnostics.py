@@ -2149,6 +2149,20 @@ _PRIVATE_JSON_KEYS = frozenset(
 )
 
 
+def _private_json_key(label: str) -> bool:
+    key = label.strip().casefold().replace("-", "_")
+    return key in _PRIVATE_JSON_KEYS or key.endswith((
+        "password", "passwd", "pwd", "passphrase", "psk", "token", "secret", "密码", "口令", "wifikey", "apikey"
+    ))
+
+
+def _scrub_adb_serials(text: str) -> str:
+    """ADB stderr names the device. Timeouts may quote the entire command as a list."""
+    text = re.sub(r"\b(device[^\S\r\n]+)(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\")", r"\1'<SERIAL>'", text, flags=re.I)
+    text = re.sub(r"(?<!\S)(-s[^\S\r\n]+)(?![<-])\S+", r"\1<SERIAL>", text)
+    return re.sub(r"(['\"]-s['\"],\s*)(['\"])(?!<)[^'\"\r\n]+\2", r"\1\2<SERIAL>\2", text)
+
+
 # Unquoted passwords may contain spaces and punctuation. In a JSON report
 # the end of the string, not the end of the line, bounds a free-form error.
 _CREDENTIAL_RE = re.compile(
@@ -2203,15 +2217,12 @@ def _redact_json_fields(text: str, depth: int = 0) -> str:
                     nested = False
             clean = _redact_json_fields(label, depth + 1) if '"' in label else label
             if not nested and clean == label:
-                clean = _scrub_credential_line(label)
+                clean = _scrub_adb_serials(_scrub_credential_line(label))
             if clean != label:
                 parts.extend((text[pos:match.start()], json.dumps(clean, ensure_ascii=False)))
                 pos = match.end()
             continue
-        key = label.strip().casefold().replace("-", "_")
-        if key not in _PRIVATE_JSON_KEYS and not key.endswith((
-            "password", "passwd", "pwd", "passphrase", "psk", "token", "secret", "密码", "口令", "wifikey", "apikey"
-        )):
+        if not _private_json_key(label):
             continue
         try:
             _, end = decoder.raw_decode(text, match.end())
@@ -2270,6 +2281,7 @@ def sanitize_diagnostic_text(
     out = re.sub(r"((?:https?|socks[45]h?)://)[^/\s@]+@", r"\1<USER>:<REDACTED>@", out, flags=re.I)
     out = re.sub(r"\b(?:ssr?|trojan|vmess|vless|hysteria2?|tuic)://[^\s\"'<>]+", "<REDACTED>", out, flags=re.I)
 
+    out = _scrub_adb_serials(out)
     # USB instance IDs (raw `\` AND JSON-escaped `\\` AND `/`)
     out = re.sub(
         r"(USB(?:\\{1,2}|/)VID_[0-9A-F]{4}&PID_[0-9A-F]{4}(?:&(?:MI|REV)_[0-9A-F]{2,4})*(?:\\{1,2}|/))[^\s\"',}\]]+",
@@ -2285,13 +2297,14 @@ def sanitize_diagnostic_text(
         partition = re.match(r"(?:[a-z][a-z0-9_]{1,30}_[ab]|misc|super|splloader|fulldumpdb)(?=\s|$)", leaf)
         return "<LOCAL_PATH_REDACTED>" + ("/" + partition.group() if partition else "")
 
-    out = re.sub(r"""(?:\\\\[^\\/"'\r\n]+\\|[a-zA-Z]:[\\/]+Users[\\/]+|/(?:home|Users)/)[^"'\r\n,;<>|:]+""",
+    # A quote within a name (O'Neil) is part of the path, including in an OSError's repr.
+    out = re.sub(r"""(?:\\\\[^\\/"'\r\n]+\\|[a-zA-Z]:[\\/]+Users[\\/]+|/(?:home|Users)/)(?:[^"'\r\n,;<>|:]|'(?=[\w.\\/-]))+""",
                  _private_path, out, flags=re.I)
     # User paths & arbitrary non-Windows private drive paths (both `\` and `\\` and `/`)
     out = re.sub(r"([A-Za-z]:(?:\\{1,2}|/)+Users(?:\\{1,2}|/)+)[^/\\\s\"']+", r"\1<USER>", out, flags=re.I)
     out = re.sub(r"(/(?:Users|home)/)[^/\s\"']+", r"\1<USER>", out)
     out = re.sub(
-        r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\{1,2}|/)(?!Windows(?:\b|\\|/))[^\s\"'<>|,;}\]]+",
+        r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\{1,2}|/)(?!Windows(?:\b|\\|/))(?:[^\s\"'<>|,;}\]]|'(?=[\w.\\/-]))+",
         "<LOCAL_PATH_REDACTED>",
         out,
         flags=re.I,
@@ -2406,9 +2419,18 @@ def build_sanitized_diagnostic_report(
         "last_failure": failure,
         "typed_events": events,
     }
-    raw = (
+    # A secret can itself be "true", "null" or part of a field name. Keep JSON syntax out of text redaction.
+    def scrub(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: "<REDACTED>" if _private_json_key(k) else scrub(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [scrub(item) for item in value]
+        if isinstance(value, str):
+            return sanitize_diagnostic_text(value, secrets=secrets, extra_redact_paths=redact_paths)
+        return value
+
+    return (
         "=== F50 Pro 一键刷机工具脱敏诊断报告（白名单字段 + 固定事件码 + 清理后的报错） ===\n"
-        + json.dumps(payload, indent=2, ensure_ascii=False)
+        + json.dumps(scrub(payload), indent=2, ensure_ascii=False)
         + "\n"
     )
-    return sanitize_diagnostic_text(raw, secrets=secrets, extra_redact_paths=redact_paths)

@@ -831,6 +831,7 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         patch("provision_android.open_remote_fs", return_value=MagicMock()),
         patch("provision_android.sftp_put_bytes"),
         patch("provision_android._commit_android_trial_boot_verified", side_effect=_spy_commit),
+        patch("provision_android._probe_remote_identity_and_usb_mode", return_value={"linux_slot": "b"}) as probe_return,
         patch("provision_android.resolve_tool", return_value=tmp_path / "adb.exe"),
         patch("provision_android.wait_for_adb_slot_a", return_value="_a"),
         patch("provision_android._adb", side_effect=_fake_adb),
@@ -845,6 +846,7 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         )
     assert pa_res["status"] == "ANDROID_PROVISIONED" and pa_res["returned_to_openwrt"] is True
     assert val_calls["n"] >= 2
+    probe_return.assert_called_once()
     assert seen_pins == [hk_hex, hk_hex]
     assert seen_targets == ["a:b:3"]
     assert "trustos_a" in written_parts and "init_boot_a" in written_parts

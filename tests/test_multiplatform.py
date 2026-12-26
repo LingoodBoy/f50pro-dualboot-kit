@@ -46,7 +46,7 @@ def test_plan_verify_termux_checks_live_usb_state(
     write_json(plan, {"profile": "3-dual-full", "android_slot": "a", "openwrt_slot": "b"})
     android = {
         "reachable": True, "plan_identity_verified": True, "slot_suffix": "_a", "su_id": "0",
-        "ports": ":2333 :1146", "usb_config": "charging,adb", "usb_state": live_usb_state,
+        "boot_completed": "1", "ports": "*:2333 127.0.0.1:1146", "usb_config": "charging,adb", "usb_state": live_usb_state,
     }
     with (
         patch("verify_e2e.audit_default_routes", return_value={

@@ -32,7 +32,7 @@ _KIT_VERSION_RE = re.compile(r"^(?:v\d+\.\d+\.\d+|bundled|local)$")
 _GENERIC_ERROR_TYPES = frozenset({"RuntimeError", "ValueError", "OSError", "SystemExit", "Exception", "FileNotFoundError", "KeyError"})
 
 _KEPT_URL_HOSTS = frozenset({"github.com", "api.github.com", "ghfast.top", "gh-proxy.com"})
-_PATH_TAIL = r"(?:(?!(?<![A-Za-z0-9_])[A-Za-z]:[\\/])[^\r\n\"'<>|:*?])*"
+_PATH_TAIL = r"(?:(?!(?<![A-Za-z0-9_])[A-Za-z]:[\\/])(?:[^\r\n\"'<>|:*?]|'(?=[\w.\\/-])))*"
 _WINDOWS_PATH_RE = re.compile(rf"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+{_PATH_TAIL}")
 _UNC_PATH_RE = re.compile(rf"(?<![\\A-Za-z0-9_:])\\\\[^\s\\\"'<>|:*?]+\\{_PATH_TAIL}")
 _UNIX_PATH_RE = re.compile(rf"(?<![A-Za-z0-9_.<>/])/(?:Users|home|Volumes|media|private|run/media|mnt/[a-z])/{_PATH_TAIL}")
@@ -134,10 +134,6 @@ def sanitize_public_text(
         out,
         flags=re.I,
     )
-    # adb prints the serial number as `device 'X' not found`, and our own messages echo `adb -s X ...`.
-    out = re.sub(r"\b(device\s+)(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\")", r"\1'<SERIAL>'", out, flags=re.I)
-    out = re.sub(r"(?<!\S)(-s\s+)(?![<-])\S+", r"\1<SERIAL>", out)
-    out = re.sub(r"(['\"]-s['\"],\s*)(['\"])(?!<)[^'\"\r\n]+\2", r"\1\2<SERIAL>\2", out)  # a whole command, printed as a list
     out = re.sub(r"(?<![A-Za-z0-9_:.])(?=[0-9a-f]*:[0-9a-f]*:)[0-9a-f:]+(?:(?:\.\d{1,3}){3})?(?![A-Za-z0-9_:])", _mask_ipv6, out, flags=re.I)
     out = re.sub(r"(?<![A-Za-z0-9_.])\d{1,3}(?:\.\d{1,3}){3}(?![A-Za-z0-9_.]*\d)", _mask_ipv4, out)
     out = re.sub(r"(?i)enx[0-9a-f]{12}", "enx***", out)

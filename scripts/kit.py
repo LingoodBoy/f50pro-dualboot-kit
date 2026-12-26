@@ -53,6 +53,7 @@ from fetch_assets import (
 )
 from flash_images import (
     FlashRecordConflict,
+    LegacyTimerResume,
     _acquire_workspace_locks,
     check_flash_on_record,
     execute_flash,
@@ -500,8 +501,8 @@ def _keep_unfinished_plan(args: argparse.Namespace, out_dir: Path, backup_dir: P
 
 def _flashed_plan(
     args: argparse.Namespace, out_dir: Path, backup_dir: Path, *, required: bool = False
-) -> tuple[dict[str, Any] | None, str | None]:
-    """The verified flashed plan and, if needed, the digest of its current Android replacement.
+) -> tuple[dict[str, Any] | None, LegacyTimerResume | None]:
+    """The verified flashed plan and any deterministic Android supplements for it.
 
     Building it again could change it (a newer kit, or a rollback token that is used up), and then the finished flash
     would not be recognised: the only thing left would be to write everything again, which the changed device refuses.
@@ -526,7 +527,7 @@ def _flashed_plan(
         return None, None
     if legacy and getattr(args, "execute", False) and not required:
         raise ValueError("旧计划的 BROM 写入已完成。请保留原计划，使用 --reuse-backup --resume 继续。")
-    return plan, legacy.digest if legacy else None
+    return plan, legacy
 
 
 def _rollback_token(plan: dict[str, Any], out_dir: Path) -> tuple[str, bool]:
@@ -592,9 +593,48 @@ def _saved_host_key(hk_file: Path) -> str | None:
     return str(rec["ssh_host_key_sha256"]) if isinstance(rec, dict) and rec.get("ssh_host_key_sha256") else None
 
 
+def _check_resumed_openwrt_settings(args: argparse.Namespace, report: dict[str, Any], out_dir: Path) -> None:
+    """A matching flash plan does not cover options applied later over SSH."""
+    conflicts = []
+    for key in ("wifi_ssid", "zonename", "timezone"):
+        requested = getattr(args, key, None)
+        if requested is not None and requested != report.get(key):
+            conflicts.append("--" + key.replace("_", "-"))
+    if getattr(args, "openclash", False):
+        installed = report.get("openclash")
+        size = installed.get("core_bytes") if isinstance(installed, dict) else None
+        if type(size) is not int or size <= 0:
+            conflicts.append("--openclash")
+
+    wifi = getattr(args, "wifi_password", None)
+    root = getattr(args, "root_password", None)
+    generate = getattr(args, "generate_password", False) and not root
+    if wifi or root or generate:
+        # Only the completed credentials in this workspace count. Never follow a path from the report.
+        path = out_dir / "openwrt-credentials.json"
+        try:
+            saved = read_json(path) if path.is_file() and not has_link_or_reparse_in_ancestry(path) else {}
+        except (OSError, ValueError, RecursionError):
+            saved = {}
+        if not isinstance(saved, dict):
+            saved = {}
+        if wifi and (saved.get("wifi_password") != wifi or saved.get("wifi_ssid") != report.get("wifi_ssid")):
+            conflicts.append("--wifi-password")
+        saved_root = saved.get("password")
+        if root and saved_root != root:
+            conflicts.append("--root-password")
+        if generate and (report.get("password_updated") is not True or not isinstance(saved_root, str) or not saved_root):
+            conflicts.append("--generate-password")
+    if conflicts:
+        raise ValueError(
+            "设备已进入安卓，无法确认上次 OpenWrt 配置符合本次选项（" + "、".join(conflicts) + "）。"
+            "请沿用上次的设置完成续跑。需要修改时，请在返回 OpenWrt 后使用原计划运行 provision-openwrt。"
+        )
+
+
 def _resumed_inside_android(
     args: argparse.Namespace, steps: dict[str, Any], plan: dict[str, Any], out_dir: Path, tools_dir: Path,
-    *, resume_image_sha256: str | None = None,
+    *, legacy: LegacyTimerResume | None = None,
 ) -> dict[str, Any] | None:
     """Route a verified Android restart. An unbound old report cannot certify OpenWrt setup."""
     done, flashed = out_dir / "openwrt_provision_report.json", out_dir / "flash-run" / "flash_result.json"
@@ -615,14 +655,14 @@ def _resumed_inside_android(
     proof = report.get("device_identity_verified")
     unit = (plan.get("device_identity") or {}).get("unit_identity_sha256")
     digest = (steps.get("flash") or {}).get("plan_sha256")
-    unbound = bool(resume_image_sha256) and "plan_sha256" not in report
+    unbound = legacy is not None and legacy.init_boot is not None and "plan_sha256" not in report
     if (not digest or (not unbound and report.get("plan_sha256") != digest) or not unit
             or not isinstance(proof, dict) or proof.get("verified") is not True
             or proof.get("unit_identity_sha256") != unit):
         return None
     evidence = _detect_completed_slot_stage(
         resolve_tool("adb", tools_dir), plan, serial=args.adb_serial, android_slot=str(plan.get("android_slot") or "a").lower(),
-        resume_init_boot_sha256=resume_image_sha256,
+        legacy=legacy,
     )
     if evidence and unbound:
         if getattr(args, "stay_android", False):
@@ -631,6 +671,8 @@ def _resumed_inside_android(
                 "若只需继续安卓配置，请使用 provision-android 和原计划摘要。"
             )
         return {**evidence, "defer_openwrt": True}
+    if evidence:
+        _check_resumed_openwrt_settings(args, report, out_dir)
     return evidence
 
 
@@ -723,7 +765,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None) or _saved_host_key(hk_file),
     )
     expected_plan_sha = normalize_sha256(getattr(args, "expected_plan_sha256", None))
-    resume_image_sha256 = None
+    legacy = None
 
     if args.reuse_backup:
         steps["brom_session_mode"] = "reused_backup"
@@ -754,7 +796,8 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             # with it the record that everything is written. Writing it once more takes the approval of exactly this plan.
             flashed = None
             if resume or expected_plan_sha or not allow_dirty:
-                flashed, resume_image_sha256 = _flashed_plan(args, out_dir, backup_dir, required=resume)
+                flashed, legacy = _flashed_plan(args, out_dir, backup_dir, required=resume)
+            resume_image_sha256 = legacy.digest if legacy else None
             if expected_image_sha256 and expected_image_sha256 != resume_image_sha256:
                 raise ValueError("Approved resume init_boot SHA-256 mismatch. Repeat the offline preview.")
             if flashed and not resume and (not expected_plan_sha or _rollback_token(flashed, out_dir)[1]):
@@ -901,13 +944,13 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None) or _saved_host_key(hk_file),
     )
     profile = PROFILES[args.profile]
-    in_android = _resumed_inside_android(args, steps, plan, out_dir, tools_dir, resume_image_sha256=resume_image_sha256)
+    in_android = _resumed_inside_android(args, steps, plan, out_dir, tools_dir, legacy=legacy)
 
     def setup_openwrt() -> None:
         steps["provision_openwrt"] = provision_openwrt(
             profile_id=args.profile,
             openwrt_host=args.openwrt_host,
-            wifi_ssid=args.wifi_ssid,
+            wifi_ssid=getattr(args, "wifi_ssid", "F50Pro-OpenWrt"),
             wifi_password=args.wifi_password,
             root_password=args.root_password,
             generate_password=args.generate_password,
@@ -1217,7 +1260,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--webui-password")
     p_au.add_argument("--webui-host", default="auto")
     p_au.add_argument("--openwrt-host", default="192.168.77.1")
-    p_au.add_argument("--wifi-ssid", default="F50Pro-OpenWrt")
+    # Apply defaults in setup_openwrt only. Omitted options preserve the previous setup on Android resume.
+    p_au.add_argument("--wifi-ssid", default=argparse.SUPPRESS)
     p_au.add_argument("--wifi-password")
     p_au.add_argument("--root-password")
     p_au.add_argument("--generate-password", action="store_true")
@@ -1229,8 +1273,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--usb-net-mode", default="auto", choices=list(VALID_USB_NET_MODES))
     p_au.add_argument("--usb-net-persist", action="store_true")
     p_au.add_argument("--target-iface")
-    p_au.add_argument("--zonename", default="Asia/Shanghai")
-    p_au.add_argument("--timezone", default="CST-8")
+    p_au.add_argument("--zonename", default=argparse.SUPPRESS)
+    p_au.add_argument("--timezone", default=argparse.SUPPRESS)
     p_au.add_argument("--authorize-device-reboot", action="store_true")
     p_au.add_argument("--local-release-dir", type=Path)
     p_au.add_argument("--offline-only", action="store_true", help="Forbid network downloads when fetching release packs")

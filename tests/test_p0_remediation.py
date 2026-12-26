@@ -739,8 +739,8 @@ def test_p0_5_auth_context_verify_verdicts_and_preflight_gate(
 
     # 5. Android missing su root or missing UFI-TOOLS (:2333/:1146) -> FAIL + non-zero exit
     for bad_android, fail_key in (
-        ({"reachable": True, "slot_suffix": "_a", "su_id": "2000", "ports": ":2333 :1146"}, "android_su_root"),
-        ({"reachable": True, "slot_suffix": "_a", "su_id": "0", "ports": ":2333"}, "android_ufi_services"),
+        ({"reachable": True, "slot_suffix": "_a", "boot_completed": "1", "su_id": "2000", "ports": "*:2333 127.0.0.1:1146"}, "android_su_root"),
+        ({"reachable": True, "slot_suffix": "_a", "boot_completed": "1", "su_id": "0", "ports": "*:2333"}, "android_ufi_services"),
     ):
         ev_bad = evaluate_e2e_checks(
             profile_id="1-android-ufi",

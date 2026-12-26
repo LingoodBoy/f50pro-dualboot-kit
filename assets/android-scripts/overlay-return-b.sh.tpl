@@ -59,6 +59,7 @@ case "$before" in
     *) exit 1 ;;
 esac
 is_disarmed && exit 0
+[ "$(block_hash)" = "$before" ] || exit 1
 printf '%s' "$saved" | /system/bin/base64 -d | \
     /system/bin/dd of="$MISC" bs=32 seek=64 count=1 conv=notrunc 2>/dev/null || exit 1
 sync || exit 1

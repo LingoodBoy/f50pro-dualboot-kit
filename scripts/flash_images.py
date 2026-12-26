@@ -51,6 +51,7 @@ from common import (
     AuthContext,
     align_up,
     allowed_brom_ops_for_slots,
+    android_return_hashes,
     android_trial_fallback_bcab_variants,
     bsp_sync_pairs,
     build_slot_bcab_block,
@@ -411,13 +412,15 @@ class LegacyTimerResume:
     """Profile 1 was written in BROM. Only Profile 3 may still need an Android image."""
 
     init_boot: bytes | None = None
+    # Evidence only. An earlier supplement must never become a new write target.
+    previous_init_boot: bytes | None = None
 
     @property
     def digest(self) -> str | None:
         return sha256_bytes(self.init_boot) if self.init_boot is not None else None
 
 
-def _known_old_timer(script: bytes, slot: str, token: str) -> bool:
+def _known_old_timer(script: bytes, slot: str, token: str, known_good: bytes | None) -> bool:
     """Undo exactly the substitutions made by the old renderer, then identify the complete LF template."""
     if slot not in ("a", "b") or (token and not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", token)):
         return False
@@ -430,11 +433,25 @@ def _known_old_timer(script: bytes, slot: str, token: str) -> bool:
         if script.count(rendered) != 1:
             return False
         script = script.replace(rendered, line)
-    return sha256_bytes(script) in {
+    if sha256_bytes(script) in {
         "f6d45b7db9cfee67cc2c8305db6e2f344432d9d22a335290bbdf3442efb84dd4",  # v1.4.1
         "c286cc363f574f3e4444c85e95b1aa91fabf8fce7e11c37acebae8c09b8ed079",  # 48cf4ea
         "80126a8d1b77cde503a8f2e083d8acd766cc7a1203b8f12e31d1bf52979caf2d",  # ee4695f
-    }
+    }:
+        return True
+    # The next revision pinned the payload and all permitted trial states.
+    # Match those values against this plan before checking the entire template.
+    payload = known_good or b""
+    for line, placeholder, value in (
+        (b'[ "$saved" = "__RETURN_BASE64__" ] || exit 1', b"__RETURN_BASE64__", base64.b64encode(payload)),
+        (b'    __TRIAL_HASHES__) ;;', b"__TRIAL_HASHES__", "|".join(android_return_hashes(slot)).encode()),
+        (b'[ "$(block_hash)" = "__RETURN_SHA256__" ] || exit 1', b"__RETURN_SHA256__", sha256_bytes(payload).encode()),
+    ):
+        rendered = line.replace(placeholder, value)
+        if script.count(rendered) != 1:
+            return False
+        script = script.replace(rendered, line)
+    return sha256_bytes(script) == "c4b0a88ae3ef81bc03ac58ec27cf58bf4b0bd21c8cb27ff5a48cbfab335ded9f"  # 0aa48ab
 
 
 class FlashRecordConflict(ValueError):
@@ -642,7 +659,7 @@ def _verify_android_init_boot_provenance(
             if s_ent["data"] == exp_data:
                 continue
             if (s_name == timer and recorded_plan is not None
-                    and _known_old_timer(s_ent["data"], android_slot, rollback_tok if enable_timer else "")):
+                    and _known_old_timer(s_ent["data"], android_slot, rollback_tok if enable_timer else "", exp_known_bcab)):
                 path, approved = recorded_plan
                 out = Path(plan["out_dir"])
                 if _has_unsafe_link(path) or _has_unsafe_link(out) or path.resolve() != out.resolve() / "flash_plan.json":
@@ -703,14 +720,25 @@ def _verify_android_init_boot_provenance(
         return LegacyTimerResume()
     # Keep the approved image and both receipts intact. Repack only in memory and
     # check the candidate against today's assets without the compatibility path.
-    cand_dedup[timer]["data"] = expected_scripts[timer][1]
-    new_ram = encode_lz4_legacy_stored(encode_newc_cpio(entries))
-    upgraded, _ = repack_boot_v4_with_avb(stock_bytes, ramdisk=new_ram)
+    def repack_with_timer(script: bytes) -> bytes:
+        cand_dedup[timer]["data"] = script
+        new_ram = encode_lz4_legacy_stored(encode_newc_cpio(entries))
+        return repack_boot_v4_with_avb(stock_bytes, ramdisk=new_ram)[0]
+
+    current = expected_scripts[timer][1]
+    # 0aa48ab also left the original plan intact when supplementing v1.4.1.
+    # Reconstruct that exact image only if its pinned template and all fields match.
+    previous = current.replace(b'[ "$(block_hash)" = "$before" ] || exit 1\n', b"")
+    prior_image = None
+    if (previous != current and previous != cand_dedup[timer]["data"]
+            and _known_old_timer(previous, android_slot, rollback_tok, exp_known_bcab)):
+        prior_image = repack_with_timer(previous)
+    upgraded = repack_with_timer(current)
     _verify_android_init_boot_provenance(
         upgraded, stock_bytes, expected_model=expected_model, label=label, plan=plan,
         android_slot=android_slot, openwrt_slot=ow_slot, env_dir=env_dir, backup_misc=backup_misc,
     )
-    return LegacyTimerResume(upgraded)
+    return LegacyTimerResume(upgraded, previous_init_boot=prior_image)
 
 
 def _redact_topology_val(key: str, val: object) -> str:

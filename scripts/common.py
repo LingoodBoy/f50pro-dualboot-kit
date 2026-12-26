@@ -1320,6 +1320,8 @@ def validate_openwrt_bcab(block: bytes, slot: str) -> None:
     if (info["suffix"] != f"_{slot}" or preferred_slot(info) != slot
             or block[13 if slot == "a" else 15] & 1):
         raise ValueError(f"OpenWrt BCAB does not select a bootable _{slot} slot")
+    if not info["slots"][slot]["successful"] and not _is_bootable(info["slots"][opposite_slot(slot)]):
+        raise ValueError("OpenWrt trial BCAB lacks a bootable Android fallback")
 
 
 def build_slot_bcab_block(target_slot: str, *, trial: bool = False, tries: int = 2) -> bytes:
@@ -1383,14 +1385,22 @@ def android_return_hashes(android_slot: str, *, manual: bool = False, stock: byt
         # can be permanent. The unattended rollback must never accept this.
         variants.append((build_slot_bcab_block(android_slot), 0x80, range(8)))
         if stock is not None:
-            hashes.append(sha256_bytes(derive_expected_rollback_bcab(stock, android_slot)))
+            # Preserve all device-specific fields. Allow only a lower counter
+            # or Android marking this very slot successful after the backup.
+            original = derive_expected_rollback_bcab(stock, android_slot)
+            active = original[offset]
+            variants.append((original, active & 0x80, range(((active >> 4) & 7) + 1)))
+            if not active & 0x80:
+                variants.append((original, 0x80, range(8)))
     for base, successful, attempts in variants:
         block = bytearray(base)
         for tries in attempts:
-            block[offset] = successful | (tries << 4) | 15
+            if base != trial and not (successful or tries):
+                continue
+            block[offset] = successful | (tries << 4) | (base[offset] & 15)
             struct.pack_into("<I", block, 28, zlib.crc32(block[:28]))
             hashes.append(sha256_bytes(block))
-    return hashes
+    return list(dict.fromkeys(hashes))
 
 
 def android_trial_fallback_bcab_variants(android_slot: str, openwrt_slot: str, *, max_tries: int = 3) -> frozenset[bytes]:

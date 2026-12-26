@@ -36,7 +36,7 @@ block_hash() {
 }
 before=$(block_hash) || { log "ABORT: unreadable misc"; exit 1; }
 case "$before" in
-  __SWITCH_HASHES__) ;;
+  __SWITCH_SHA256__|__SWITCH_HASHES__) ;;
   *) log "ABORT: unexpected Android boot control"; exit 1 ;;
 esac
 
@@ -70,7 +70,10 @@ abort_switch() {
 touch /cache/.f50pro-switch-linux || abort_switch "cannot record switch"
 sync || abort_switch "sync failed"
 [ "$(block_hash)" = "$before" ] || abort_switch "boot control changed during switch"
-printf '%s' "$saved" | base64 -d | dd of="$MISC" bs=32 seek=64 count=1 conv=notrunc 2>/dev/null || abort_switch "misc write failed"
+# A previous switch may have committed misc and lost power or failed to reboot.
+if [ "$before" != "__SWITCH_SHA256__" ]; then
+  printf '%s' "$saved" | base64 -d | dd of="$MISC" bs=32 seek=64 count=1 conv=notrunc 2>/dev/null || abort_switch "misc write failed"
+fi
 sync || abort_switch "misc sync failed"
 [ "$(block_hash)" = "__SWITCH_SHA256__" ] || abort_switch "misc readback verify failed"
 

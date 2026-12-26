@@ -107,6 +107,32 @@ def test_paths_keep_only_recognised_file_names() -> None:
     assert ir.sanitize_public_text(r"bad D:\a b\张三的照片.zip") == "bad <PATH>"
 
 
+@pytest.mark.parametrize("path", [
+    "C:" r"\Users\O'SampleName\backup\boot_a", r"D:\O'SampleName\backup\boot_a",
+    r"\\store\O'SampleName\backup\boot_a", "/home/O'SampleName/backup/boot_a",
+])
+def test_apostrophe_in_path_does_not_expose_a_name(path):
+    for raw in (f"missing {path}", str(FileNotFoundError(2, "missing", path))):
+        local = sanitize_diagnostic_text(raw)
+        for clean in (local, ir.sanitize_public_text(raw), ir.sanitize_public_text(local)):
+            assert "SampleName" not in clean and "missing" in clean
+        assert "boot_a" in ir.sanitize_public_text(raw)
+
+
+@pytest.mark.parametrize("message", [
+    "adb shell failed rc=1: adb: device 'Sample123' not found",
+    'adb: device "Sample123" not found',
+    "adb -s Sample123 shell failed",
+    "Command '['adb.exe', '-s', 'Sample123', 'shell']' timed out",
+])
+def test_local_worker_log_hides_adb_serial(message):
+    clean = sanitize_diagnostic_text(message)
+    assert "Sample123" not in clean and "adb" in clean
+    assert sanitize_diagnostic_text(clean) == clean
+    envelope = sanitize_diagnostic_text(json.dumps({"message": message}))
+    assert json.loads(envelope)["message"] == clean
+
+
 def test_form_secrets_and_machine_names_are_removed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("USERNAME", "王小明")
     monkeypatch.setenv("COMPUTERNAME", "DESKTOP-ABC")
@@ -220,6 +246,25 @@ def test_exported_report_contains_failure_and_real_model(monkeypatch: pytest.Mon
     assert data["last_failure"]["message"] == "name 'json' is not defined"
     assert (data["usb_radar"]["webui_model"], data["usb_radar"]["webui_version"]) == ("MU3353", "BD_CNMU3353V1.0.0B12")
     assert ir.collect_host_facts(tmp_path)["设备"] == "MU3353 / BD_CNMU3353V1.0.0B12"
+
+
+@pytest.mark.parametrize("secrets", [[], ["true", "null", "ok", "usb"]])
+def test_export_masks_values_without_corrupting_json(monkeypatch, secrets):
+    monkeypatch.setattr("gui.diagnostics.detect_usb_device_state", lambda **kw: {})
+    monkeypatch.setattr("gui.diagnostics.inspect_unisoc_drivers", lambda: {})
+    monkeypatch.setattr("gui.diagnostics.check_disk_space", lambda path: {"ok": True})
+    monkeypatch.setattr("gui.diagnostics.is_windows_admin", lambda: False)
+    failure = ir.describe_failure(**{**JSON_ERROR, "message": "Unsafe spd_dump token: 'SampleTail'\nnext diagnostic"})
+    report = build_sanitized_diagnostic_report(
+        kit_version="v1.4.1", workspace_dir=Path("example"), log_tail="",
+        failure=failure, secrets=[*secrets, "SampleSecret"],
+        last_diag={"code": "SampleSecret"},
+    )
+    assert "SampleTail" not in report and "SampleSecret" not in report
+    data = json.loads(report.split("\n", 1)[1])
+    assert data["disk"]["ok"] is True and data["usb_radar"]["webui_model"] is None
+    assert data["last_failure"]["message"].endswith("<REDACTED>\nnext diagnostic")
+    assert data["last_failure"]["where"] == JSON_ERROR["where"]
 
 
 def test_missed_reboot_names_the_unsupported_model(monkeypatch: pytest.MonkeyPatch) -> None:
