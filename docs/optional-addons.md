@@ -78,6 +78,54 @@ PY
 3. 对设备原先已安装的非 FRP 扩展，只读核对商店清单 ID 与版本、原有启用记录和当前 rootfs 回执是否一致。不得为了测试补装、开关服务、修改配置、挂载存储或插拔外设。缺包记为未安装。FRP 不在实测范围。
 4. 再次核对启用清单摘要及事务状态有无变化。只回传版本、摘要、条件是否满足及未验证项。现有状态、签名通过、默认关闭和真实功能效果分开记录。
 
+## 管理器和商店的只读诊断
+
+管理器、商店和扩展包分别核对。已取得运行时证据时，直接在工具目录读取本地 JSON，路径换成实际文件。无需重连设备或重新运行安装。
+
+```powershell
+python -B scripts/kit.py check-addon-components --evidence .\runtime-candidate-full.json
+```
+
+输入为不超过 64 KiB 的普通 JSON 对象，`manager` 和 `store` 分别为以下两个文件的完整 SHA-256（64 位小写十六进制）。按工具内置的完整摘要重新比较，忽略文件自报的识别结果、包名和其他字段。输出仅显示摘要前 12 位，前缀相同不足以判定匹配。此命令不连接设备，不执行管理器或商店，不生成安装批准。
+
+若没有已有证据，仅③可在上文挂载检查通过且无待处理事务的设备会话中运行以下只读片段。将输出的一行 JSON 作为主机核对输入即可。不要分享完整探测日志、设备标识或配置。
+
+```sh
+/usr/bin/python3 -I -B - <<'PY'
+import hashlib, json, os
+from pathlib import Path
+
+def digest(path, executable=False):
+    p = Path(path)
+    try:
+        if not p.is_file() or p.resolve() != p or (executable and not os.access(p, os.X_OK)):
+            return None
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+    except (OSError, RuntimeError):
+        return None
+
+print(json.dumps(dict(
+    manager=digest("/mnt/mu300-disk/addons/bin/f50pro-addon", True),
+    store=digest("/usr/libexec/f50pro-addon-store.py"),
+)))
+PY
+```
+
+| 结果 | 处理 |
+| --- | --- |
+| `ADDON_MANAGER_BLOCKED` | 管理器未通过，商店摘要匹配。优先核对数据盘管理器的原始交付来源。 |
+| `ADDON_STORE_BLOCKED` | 商店未通过，管理器摘要匹配。核对当前系统镜像所带的商店脚本。 |
+| `ADDON_COMPONENTS_BLOCKED` | 两项均未通过。分别核对各自的来源与完整性。 |
+| `ADDON_COMPONENTS_MATCHED` | 仅两项摘要匹配，离线命令退出 0。仍需核对实际挂载、内核、公钥、事务、包及版本下限，不代表导入成功。 |
+
+拦截时离线命令退出 1。`UNRECOGNIZED` 表示摘要不在受信范围，`UNAVAILABLE` 表示未取得有效摘要，先核对文件路径、链接、权限和证据格式。执行过程的 `CHANGED` 表示与本轮预检不同，即使换成另一个已知版本也立即停止。请保留现场，交维护人员比对可追溯的签名交付物和固定源码，勿自行替换程序、放宽信任列表或重刷。
+
+### 同一次探测还发现包级问题
+
+实际选装受阻时，查看原计划旁 `optional-addons.json` 的 `component_review`。工具只分析已返回的包级证据，不再次连接或尝试导入。`package_evidence` 为 `MATCHED` 表示已选包的这部分证据匹配，`ABSENT` 表示有未安装项，`UNVERIFIED` 需另查公钥、清单、回执或版本记录，`MISSING_FLOOR` 另见 `floor_review`。**任何组件拦截都优先于分批选包。** 整批保持 `INCOMPLETE`，此时没有可建议的重试批次。
+
+2026-12-27 的观察中，挂载复测通过，商店 `88b0f9340ee3…` 匹配。管理器 `3dfadf73ae92…` 与 5 份备份清单一致，但与模块仓 `2ed5f74` 的版本有 5 处差异，涉及模式值解析、暂存文件清理、清单及回执检查。备份能说明当时文件相同，无法证明交付来源。即使 Stage 3 六包及 bluetooth 的包级证据匹配，仍须停止。另查 Stage 2 的 8 个旧包时，还存在下文的版本下限问题。FRP 未纳入此次实机核查。
+
 ## 只读预览
 
 以下示例在工具目录运行。第二条命令中的目录需要替换为本地签名目录。两条命令均不联网或连接设备。
@@ -166,7 +214,7 @@ $report.floor_review | ConvertTo-Json -Depth 4
 
 #### 第三步，仅为未安装的新包另选一批
 
-有候选时，可在 GUI 取消原勾选，仅勾选所需候选并重新预览。收起面板会保留勾选。CLI 在原 `addons` 预览中保留 `--plan`、`--profile` 和 `--addon-dir`，只为所需候选重复传入 `--addon`，不加 `--execute`。确认自动补入的依赖和新 `addons_sha256`。旧批准不能复用，工具不会自动拆批。离线预览不会查询设备，也不会证明旧包已补齐记录。
+仅当管理器、商店及其余运行环境检查通过且有候选时，可在 GUI 取消原勾选，仅勾选所需候选并重新预览。收起面板会保留勾选。CLI 在原 `addons` 预览中保留 `--plan`、`--profile` 和 `--addon-dir`，只为所需候选重复传入 `--addon`，不加 `--execute`。确认自动补入的依赖和新 `addons_sha256`。旧批准不能复用，工具不会自动拆批。离线预览不会查询设备，也不会证明旧包已补齐记录。
 
 若无候选，请停止并交由维护人员复核。不要为消除提示手填下限、开关服务、重装、删包、清事务或重刷分区。
 

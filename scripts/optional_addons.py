@@ -320,6 +320,68 @@ STORE_LIMITS = {
 }
 
 
+def _component_review(info: dict, initial: dict | None = None) -> dict:
+    """Compare complete hashes locally. Remote labels and recognition flags are not evidence."""
+    def identify(name, accepted):
+        digest = info.get(name)
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            return dict(status="UNAVAILABLE", sha256_prefix=None)
+        if initial is not None and digest != initial[name]:
+            status = "CHANGED"
+        else:
+            status = "MATCHED" if digest in accepted else "UNRECOGNIZED"
+        return dict(status=status, sha256_prefix=digest[:12])
+
+    manager = identify("manager", MANAGERS)
+    store = identify("store", STORE_LIMITS)
+    codes = {
+        (True, True): "ADDON_COMPONENTS_MATCHED",
+        (False, True): "ADDON_MANAGER_BLOCKED",
+        (True, False): "ADDON_STORE_BLOCKED",
+        (False, False): "ADDON_COMPONENTS_BLOCKED",
+    }
+    code = codes[manager["status"] == "MATCHED", store["status"] == "MATCHED"]
+    labels = dict(MATCHED="摘要匹配", CHANGED="摘要已变化", UNAVAILABLE="缺少有效摘要",
+                  UNRECOGNIZED="摘要与受信版本不符")
+    notice = f"{code} 管理器{labels[manager['status']]}，商店{labels[store['status']]}。"
+    if code == "ADDON_COMPONENTS_MATCHED":
+        notice += "仅核对两项摘要，尚未确认完整运行环境或选装包。"
+    else:
+        notice += ("停止导入。只读核对 /mnt/mu300-disk/addons/bin/f50pro-addon 和 /usr/libexec/f50pro-addon-store.py "
+                   "与对应签名交付物。保留现场，不替换程序、不重刷。")
+    return dict(code=code, manager=manager, store=store, notice=notice)
+
+
+def check_component_file(path: Path) -> dict:
+    """Host only. Never use an evidence file as install input or approval."""
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate fields")
+        return result
+
+    try:
+        data = json.loads(_read(path, 64 * 1024), object_pairs_hook=unique)
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+    except (ValueError, OSError, RecursionError):
+        raise ValueError("请提供不超过 64 KiB 的普通 JSON 文件，包含 manager 和 store 完整摘要，不可重复键") from None
+    return dict(_component_review(data), runtime_verified=False, install_approved=False)
+
+
+class _ComponentRefusal(RuntimeError):
+    def __init__(self, review: dict):
+        self.review = review
+        super().__init__(review["notice"])
+
+
+def _check_components(info: dict, initial: dict | None = None) -> int:
+    review = _component_review(info, initial)
+    if review["code"] != "ADDON_COMPONENTS_MATCHED":
+        raise _ComponentRefusal(review)
+    return STORE_LIMITS[info["store"]]
+
+
 def _publisher() -> bytes:
     key = bytes.fromhex(po.OPENWRT_RELEASE_PUBKEY_HEX)
     return b"Ed" + hashlib.sha256(key).digest()[:8] + key
@@ -459,6 +521,13 @@ def regular(p):
     if p.is_symlink() or not p.is_file():
         raise ValueError('expected regular file')
     return p.read_bytes()
+def component(p, executable=False):
+    try:
+        if executable and not os.access(p, os.X_OK):
+            return None
+        return sha(regular(p))
+    except (ValueError, OSError):
+        return None
 def load(p):
     return json.loads(regular(p))
 def check(test):
@@ -488,7 +557,7 @@ root = state / 'rootfs' / rid
 check(not os.path.lexists(state / 'pack-switch.json'))
 check(not any((root / 'intents').glob('*.json')))
 check(all(p.is_dir() and p.resolve()==p for p in (base, state, base/'packs', root)))
-check(os.access(base / 'bin/f50pro-addon', os.X_OK) and os.access('/usr/bin/usign', os.X_OK))
+check(os.access('/usr/bin/usign', os.X_OK))
 key = base64.b64decode(regular(cfg/'pubkey.usign').splitlines()[1], validate=True)
 enabled = regular(state/'enabled.list')
 active = {line.strip() for line in enabled.decode().splitlines()}
@@ -503,8 +572,8 @@ for name in params['names']:
     check((name in active) == receipt and (present or not receipt))
     items[name] = dict(active=name in active, floor=floors.get(name, ''), pack=files_for(p) if present else None)
 out = dict(root=sha(rid.encode()), enabled=sha(enabled), items=items, key=sha(key), mount=mount_token,
-           manager=sha(regular(base/'bin/f50pro-addon')),
-           store=sha(regular(Path('/usr/libexec/f50pro-addon-store.py'))),
+           manager=component(base/'bin/f50pro-addon', executable=True),
+           store=component(Path('/usr/libexec/f50pro-addon-store.py')),
            boot=regular(Path('/proc/sys/kernel/random/boot_id')).decode().strip())
 if params['full']:
     release = os.uname().release
@@ -568,9 +637,7 @@ def _check_runtime(info: dict, packages: list[Package]) -> None:
             raise RuntimeError("旧底包 BTF 不匹配")
     elif count not in KERNEL_BUILDS or (info["btf"], info["modules"]) != KERNEL_BUILDS[count][1:]:
         raise RuntimeError("内核 BTF、模块数量或完整模块摘要不匹配")
-    limit = STORE_LIMITS.get(info["store"])
-    if not limit or info["manager"] not in MANAGERS:
-        raise RuntimeError("未核验的商店或管理器版本，拒绝导入扩展")
+    limit = _check_components(info)
     check_support(packages, count, limit)
     if any(p.name in STAGE3 for p in packages) and info.get("image") != KERNEL_BUILDS[268][0]:
         raise RuntimeError("当前槽内核镜像与 Stage 3 参考镜像不一致")
@@ -655,6 +722,37 @@ def _check_items(info: dict, packages: list[Package], *, readback: bool = False)
     return pending
 
 
+def _record_floors(report: dict, packages: list[Package], review: dict) -> None:
+    # A previously verified pack may lose its floor during this batch.
+    report["floor_review"] = review
+    missing = review["missing_floor"]
+    for key in ("imported", "already_present"):
+        report[key] = [name for name in report[key] if name not in missing]
+    report["pending"] = [p.name for p in packages if p.name in report["pending"] or p.name in missing]
+
+
+def _component_refusal(error: _ComponentRefusal, snapshot: dict, packages: list[Package],
+                       report: dict, readback: bool) -> _ComponentRefusal:
+    # Explain independent evidence already in memory. Never probe again or
+    # turn it into a verified installation or a proposed batch on this runtime.
+    review = dict(error.review, phase="readback" if readback else "preflight")
+    report.update(component_review=review, runtime_verified=False)
+    try:
+        absent = _check_items(snapshot, packages)
+    except _MissingAddonFloors as floors:
+        _record_floors(report, packages, dict(floors.review, new_batch_candidates=[]))
+        review["package_evidence"] = "MISSING_FLOOR"
+        review["notice"] += "另有已存包缺版本下限，涉及 " + "、".join(floors.review["missing_floor"]) + "。"
+    except (RuntimeError, ValueError, KeyError, TypeError):
+        review["package_evidence"] = "UNVERIFIED"
+        review["notice"] += "包级证据也未通过，请另核对公钥、包清单、启用回执和版本下限。"
+    else:
+        review["package_evidence"] = "ABSENT" if absent else "MATCHED"
+        review["notice"] += "包级检查发现未安装项。" if absent else "包级证据匹配，仍不能确认整批完成。"
+    report["notice"] = review["notice"]
+    return _ComponentRefusal(review)
+
+
 def _transfer(ssh, p: Package, initial: dict) -> None:
     _, raw, _ = po.ssh_run(ssh, "umask 077; mktemp -d /tmp/f50pro-addon.XXXXXXXXXX")
     folder = raw.strip()
@@ -702,20 +800,24 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
 
     def checked_items(snapshot: dict, *, readback: bool = False) -> list[Package]:
         try:
+            if readback:
+                _check_components(snapshot, initial)
+            else:
+                _check_runtime(snapshot, packages)
+        except _ComponentRefusal as error:
+            refusal = _component_refusal(error, snapshot, packages, report, readback)
+            write_json(report_path, report)
+            raise refusal from None
+        try:
             return _check_items(snapshot, packages, readback=readback)
         except _MissingAddonFloors as error:
-            report["floor_review"] = error.review
-            # A previously verified pack may lose its floor during this batch.
-            missing = error.review["missing_floor"]
-            for key in ("imported", "already_present"):
-                report[key] = [name for name in report[key] if name not in missing]
-            report["pending"] = [p.name for p in packages if p.name in report["pending"] or p.name in missing]
+            _record_floors(report, packages, error.review)
+            report["notice"] = str(error)
             write_json(report_path, report)
             raise
 
     write_json(report_path, report)
     initial = _probe(ssh, packages, True, slot)
-    _check_runtime(initial, packages)
     pending = checked_items(initial)
     if pending:
         tmp, disk = initial["free"]
@@ -730,7 +832,7 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
     for i, p in enumerate(pending):
         _transfer(ssh, p, initial)
         current = _probe(ssh, packages, False)
-        if (any(initial[k] != current[k] for k in ("root", "boot", "enabled", "manager", "store"))
+        if (any(initial[k] != current[k] for k in ("root", "boot", "enabled"))
                 or current.get("mount") != initial.get("mount")
                 or checked_items(current, readback=True) != pending[i + 1:]
                 or current["items"][p.name]["active"] is not False):

@@ -831,3 +831,203 @@ def test_legacy_floor_loss_during_readback_stops_batch(tmp_path, monkeypatch, bu
         oa.install(None, packs, path, PROFILE, "1"*64, "a")
     assert json.loads(path.read_bytes())["floor_review"]["new_batch_candidates"] == [last.name]
     assert info == before
+
+
+# Observation for rejection tests only. The store is pinned, the manager isn't.
+OBSERVED_MANAGER = "3dfadf73ae9298873b335c6fde5a3b2641d9dc5d1d7e331c048dca282d61314d"
+OBSERVED_STORE = "88b0f9340ee38283aa64b30acc04166824287c8d0068a7574d6ef06c5aff5416"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_component_refusal_preserves_independent_package_evidence(tmp_path, monkeypatch, legacy):
+    from gui.diagnostics import diagnose_failure
+
+    assert OBSERVED_MANAGER not in oa.MANAGERS and OBSERVED_STORE in oa.STORE_LIMITS
+    if legacy:
+        packs, info = _legacy_selection()
+        # A new selection must not be recommended while the runtime is blocked.
+        extra = oa.Package("vpn-mesh", oa.CATALOG["vpn-mesh"], INERT,
+                           dict(files=[], requires_paths=[], requires_addons=[]), 7)
+        packs.append(extra)
+        info["items"][extra.name] = dict(pack=None, active=False, floor="")
+    else:
+        packs = [oa.Package(name, oa.CATALOG[name], INERT,
+                            dict(files=[], requires_paths=[], requires_addons=["bluetooth"] if name in oa.BT else []),
+                            len(INERT)) for name in oa.resolve(list(oa.STAGE3))]
+        info = _runtime(packs)
+        for p in packs:
+            info["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
+    info.update(manager=OBSERVED_MANAGER, store=OBSERVED_STORE)
+    before = deepcopy(info)
+    probe = Mock(return_value=info)
+    monkeypatch.setattr(oa, "_probe", probe)
+    monkeypatch.setattr(oa, "_transfer", lambda *a: pytest.fail("unrecognized manager"))
+    with pytest.raises(RuntimeError, match="管理器") as direct:
+        oa._check_runtime(info, packs)
+    assert "商店摘要匹配" in str(direct.value)
+    path = tmp_path / "report.json"
+    with pytest.raises(RuntimeError, match="ADDON_MANAGER_BLOCKED") as error:
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    assert saved["status"] == "INCOMPLETE" and not saved["runtime_verified"]
+    assert not saved["already_present"] and not saved["imported"]
+    assert saved["pending"] == [p.name for p in packs]
+    review = saved["component_review"]
+    assert review["manager"]["status"] == "UNRECOGNIZED" and review["store"]["status"] == "MATCHED"
+    assert review["manager"]["sha256_prefix"] == "3dfadf73ae92" and review["phase"] == "preflight"
+    assert saved["notice"] == str(error.value) and "单独选择" not in saved["notice"]
+    assert review["package_evidence"] == ("MISSING_FLOOR" if legacy else "MATCHED")
+    if legacy:
+        assert saved["floor_review"]["missing_floor"] == list(LEGACY_COUNTS)
+        assert not saved["floor_review"]["new_batch_candidates"]
+        assert "单独选择" not in str(error.value)
+    else:
+        assert "floor_review" not in saved
+    diag = diagnose_failure(str(error.value))
+    assert diag["code"] == "ADDON_MANAGER_BLOCKED" and diag["fix_action"] == "export_diag"
+    assert "管理器" in diag["title"]
+    assert diagnose_failure(str(error.value), failure_report={"boots_half_written": True})["code"] == "FLASH_SAFE_STOP"
+    assert info == before and probe.call_count == 1
+
+
+@pytest.mark.parametrize("manager,store,code", [
+    (sorted(oa.MANAGERS)[0], "a"*64, "ADDON_STORE_BLOCKED"),
+    (OBSERVED_MANAGER, "a"*64, "ADDON_COMPONENTS_BLOCKED"),
+    (OBSERVED_MANAGER, OBSERVED_STORE, "ADDON_MANAGER_BLOCKED"),
+    (None, OBSERVED_STORE, "ADDON_MANAGER_BLOCKED"),
+    (["private detail"], {"private detail": 1}, "ADDON_COMPONENTS_BLOCKED"),
+    ("private detail", OBSERVED_STORE, "ADDON_MANAGER_BLOCKED"),
+    (sorted(oa.MANAGERS)[1], OBSERVED_STORE, "ADDON_COMPONENTS_MATCHED"),
+], ids=["store-only", "both", "manager-only", "missing", "wrong-types", "invalid", "both-known"])
+def test_component_cli_read_only(tmp_path, monkeypatch, capsys, manager, store, code):
+    from gui.diagnostics import diagnose_failure
+
+    for attr in ("_probe", "_transfer", "install", "load_package"):
+        monkeypatch.setattr(oa, attr, lambda *a, **k: pytest.fail("unexpected operation"))
+    monkeypatch.setattr(oa.po, "ssh_run", lambda *a, **k: pytest.fail("SSH"))
+    path = tmp_path / "evidence.json"
+    data = dict(manager=manager, store=store, runtime=True, manager_recognized=True, store_recognized=True,
+                root="private detail", boot="private detail", items={"private detail": {}})
+    blob = json.dumps(data).encode()
+    path.write_bytes(blob)
+    args = ["check-addon-components", "--evidence", str(path)]
+    success = code == "ADDON_COMPONENTS_MATCHED"
+    assert kit.main(args) == (0 if success else 1)
+    raw = capsys.readouterr().out
+    result = json.loads(raw)
+    assert "private detail" not in raw and path.read_bytes() == blob
+    assert result["code"] == code and not result["runtime_verified"] and not result["install_approved"]
+    if not success:
+        assert diagnose_failure(result["notice"])["code"] == code
+        with pytest.raises(RuntimeError, match=code):
+            oa._check_runtime(dict(_runtime([]), **data), [])
+    if manager is None or not isinstance(manager, str) or len(manager) != 64:
+        assert result["manager"]["status"] == "UNAVAILABLE"
+    with pytest.raises(SystemExit) as rejected:
+        kit.main([*args, "--execute"])
+    assert rejected.value.code == 2
+
+
+@pytest.mark.parametrize("field", ["store", "manager"])
+def test_component_change_even_between_pinned_versions_stops_readback(tmp_path, monkeypatch, bundle, field):
+    packs = _packages(bundle, tmp_path, "task-scheduler", "nas-share")
+    info = _runtime(packs)
+    other = next(s for s in (oa.MANAGERS if field == "manager" else oa.STORE_LIMITS) if s != info[field])
+    path = tmp_path / "report.json"
+    calls = []
+
+    def put(ssh, p, initial):
+        calls.append(p.name)
+        info["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
+        info[field] = other
+
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    with pytest.raises(RuntimeError, match="已变化"):
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    review = saved["component_review"]
+    assert review[field]["status"] == "CHANGED" and review["phase"] == "readback"
+    assert saved["status"] == "INCOMPLETE" and not saved["runtime_verified"] and not saved["imported"]
+    assert calls == ["task-scheduler"]
+
+
+@pytest.mark.parametrize("payload", [b"[]", b"{", b'{"manager":"a","manager":"b"}', b" "*65537])
+def test_component_evidence_rejects_ambiguous_or_invalid_json(tmp_path, payload):
+    path = tmp_path / "evidence.json"
+    path.write_bytes(payload)
+    with pytest.raises(ValueError, match="JSON"):
+        oa.check_component_file(path)
+
+
+@pytest.mark.parametrize("issue", ["content", "floor_type", "public_key", "absent"])
+def test_component_block_never_recommends_install_or_overrides_conflicts(tmp_path, monkeypatch, bundle, issue):
+    packs = _packages(bundle, tmp_path, "task-scheduler")
+    p, = packs
+    info = dict(_runtime(packs), manager=OBSERVED_MANAGER, store="0"*64)
+    item = info["items"][p.name]
+    if issue != "absent":
+        item.update(pack=_existing(p), floor=p.pin.version)
+    if issue == "content":
+        item["pack"]["payload"] = "private detail"
+    if issue == "floor_type":
+        item["floor"] = {"private detail": True}
+    if issue == "public_key":
+        info["key"] = "private detail"
+    path = tmp_path / "report.json"
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", lambda *a: pytest.fail("blocked components"))
+    with pytest.raises(RuntimeError, match="ADDON_COMPONENTS_BLOCKED") as err:
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    assert saved["component_review"]["package_evidence"] == ("ABSENT" if issue == "absent" else "UNVERIFIED")
+    assert "floor_review" not in saved and "private detail" not in path.read_text(encoding="utf-8")
+    assert "private detail" not in str(err.value) and "单独选择" not in saved["notice"]
+
+
+def test_component_and_floor_change_together_revokes_prior_confirmation(tmp_path, monkeypatch, bundle):
+    packs = _packages(bundle, tmp_path, "task-scheduler", "nas-share")
+    first, second = packs
+    info = _runtime(packs)
+    info["items"][first.name].update(pack=_existing(first), floor=first.pin.version, active=True)
+    path = tmp_path / "report.json"
+
+    def put(ssh, package, initial):
+        assert package == second
+        info["items"][first.name]["floor"] = ""
+        info["items"][second.name].update(pack=_existing(second), floor=second.pin.version)
+        info["manager"] = OBSERVED_MANAGER
+
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    with pytest.raises(RuntimeError, match="ADDON_MANAGER_BLOCKED"):
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    assert saved["component_review"]["phase"] == "readback"
+    assert saved["floor_review"]["missing_floor"] == [first.name]
+    assert saved["pending"] == [first.name, second.name] and not saved["already_present"] and not saved["imported"]
+
+
+@pytest.mark.parametrize("fault", ["missing", "link", "no_exec", "read_error", "normal"])
+def test_component_probe_keeps_regular_file_and_executable_checks(fault):
+    # Exercise the exact remote helpers without evaluating the device paths.
+    import ast
+
+    functions = [node for node in ast.parse(oa._PROBE).body
+                 if isinstance(node, ast.FunctionDef) and node.name in {"sha", "regular", "component"}]
+    fake_os = Mock(X_OK=os.X_OK)
+    fake_os.access.return_value = fault != "no_exec"
+    env = {"os": fake_os, "hashlib": hashlib}
+    exec(compile(ast.Module(body=functions, type_ignores=[]), "<component-probe>", "exec"), env)
+    target = Mock()
+    target.is_symlink.return_value = fault == "link"
+    target.is_file.return_value = fault != "missing"
+    target.read_bytes.return_value = INERT
+    if fault == "read_error":
+        target.read_bytes.side_effect = OSError("private detail")
+    digest = hashlib.sha256(INERT).hexdigest()
+    assert env["component"](target, executable=True) == (digest if fault == "normal" else None)
+    fake_os.access.assert_called_once_with(target, os.X_OK)
+    if fault in ("missing", "link", "no_exec"):
+        target.read_bytes.assert_not_called()
+    assert env["component"](target) == (digest if fault in ("normal", "no_exec") else None)

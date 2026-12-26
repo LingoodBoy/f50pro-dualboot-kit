@@ -1318,6 +1318,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--acknowledge-partial-write", action="store_true", help="Explicitly acknowledge a detected partial write")
 
     sub.add_parser("print-addon-mount-check", help="只打印设备端的只读挂载检查脚本，不连接设备")
+    p_components = sub.add_parser("check-addon-components", help="只读比对本地证据中的扩展管理器和商店摘要")
+    p_components.add_argument("--evidence", type=Path, required=True, help="含 manager 与 store 的 JSON 文件")
     p_check = sub.add_parser("check-addon-archives", help="离线核对扩展归档摘要和外签，不解包或生成安装批准")
     p_check.add_argument("--addon-dir", type=Path, required=True)
     p_check.add_argument("--addon", action="append", required=True, metavar="ID")
@@ -1686,6 +1688,10 @@ def main(argv: list[str] | None = None) -> int:
     elif cmd == "print-addon-mount-check":
         print(oa.mount_check_script())
         return 0
+    elif cmd == "check-addon-components":
+        out = oa.check_component_file(_rel(args.evidence))
+        if out["code"] != "ADDON_COMPONENTS_MATCHED":
+            exit_code = 1
     elif cmd == "check-addon-archives":
         out = oa.check_archives(args.addon_dir, args.addon)
     elif cmd == "addons":

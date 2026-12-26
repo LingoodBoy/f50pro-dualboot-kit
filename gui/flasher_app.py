@@ -4546,7 +4546,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     fail_rep = lock.failure_report()
                     released = lock.settle_failure(rc=rc, has_failure_report=fail_rep is not None)
                     diag = diagnose_failure(out, failure_report=fail_rep)
-                    if released and diag["code"] != "ADDON_FLOOR_MISSING":
+                    if released and not diag["code"].startswith("ADDON_"):
                         done = _partitions_already_written(cfg["session_dir"], approved_sha)
                         self.log_from_worker(
                             "[INFO] 分区已经写好并核对通过。解决下面的问题后再点「③ 开始正式刷入」，可以接着做后面的步骤。"
