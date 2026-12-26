@@ -680,9 +680,8 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
 
     rb_exp = Path(plan_rb["rollback_file"]).read_bytes()
     weird_bc = bytearray(build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=3))
-    # Exercise the snapshot override using unexpected reserved bits. A set
-    # verity_corrupted bit is a hard stop even with --allow-unexpected-misc.
-    weird_bc[13] = 0x62
+    # An unexpected priority can be overridden. Damage and reserved bits cannot.
+    weird_bc[14] = 0x31
     struct.pack_into("<I", weird_bc, 28, zlib.crc32(bytes(weird_bc[:28])) & 0xFFFFFFFF)
     weird_misc = bytearray((synthetic_env["backup_dir"] / "misc").read_bytes())
     weird_misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = bytes(weird_bc)

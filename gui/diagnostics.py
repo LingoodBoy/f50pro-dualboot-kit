@@ -1684,9 +1684,22 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
     text = log_text or ""
     low = text.lower()
 
+    keep_power = [
+        "保持供电，保持 USB 连接，不要重启、换线或换接口。保存原工作目录和备份。",
+        "在「故障修复与急救中心」只读核查中断记录和启动槽，导出脱敏诊断报告。确认安全启动目标后再操作。",
+    ]
     if isinstance(failure_report, dict):
         incomplete = failure_report.get("boots_half_written") is True
         uncertain = "slot_switched" in failure_report and failure_report["slot_switched"] is None
+        if not (incomplete or uncertain) and failure_report.get("safe_abort_reboot") is False:
+            return {
+                "code": "FLASH_SAFE_STOP",
+                "title": "未能确认下次启动安全",
+                "cause": "当前记录不允许自动复位。即使本次没有写入，原有启动槽也可能无法使用。",
+                "steps": keep_power,
+                "fix_action": "export_diag",
+                "fix_label": "导出脱敏诊断报告",
+            }
         if incomplete or uncertain:
             return {
                 "code": "FLASH_SAFE_STOP",
@@ -1848,10 +1861,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "code": "RESCUE_SAFE_STOP",
             "title": "启动槽位急救读回校验未通过（未发送重启）",
             "cause": "向 misc+2048 写入 32 字节后读回内容与预期不一致，工具已原地停止且没有重启设备，写前 misc 已保存在 rescue-run/pre_rescue_misc.bin。",
-            "steps": [
-                "不要拔线，先检查 USB 线与接口，然后彻底断电 5 秒以上重新插回。",
-                "回到「④ 故障修复与急救中心 → 1」重新只读检测后再修复；仍失败请导出脱敏诊断报告。",
-            ],
+            "steps": keep_power,
             "fix_action": "export_diag",
             "fix_label": "导出脱敏诊断报告",
         }
@@ -1901,15 +1911,11 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
     ):
         return {
             "code": "WRITTEN_RESET_UNCONFIRMED",
-            "title": "已经写完并核对通过，只差重启",
-            "cause": "写入和读回核对都已通过，但最后的重启指令没有确认送达，设备还停在刷机模式。",
-            "steps": [
-                "拔掉 F50 Pro 的 USB 线，确保完全断电 5 秒以上，再插回电脑正常开机。",
-                "等待约 30 秒，看顶部雷达识别到的是哪个系统。",
-                "如果刚才是在正式刷机，开机后再次点「③ 开始正式刷入」，会接着完成剩下的配置。",
-            ],
+            "title": "重启指令未确认送达",
+            "cause": "请核对完整的读回结果及启动状态，设备可能仍停在刷机模式。",
+            "steps": keep_power,
             "fix_action": "refresh_radar",
-            "fix_label": "断电重插后刷新设备状态",
+            "fix_label": "刷新设备状态",
         }
 
     if "fell back to openwrt" in low:
@@ -1994,15 +2000,11 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
     if not written and re.search(r"(?:\b0x8b\b.*\bwrong mode\b|\bwrong mode\b.*\b0x8b\b|(?:fdl|bsl|spd_dump)[^\n]*\b0x8b\b|\bwrong mode\b)", low):
         return {
             "code": "FDL2_STUCK_0X8B",
-            "title": "设备停留在 FDL2 状态（0x8b wrong mode），需拔线断电重启",
+            "title": "设备可能停留在 FDL2 状态（0x8b wrong mode）",
             "cause": "上一次刷机/备份中途失败或退出时设备常驻在 FDL2 状态，F50 Pro 持续通电无法从头重新握手 SPRD4/BROM。",
-            "steps": [
-                "彻底拔掉 F50 Pro 的 USB 数据线，完全断电等待 5 秒以上。",
-                "重新直插电脑主板后置 USB 口，等待约 20 秒待顶部雷达识别回设备。",
-                "再重新执行原操作（不会覆盖已校验好的备份）。",
-            ],
-            "fix_action": "refresh_radar",
-            "fix_label": "断电重插后刷新设备状态",
+            "steps": keep_power,
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
         }
 
     usb_bounce_hits = sum(
@@ -2022,7 +2024,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
                 "如设备处于开机无限重启循环：到「④ 故障修复与急救中心 → 1. 疯狂跳 USB 连接」先只读检测槽位，"
                 "执行修复前必须核验本机完整备份、分区表与设备身份。仅改写 misc+2048 的 32 字节启动控制块并读回核验。",
                 "仍然抓不到时先点下方「一键安装/修复展锐驱动」确认 1782:4D00 / 1782:4D03 为 WinUSB，"
-                "并更换数据线 / USB 口；必要时彻底断电 5 秒以上后再插回重试。",
+                "保持供电，先核实启动状态。",
             ],
             "fix_action": "install_drivers",
             "fix_label": "一键安装/修复展锐驱动",
@@ -2035,7 +2037,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "cause": "常见原因：① 展锐 WinUSB 驱动未装或被旧串口驱动 (SPRD U2S Diag) 抢占；② 数据线/USB 口不稳定；③ 设备没有触发重启。",
             "steps": [
                 "先点下方「一键安装/修复展锐驱动」确保 1782:4D00 与 1782:4D03 已预装 WinUSB。",
-                "在「② 方案与密码设置」确认原厂后台地址（自动识别或手动 IP）与密码验证通过；换主板后置 USB 口重试。",
+                "保持供电和 USB 连接。在「② 方案与密码设置」核对原厂后台地址与密码验证结果，先确认启动状态。",
                 "如曾装过老版展锐串口驱动，设备重启进下载口时需在设备管理器卸载 SPRD U2S Diag 或用 Zadig 替换为 WinUSB。",
             ],
             "fix_action": "install_drivers",
@@ -2079,14 +2081,11 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             }
         return {
             "code": "FLASH_PREWRITE_STUCK_FDL2",
-            "title": "写前安全拦截（0 写入，原系统完整），但设备仍停留在 FDL2",
-            "cause": "写前安全校验未通过，未写入任何字节，原系统完全无损；但 FDL2 重启指令未能确认送达，F50 Pro 持续通电时会停留在 FDL2 状态。",
-            "steps": [
-                "彻底拔掉 F50 Pro USB 数据线，完全断电等待 5 秒以上后重新插回电脑主板后置口。",
-                "等待约 20 秒待顶部雷达识别回设备后，再根据失败原因处理或重试。",
-            ],
-            "fix_action": "refresh_radar",
-            "fix_label": "断电重插后刷新设备状态",
+            "title": "写前安全拦截，未确认重启",
+            "cause": "本次未写入设备，仍需确认下一启动槽和此前的写入状态。",
+            "steps": keep_power,
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
         }
 
     if failure_report or "flash_failure_report.json" in low or "rollback_failure_report.json" in low or ("readback" in low and "mismatch" in low):
@@ -2094,11 +2093,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "code": "FLASH_SAFE_STOP",
             "title": "刷写或读回校验中途暂停",
             "cause": "写入或读回校验没有完成，需核实分区与启动状态。",
-            "steps": [
-                "切勿慌张反复插拔断电！先检查 USB 线是否松动并更换主板后置口。",
-                "重试前先拔线，完全断电 5 秒以上再插回一次：设备还停在刷机模式，不断电会连不上。",
-                "排查完线材后可先重新核对干跑预览再重试，或到「④ 故障修复与急救中心」用「1. 启动槽位急救」或「5. 受控切回原厂安卓」恢复。",
-            ],
+            "steps": keep_power,
             "fix_action": "export_diag",
             "fix_label": "导出脱敏诊断报告",
         }
@@ -2145,7 +2140,7 @@ def secret_spellings(secrets: list[str] | None) -> list[str]:
 _PRIVATE_JSON_KEYS = frozenset(
     "password webui_password wifi_password root_password wifi_ssid sta_ssid ssid passwd pwd psk wifi_key "
     "密码 口令 passphrase secret token api_key authorization cookie imei meid iccid imsi sn serial pnp_id "
-    "pnpdeviceid instanceid".split()
+    "pnpdeviceid instanceid key key1 key2 key3 key4".split()
 )
 
 
@@ -2163,7 +2158,8 @@ def _scrub_adb_serials(text: str) -> str:
     # Copied tables can lose their tabs. Preserve common standalone errors
     # without assuming that a serial must contain a digit.
     text = re.sub(
-        r"(?m)^([ \t]*)(?!(?:no device|device offline|device unauthorized)[ \t]*\r?$)[A-Za-z0-9._:-]+"
+        r"(?m)^([ \t]*(?:\[[^\]\r\n]{1,64}\][ \t]*){0,4})"
+        r"(?!(?:no device|device offline|device unauthorized)[ \t]*\r?$)[A-Za-z0-9._:-]+"
         r"(?=[ \t]+(?:no permissions\b|(?:device|offline|unauthorized|authorizing|recovery|bootloader|sideload|rescue)"
         r"(?:[ \t]+(?:usb|product|model|device|transport_id):|[ \t]*\r?$)))",
         r"\1<SERIAL>",

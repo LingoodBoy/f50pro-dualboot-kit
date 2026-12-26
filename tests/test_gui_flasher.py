@@ -651,7 +651,8 @@ def test_controlled_rollback_a_write_before_guard_digest_binding_and_unconfirmed
             execute=True,
             active_session=weird_sess,
         )
-    assert weird_sess.wrote is False and weird_sess.closed_reboot is True
+    # Slot A has priority 5, below B. Its suffix does not prove it would boot next.
+    assert weird_sess.wrote is False and weird_sess.closed_reboot is False
 
     # 1b. Real live _b BCAB whose tries_remaining decremented (e.g. tries=2) MUST be accepted cleanly!
     dec_b = bytearray((out_dir / "stage3" / "misc_trial_b.bin").read_bytes())
@@ -1447,6 +1448,17 @@ def test_issue1_symmetric_post_ota_android_b_openwrt_a_initramfs_build_rollback_
     sess_rearmed.read_part = lambda part, sz, _fn: (
         sess_rearmed.live_misc[:sz] if part == "misc" else (noncanon_bdir / part).read_bytes()[:sz]
     )
+    # Even a valid runtime block must not silently discard the approved reserved bits.
+    before = sess_rearmed.live_misc
+    with pytest.raises(RuntimeError, match="reserved bytes"):
+        execute_rollback_a(
+            plan2_nc_p, tools_dir=tools_copy, expected_plan_sha256=dry_rb_nc["plan_sha256"],
+            expected_rollback_sha256=dry_rb_nc["rollback_sha256"], execute=True, active_session=sess_rearmed,
+        )
+    assert sess_rearmed.live_misc == before and not sess_rearmed._reset_written
+    rearmed_a[15:28] = noncanon_stock_bc[15:28]
+    struct.pack_into("<I", rearmed_a, 28, zlib.crc32(bytes(rearmed_a[:28])) & 0xFFFFFFFF)
+    sess_rearmed.live_misc = before[:2048] + bytes(rearmed_a) + before[2080:]
     rb_rearmed = execute_rollback_a(
         plan2_nc_p,
         tools_dir=tools_copy,
@@ -1466,7 +1478,8 @@ def test_issue1_symmetric_post_ota_android_b_openwrt_a_initramfs_build_rollback_
         def __init__(self) -> None:
             super().__init__()
             # Live device switched to _a after backup (backup had _b) -> MUST abort before any partition write!
-            self.live_misc = bytes(stock_misc_b[:2048]) + build_slot_bcab_block("a", trial=False) + bytes(stock_misc_b[2080:])
+            # Keep B bootable to reach the independent unexpected-slot guard.
+            self.live_misc = bytes(stock_misc_b[:2048]) + build_slot_bcab_block("a", trial=True, tries=6) + bytes(stock_misc_b[2080:])
         def cmd(self, args: list[object], _ok: str, **kw: object) -> str:
             written_cmds.append(list(args))
             return "ok"

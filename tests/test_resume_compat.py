@@ -59,6 +59,14 @@ def test_old_preview_and_resume_keep_original_plan_and_receipts(monkeypatch, syn
             kit.main([*argv, "--expected-resume-init-boot-sha256", "0" * 64])
         assert not done
         argv.extend(["--expected-resume-init-boot-sha256", digest])
+        with monkeypatch.context() as capture:
+            final = []
+            capture.setattr(kit, "provision_android", lambda **kw: final.append(kw) or {"returned_to_openwrt": True})
+            capture.setattr(kit, "verify_environment", lambda **kw: final.append(kw) or {"overall_status": "PASS"})
+            assert kit.main([*argv, "--usb-net-mode", "rndis"]) == 0
+            assert [kw["expected_usb_net_mode"] for kw in final] == ["rndis", "rndis"]
+            assert not final[0]["usb_net_persist"]
+            done.clear()
     assert kit.main(argv) == 0
     assert done == (["android"] if profile == PROFILE_1 else ["openwrt", "android"])
     current = read_json(session / "auto_execution_report.json")
@@ -221,9 +229,14 @@ def test_resume_after_switch_selected_openwrt_but_sync_failed(monkeypatch, synth
     assert events == ["retry", "unit"] and not (out / "android_provision_report.json").exists()
     assert read_json(state) == record
     events.clear()
-    result = provision()
+    with pytest.raises(RuntimeError, match="USB network mode"):
+        provision(expected_usb_net_mode="rndis")
+    assert read_json(state) == record and not (out / "android_provision_report.json").exists()
+    events.clear()
+    monkeypatch.setattr(pa, "_probe_remote_identity_and_usb_mode", lambda *_: {"linux_slot": "b", "usb_mode": "rndis"})
+    result = provision(expected_usb_net_mode="rndis")
     assert result["returned_to_openwrt"] and result["resumed_openwrt_return"]
-    assert events == ["retry", "unit"] and ssh.close.call_count == 2
+    assert events == ["retry", "unit"] and ssh.close.call_count == 3
     assert read_json(state)["status"] == "ANDROID_PROVISIONED"
 
 

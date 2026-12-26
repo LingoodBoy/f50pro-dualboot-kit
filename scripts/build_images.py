@@ -40,6 +40,7 @@ from common import (
     opposite_slot,
     parse_avb_footer,
     parse_boot_control,
+    require_android_fallback,
     parse_dhtb_header,
     parse_newc_cpio,
     parse_simghdr,
@@ -1677,17 +1678,9 @@ def build_profile(
 
     misc_live = (backup_dir / "misc").read_bytes()[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
     misc_live_info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + misc_live)
-    canonical_and_bcab = build_slot_bcab_block(effective_android_slot, trial=False)
-    and_slot_bootable = bool(
-        misc_live_info["slots"][effective_android_slot]["successful"]
-        or misc_live_info["slots"][effective_android_slot]["tries_remaining"]
-    )
+    require_android_fallback(misc_live_info, effective_android_slot)
     rollback_bcab = derive_expected_rollback_bcab(misc_live, effective_android_slot)
-    trial_base = (
-        misc_live
-        if (misc_live_info.get("suffix") in (f"_{effective_android_slot}", f"_{effective_openwrt_slot}") and and_slot_bootable)
-        else canonical_and_bcab
-    )
+    trial_base = misc_live
 
     rollback_path: Path | None = None
     initramfs_retargeted = False

@@ -243,7 +243,8 @@ def test_classify_live_slots_factory_unit_empty_super_b_zero_writes(tmp_path: Pa
     sess = FakeSess(dev)
     rep = rt.classify_live_slots(work, active_session=sess)
 
-    assert rep["device_mutated"] is False and rep["reset_sent"] is True and sess.closed_reboot is True
+    assert rep["device_mutated"] is False and rep["reset_blocked"] and not rep["reset_sent"]
+    assert sess.closed_reboot is False
     assert rep["f50pro_compatible"] is True and rep["partition_count"] == len(dev.table)
     a, b = rep["slots"]["a"], rep["slots"]["b"]
     assert a["os"] == "android" and a["bootable"] is True
@@ -379,7 +380,7 @@ def test_factory_unit_empty_super_b_preview_refusals_and_32_byte_rescue(tmp_path
 
     prev, psess = _preview(dev, work)
     assert prev["status"] == "RESCUE_PREVIEW_READY" and prev["dry_run"] is True and prev["device_mutated"] is False
-    assert psess.closed_reboot is True and prev["reset_sent"] is True and dev.writes == []
+    assert psess.closed_reboot is False and prev["reset_blocked"] and not prev["reset_sent"] and dev.writes == []
     assert [(t["slot"], t["effective_mode"]) for t in prev["targets"]] == [("a", "android_permanent")]
     assert prev["targets"][0]["recommended"] is True and "槽位 _a · 原厂安卓（有效，推荐）" in prev["targets"][0]["label_zh"]
     assert [u["slot"] for u in prev["unbootable_slots"]] == ["b"]
@@ -595,7 +596,7 @@ def test_unexpected_misc_drift_refused_with_zero_writes(tmp_path: Path, drift: A
     assert dev.writes == []
     rep = json.loads((work / "rescue-run" / "rescue_failure_report.json").read_text(encoding="utf-8"))
     assert rep["status"] == "RESCUE_FAILED" and rep["device_mutated"] is False
-    assert rep["failed_stage"] == "verify_misc_preimage" and rep["safe_abort_reboot"] is True and rep["reset_sent"] is True
+    assert rep["failed_stage"] == "verify_misc_preimage" and not rep["safe_abort_reboot"] and not rep["reset_sent"]
 
 
 def test_target_no_longer_bootable_on_live_unit_refused(tmp_path: Path) -> None:

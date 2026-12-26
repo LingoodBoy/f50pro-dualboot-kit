@@ -47,11 +47,12 @@ from common import (
 )
 from host_network import audit_default_routes, public_route_audit
 from provision_android import (
-    ANDROID_SERVICE_PROCESSES, _adb, _su, android_service_endpoints, android_services_verified,
+    ANDROID_SERVICE_LISTENERS, ANDROID_SERVICE_PROCESSES, _adb, _su, android_service_endpoints, android_services_verified,
     resolve_android_su_bin, ttyd_listeners_are_bound,
 )
 from provision_openwrt import (
     USB_STATUS_FIELD, connect_ssh, live_usb_mode, ssh_run, verify_openwrt_target_identity, verify_target_identity_with_runner,
+    validate_usb_net_request,
 )
 
 
@@ -267,8 +268,45 @@ def _probe_openclash(ssh, report: dict[str, Any]) -> bool:
     return has_9090 and report["openclash_dns_ok"]
 
 
+_LUCI_MARKUP = re.compile(
+    r"""<!--.*?-->|<!doctype\s+[^<>]*>|<([a-z][\w:-]*)(?=[\s/>])((?:[^<>"']|"[^"]*"|'[^']*')*)>|<([a-z!])""",
+    re.I | re.S,
+)
+_LUCI_ATTR = re.compile(r"""([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?""")
+
+
+def _luci_tags(body: str):
+    """Scan only the bounded login-page subset. ABI 2 Windows lacks html.parser."""
+    pos = 0
+    while match := _LUCI_MARKUP.search(body, pos):
+        pos = match.end()
+        if match[3]:
+            raise ValueError("Incomplete LuCI markup")
+        if not match[1]:
+            continue
+        tag = match[1].lower()
+        if tag in ("script", "style", "textarea", "title"):
+            end = re.compile(r"</" + tag + r"\s*>", re.I).search(body, pos)
+            if not end:
+                raise ValueError("Incomplete LuCI raw text")
+            pos = end.end()
+        if tag not in ("script", "base", "form", "input", "button", "meta"):
+            continue
+        attrs = {}
+        for field in _LUCI_ATTR.finditer(match[2]):
+            key = field[1].lower()
+            if key in attrs:
+                raise ValueError("Ambiguous LuCI attribute")
+            value = field[2] or field[3] or field[4] or ""
+            if key in ("action", "href", "formaction", "http-equiv", "content", "src"):
+                value = value.replace("&amp;", "&")
+                if re.search(r"&(?:#|\w+;)", value):
+                    raise ValueError("Ambiguous LuCI destination")
+            attrs[key] = value
+        yield tag, attrs
+
+
 def _probe_luci(host: str, report: dict[str, Any]) -> bool:
-    from html.parser import HTMLParser
 
     for key in ("luci_http_status", "luci_http_error"):
         report.pop(key, None)
@@ -278,6 +316,8 @@ def _probe_luci(host: str, report: dict[str, Any]) -> bool:
     expected_host = urllib.parse.urlsplit(url).hostname
 
     def local_path(location: str) -> str:
+        if "\\" in location or location.strip().startswith("///"):
+            return ""
         target = urllib.parse.urlsplit(urllib.parse.urljoin(url, location))
         if not _local_http_target(target, expected_host):
             return ""
@@ -287,35 +327,27 @@ def _probe_luci(host: str, report: dict[str, Any]) -> bool:
         path = local_path(location)
         return path == "/cgi-bin/luci" or path.startswith("/cgi-bin/luci/")
 
-    class LuCIPage(HTMLParser):
-        def __init__(self):
-            super().__init__()
-            self.detected = False
-            self.off_device = False
-            self.fields: set[str] = set()
-
-        def handle_starttag(self, tag, attrs):
-            attr = dict(attrs)
-            # A foreign base changes even root-relative actions. Login input
-            # names must never override a form that submits to another host.
-            if tag in ("base", "form"):
-                destination = attr.get("href" if tag == "base" else "action")
-                if destination and not local_path(destination):
-                    self.off_device = True
-            if self.detected or self.off_device:
-                return
-            if tag == "meta" and (attr.get("http-equiv") or "").lower() == "refresh":
-                # OpenWrt's index page commonly uses a meta refresh instead of a 302.
-                match = re.search(r";\s*url\s*=\s*(.+)", attr.get("content") or "", re.I)
-                if match:
-                    self.detected = points_to_luci(match.group(1).strip().strip("'\""))
-            elif tag == "form":
-                self.detected = points_to_luci(attr.get("action") or "")
-            elif tag == "script":
-                self.detected = local_path(attr.get("src") or "") == "/luci-static/resources/luci.js"
-            elif tag == "input":
-                self.fields.add(attr.get("name") or "")
-                self.detected = {"luci_username", "luci_password"}.issubset(self.fields)
+    def login_page(body: str) -> bool:
+        detected = False
+        fields: set[str] = set()
+        for tag, attr in _luci_tags(body):
+            # Check every destination, even after seeing a valid login page.
+            dest = attr.get({"base": "href", "form": "action", "input": "formaction",
+                             "button": "formaction"}.get(tag, ""), "")
+            if tag == "meta" and attr.get("http-equiv", "").strip().lower() == "refresh":
+                redirect = re.fullmatch(r"\s*\d+(?:\.\d+)?\s*[;,]\s*(?:url\s*=\s*)?(.+)", attr.get("content", ""), re.I | re.S)
+                if not redirect:
+                    return False
+                dest = redirect[1].strip().strip("'\"")
+            if dest and not local_path(dest):
+                return False
+            if tag in ("meta", "form") and dest and points_to_luci(dest):
+                detected = True
+            if tag == "script" and local_path(attr.get("src", "")) == "/luci-static/resources/luci.js":
+                detected = True
+            if tag == "input":
+                fields.add(attr.get("name", ""))
+        return detected or {"luci_username", "luci_password"}.issubset(fields)
 
     try:
         request = urllib.request.urlopen
@@ -339,9 +371,8 @@ def _probe_luci(host: str, report: dict[str, Any]) -> bool:
             if resp.status == 302 and not isinstance(resp, urllib.error.HTTPError):
                 report["luci_login_detected"] = points_to_luci(resp.headers.get("Location", ""))
             elif resp.status in (200, 403):
-                page = LuCIPage()
-                page.feed(resp.read(32768).decode("utf-8", errors="replace"))
-                report["luci_login_detected"] = page.detected and not page.off_device
+                body = resp.read(32769)
+                report["luci_login_detected"] = len(body) <= 32768 and login_page(body.decode("utf-8", errors="replace"))
     except Exception as exc:
         report["luci_http_error"] = str(exc)
     return _luci_answers(report)
@@ -398,9 +429,7 @@ def _probe_android(
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         su_bin = "su"
     q_id = shlex.quote("id -u")
-    q_ports = shlex.quote(
-        "(ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null) | grep -E ':(2333|1146)([[:space:]]|$)'"
-    )
+    q_ports = shlex.quote(ANDROID_SERVICE_LISTENERS)
     for key, args in (
         ("slot_suffix", ["shell", "getprop", "ro.boot.slot_suffix"]),
         ("boot_completed", ["shell", "getprop", "sys.boot_completed"]),
@@ -438,6 +467,7 @@ def evaluate_e2e_checks(
     android: dict[str, Any],
     check_openclash: bool = False,
     expected_active_os: str = "auto",
+    expected_usb_net_mode: str = "auto",
     expected_openwrt_slot: str = "_b",
     expected_android_slot: str = "_a",
 ) -> dict[str, Any]:
@@ -494,6 +524,13 @@ def evaluate_e2e_checks(
         test_ow, test_an = need_ow, need_and
 
     # 1. OpenWrt checks
+    validate_usb_net_request(expected_usb_net_mode, False)
+    if need_ow and test_ow and expected_usb_net_mode not in ("auto", "preserve"):
+        actual = openwrt.get("usb_mode") or "unknown"
+        checks["openwrt_usb_net_mode"] = _rec(
+            "PASS" if ow_reachable and actual == expected_usb_net_mode else "FAIL",
+            f"usb_mode={actual} (expected {expected_usb_net_mode})",
+        )
     if not need_ow:
         checks["openwrt_ssh"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
         checks["openwrt_slot_b"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
@@ -610,6 +647,7 @@ def verify_environment(
     credentials_file: Path | None = None,
     profile_id: str | None = None,
     expected_active_os: str = "auto",
+    expected_usb_net_mode: str = "auto",
     tools_dir: Path = DEFAULT_TOOLS_DIR,
     check_openclash: bool = False,
     serial: str | None = None,
@@ -721,6 +759,7 @@ def verify_environment(
         android=an,
         check_openclash=check_openclash,
         expected_active_os=active_os,
+        expected_usb_net_mode=expected_usb_net_mode,
         expected_openwrt_slot=eff_ow,
         expected_android_slot=eff_and,
     )

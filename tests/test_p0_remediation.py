@@ -984,6 +984,7 @@ def test_real_b15_openwrt_cmdline_board_id_and_device_usb_get(tmp_path: Path) ->
     assert any("device-usb set-net 'rndis' once 1" in c for c in captured)
 
 
+@pytest.mark.usefixtures("bootable_stock")
 def test_brom_backup_retries_only_pre_handshake_connection_race(
     synthetic_env: dict[str, Path], tmp_path: Path
 ) -> None:
@@ -1006,20 +1007,23 @@ def test_brom_backup_retries_only_pre_handshake_connection_race(
     # Case 1: attempt 1 hits pre-handshake 'Connection failed'; attempt 2 succeeds cleanly
     p1 = _RaceProc(["Waiting for boot_diag/cali_diag/dl_diag connection (120s)\n", "Connection failed\n"], rc=1)
     p2 = _RaceProc(
-        ["Waiting for boot_diag/cali_diag/dl_diag connection (120s)\n", 'BSL_REP_VER: "SPRD4:AutoD\\0"\n', "save dir is ...\n"],
+        ["Waiting for boot_diag/cali_diag/dl_diag connection (120s)\n", 'BSL_REP_VER: "SPRD4:AutoD\\0"\n']
+        + ["save dir is ...\n"] * 3,
         rc=0,
     )
     out1 = tmp_path / "bak_retry_ok"
     calls = {"n": 0}
 
     def _spawn1(*a, **k):
+        import shutil
         calls["n"] += 1
+        if calls["n"] == 2:
+            shutil.copytree(synthetic_env["backup_dir"], out1, dirs_exist_ok=True)
         return p1 if calls["n"] == 1 else p2
 
     with (
         patch("brom_backup.build_spd_invocation", return_value=([str(fake_exe)], {"mode": "direct"})),
         patch("brom_backup.subprocess.Popen", side_effect=_spawn1),
-        patch("brom_backup.verify_backup_dir", return_value={"checks_passed": True}),
         patch("brom_backup.time.sleep"),
     ):
         res = run_brom_backup(out1, tools_dir=tools, authorize_device_reboot=True)
@@ -1048,6 +1052,7 @@ def test_brom_backup_retries_only_pre_handshake_connection_race(
     assert calls2["n"] == 1
 
 
+@pytest.mark.usefixtures("bootable_stock")
 def test_single_session_auto_execute_no_mid_reboot_and_fail_close(
     synthetic_env: dict[str, Path], tmp_path: Path
 ) -> None:

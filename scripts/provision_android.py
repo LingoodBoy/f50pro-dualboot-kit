@@ -60,6 +60,8 @@ from provision_openwrt import (
     _read_remote_misc_state,
     _verify_misc_bcab_preimage,
     _verify_openwrt_runtime_slot,
+    _verify_persistent_usb_mode,
+    validate_usb_net_request,
     connect_ssh,
     open_remote_fs,
     sftp_get_bytes,
@@ -1198,7 +1200,24 @@ def _verify_approved_backup(plan: dict[str, Any]) -> None:
 
 
 _TTYD_INTERFACES = {"br0", "wlan0", "ap0", "rndis0", "usb0", "ncm0", "lo", "127.0.0.1"}
-ANDROID_SERVICE_PROCESSES = "ps -ef 2>/dev/null | grep -E '[t]tyd|[c]om[.]minikano[.]f50_sms'"
+# Discard partial stdout before a fallback. A successful grep must not hide a failed ps/ss.
+ANDROID_SERVICE_LISTENERS = (
+    '{ rows=$(ss -tlnp 2>/dev/null) || rows=$(netstat -tlnp 2>/dev/null); } && '
+    """printf '%s\\n' "$rows" | grep -E ':(2333|1146)([[:space:]]|$)'"""
+)
+ANDROID_SERVICE_PROCESSES = (
+    'rows=$(ps -ef 2>/dev/null) && '
+    """printf '%s\\n' "$rows" | grep -E '[t]tyd|[c]om[.]minikano[.]f50_sms'"""
+)
+
+
+def _probe_android_services(adb_exe: Path, *, serial: str | None) -> bool:
+    try:
+        listeners = _su(adb_exe, ANDROID_SERVICE_LISTENERS, serial=serial, check=True, timeout=10)
+        processes = _su(adb_exe, ANDROID_SERVICE_PROCESSES, serial=serial, check=True, timeout=10)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False
+    return android_services_verified(listeners, processes)
 # Both tools print the local endpoint before the peer. Only ss puts the
 # listening state before the queue sizes. Never match a port in the peer column.
 _SERVICE_COLUMNS = r"\d+\s+\d+\s+([0-9a-fA-F:.*\[\]]+(?:%[\w.-]+\]?)?):(2333|1146)\s+\S+"
@@ -1332,6 +1351,8 @@ def provision_android(
     credentials_file: Path | None = None,
     isolate_host: bool = True,
     return_to_openwrt: bool = True,
+    expected_usb_net_mode: str = "auto",
+    usb_net_persist: bool = False,
     serial: str | None = None,
     target_iface: str | None = None,
     confirm_weak_identity: bool = False,
@@ -1341,6 +1362,7 @@ def provision_android(
     allow_dirty_target: bool = False,
 ) -> dict[str, Any]:
     """Provision Magisk runtime, UFI-TOOLS, 5s return daemon (Profile 3), and verify cold reboot."""
+    validate_usb_net_request(expected_usb_net_mode, usb_net_persist)
     if serial is not None and not serial.strip():
         raise ValueError("ADB serial must not be blank")
     plan_raw = plan_path.read_bytes()
@@ -1494,7 +1516,12 @@ def provision_android(
         ssh_b = wait_for_openwrt_ssh(ctx.host, **ret_wait_kw)
         try:
             verify_openwrt_target_identity(ssh_b, plan, confirm_weak_identity=confirm_weak_identity)
-            _verify_openwrt_runtime_slot(_probe_remote_identity_and_usb_mode(ssh_b), plan)
+            live = _probe_remote_identity_and_usb_mode(ssh_b)
+            _verify_openwrt_runtime_slot(live, plan)
+            if expected_usb_net_mode not in ("auto", "preserve") and live.get("usb_mode") != expected_usb_net_mode:
+                raise RuntimeError(f"Cannot verify USB network mode {expected_usb_net_mode!r} on return to OpenWrt.")
+            if usb_net_persist:
+                _verify_persistent_usb_mode(ssh_b, expected_usb_net_mode)
         finally:
             ssh_b.close()
 
@@ -1702,12 +1729,9 @@ def provision_android(
         services_ok = False
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
-            listeners = _su(adb_exe, "ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null", serial=serial, check=False)
-            if ":2333" in listeners and ":1146" in listeners:
-                processes = _su(adb_exe, ANDROID_SERVICE_PROCESSES, serial=serial, check=False)
-                if android_services_verified(listeners, processes):
-                    services_ok = True
-                    break
+            if _probe_android_services(adb_exe, serial=serial):
+                services_ok = True
+                break
             time.sleep(2.5)
         if not services_ok:
             raise RuntimeError(

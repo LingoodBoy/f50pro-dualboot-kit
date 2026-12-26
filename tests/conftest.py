@@ -246,6 +246,23 @@ def _retry_window_start(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture()
+def bootable_stock(synthetic_env: dict[str, Path]) -> None:
+    """Model a stock ramdisk large enough for the rescue scan, with a matching AVB footer and manifest."""
+    from brom_backup import verify_backup_dir
+    from common import decompress_lz4_legacy, parse_newc_cpio
+
+    backup = synthetic_env["backup_dir"]
+    image = backup / "init_boot_a"
+    data = image.read_bytes()
+    size = struct.unpack_from("<I", data, 12)[0]
+    entries = parse_newc_cpio(decompress_lz4_legacy(data[4096:4096 + size]))
+    entries.append({"name": "sample", "mode": 0o100644, "data": bytes(65536)})
+    image.write_bytes(make_synthetic_boot_v4(encode_lz4_legacy_stored(encode_newc_cpio(entries))))
+    (backup / "SHA256SUMS.txt").unlink()
+    verify_backup_dir(backup, require_complete_table=True)
+
+
+@pytest.fixture()
 def synthetic_env(tmp_path: Path) -> dict[str, Path]:
     """Create isolated backup_dir, tools_dir, adbkey.pub, and out_dir for offline profile builds."""
     backup_dir = tmp_path / "backup"

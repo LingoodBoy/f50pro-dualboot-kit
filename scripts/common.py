@@ -1268,6 +1268,10 @@ def dhtb_data_size(data: bytes) -> int:
     return max_end
 
 
+class UnsupportedBootControl(ValueError):
+    """A CRC-valid but unknown format must not be treated as a repairable bad CRC."""
+
+
 def parse_boot_control(misc_bytes: bytes) -> dict[str, Any]:
     """Decode Android bootloader_control structure at misc+2048."""
     if len(misc_bytes) < MISC_BC_OFFSET + 32:
@@ -1279,6 +1283,8 @@ def parse_boot_control(misc_bytes: bytes) -> dict[str, Any]:
     crc_calc = zlib.crc32(blk[:28]) & 0xFFFFFFFF
     if crc_stored != crc_calc:
         raise ValueError(f"BCAB CRC32 mismatch: stored=0x{crc_stored:08x} calc=0x{crc_calc:08x}")
+    if blk[8] != 1 or (blk[9] & 7) != 2:
+        raise UnsupportedBootControl("Unsupported BCAB version or slot count")
     suffix = blk[:4].split(b"\x00", 1)[0].decode("ascii", "replace")
     slots = {}
     for idx, name in ((12, "a"), (14, "b")):
@@ -1311,13 +1317,19 @@ def preferred_slot(misc_info: dict[str, Any]) -> str | None:
     return max((s for s in slots if _is_bootable(slots[s])), key=lambda s: (slots[s]["priority"], s == last), default=None)
 
 
+def require_android_fallback(info: dict[str, Any], slot: str) -> None:
+    """Ordinary flashing must never manufacture a previously exhausted fallback."""
+    if info["slots"][slot]["verity_corrupted"]:
+        raise ValueError("Android fallback is marked verity_corrupted")
+    if not _is_bootable(info["slots"][slot]):
+        raise ValueError(f"missing bootable Android fallback _{slot}")
+
+
 def validate_openwrt_bcab(block: bytes, slot: str) -> None:
     """Check the actual next boot, not just the suffix recorded by the previous boot."""
     if slot not in ("a", "b") or len(block) != 32:
         raise ValueError("Missing or invalid 32-byte OpenWrt BCAB")
     info = parse_boot_control(bytes(MISC_BC_OFFSET) + block)
-    if info["version"] != 1 or info["nb_slot"] != 2:
-        raise ValueError("Unsupported OpenWrt BCAB version or slot count")
     if info["suffix"] != f"_{slot}" or preferred_slot(info) != slot:
         raise ValueError(f"OpenWrt BCAB does not select a bootable _{slot} slot")
     if not info["slots"][slot]["successful"] and not _is_bootable(info["slots"][opposite_slot(slot)]):
@@ -1427,6 +1439,7 @@ def build_trial_bcab(current_blk: bytes, target_slot: str, tries: int = 3) -> by
     """Build 32-byte BCAB trial block targeting 'a' or 'b' with fallback to opposite slot."""
     if len(current_blk) != 32 or current_blk[4:8] != b"BCAB":
         raise ValueError("Invalid current BCAB block")
+    parse_boot_control(bytes(MISC_BC_OFFSET) + current_blk)
     if target_slot not in ("a", "b") or not (1 <= tries <= 7):
         raise ValueError("Invalid target slot or tries count")
     blk = bytearray(current_blk)
@@ -1451,10 +1464,7 @@ def derive_expected_rollback_bcab(stock_bcab: bytes, android_slot: str) -> bytes
     if android_slot not in ("a", "b"):
         raise ValueError(f"Invalid android_slot {android_slot!r}")
     canonical = build_slot_bcab_block(android_slot, trial=False)
-    try:
-        info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + stock_bcab)
-    except ValueError:
-        return canonical
+    info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + stock_bcab)
     if info["slots"][android_slot]["verity_corrupted"]:
         raise ValueError("Refusing Android rollback to a slot marked verity_corrupted")
     if info.get("suffix") == f"_{android_slot}" and preferred_slot(info) == android_slot:

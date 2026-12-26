@@ -671,7 +671,7 @@ def test_build_ota_capacity_vendor_boot_v4_and_flash_edge_cases(
     sess_c.close.side_effect = subprocess.TimeoutExpired(cmd="spd_dump", timeout=15)
 
     def _already_done(part: str, sz: int, fname: str) -> bytes:
-        if "_id_probe" in fname:
+        if "_id_probe" in fname or part == "misc":
             return (synthetic_env["backup_dir"] / part).read_bytes()[:sz]
         for o in plan_c["operations"]:
             if o["partition"] == part:

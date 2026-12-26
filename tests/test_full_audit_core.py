@@ -563,6 +563,7 @@ def test_the_saved_password_is_used_to_reboot_a_set_up_openwrt(
 
 
 @pytest.mark.parametrize("closed,has_misc", [(False, True), (True, True), (False, False)])
+@pytest.mark.usefixtures("bootable_stock")
 def test_preflight_refusal_restarts_only_an_open_session_with_a_valid_boot_target(
     monkeypatch: pytest.MonkeyPatch, synthetic_env: dict[str, Path], tmp_path: Path, closed: bool, has_misc: bool
 ) -> None:
@@ -583,7 +584,8 @@ def test_preflight_refusal_restarts_only_an_open_session_with_a_valid_boot_targe
     if has_misc:
         backup = tmp_path / "s" / "backup"
         backup.mkdir(parents=True)
-        (backup / "misc").write_bytes((synthetic_env["backup_dir"] / "misc").read_bytes())
+        for name in ("misc", "boot_a", "vendor_boot_a", "init_boot_a", "fulldumpdb", "super"):
+            (backup / name).write_bytes((synthetic_env["backup_dir"] / name).read_bytes())
     monkeypatch.setattr(kit, "run_brom_backup_session", lambda *_a, **_k: ({}, Sess()))
     monkeypatch.setattr(kit, "inspect_backup_dir", lambda *_a, **_k: {})
     plan = {"profile": PROFILE_2, "total_brom_write_bytes": 1}

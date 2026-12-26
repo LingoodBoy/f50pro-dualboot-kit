@@ -16,6 +16,7 @@ from typing import Any, Iterator
 from brom_backup import (
     CONFIRM_MU3356_HELP,
     apply_model_confirmation,
+    backup_allows_reset,
     run_brom_backup,
     run_brom_backup_session,
     verify_backup_dir,
@@ -564,9 +565,9 @@ def _unsafe_to_restart(out_dir: Path, backup_dir: Path) -> bool:
     try:
         misc = parse_boot_control((backup_dir / "misc").read_bytes())
         active = preferred_slot(misc)
-        if active is None:
+        if active is None or not backup_allows_reset(backup_dir):
             return True
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return True  # cannot tell: then the user decides when it is powered on again
     unfinished = unfinished_partitions(out_dir / "flash-run")
     if not unfinished:
@@ -1042,6 +1043,8 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             credentials_file=cred_file,
             isolate_host=not args.no_host_isolate,
             return_to_openwrt=not args.stay_android,
+            expected_usb_net_mode="auto" if defer_openwrt else getattr(args, "usb_net_mode", "auto"),
+            usb_net_persist=not defer_openwrt and getattr(args, "usb_net_persist", False),
             serial=args.adb_serial,
             target_iface=getattr(args, "target_iface", None),
             ssh_host_key_sha256=auth_ctx.ssh_host_key_sha256,
@@ -1075,6 +1078,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         credentials_file=cred_file,
         profile_id=args.profile,
         expected_active_os=expected_os,
+        expected_usb_net_mode=getattr(args, "usb_net_mode", "auto") if expected_os == "openwrt" else "auto",
         tools_dir=tools_dir,
         check_openclash=args.openclash,
         serial=args.adb_serial,

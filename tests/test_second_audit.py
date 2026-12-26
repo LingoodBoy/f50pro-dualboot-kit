@@ -839,6 +839,7 @@ def test_another_profile_is_refused_before_the_device_is_touched(
 
 @pytest.mark.parametrize("half_written", [False, True])
 @pytest.mark.parametrize("fails_in", ["build_profile", "execute_flash"])
+@pytest.mark.usefixtures("bootable_stock")
 def test_a_refusal_after_the_backup_does_not_start_a_half_written_system(
     monkeypatch: pytest.MonkeyPatch, synthetic_env: dict[str, Path], tmp_path: Path, fails_in: str, half_written: bool
 ) -> None:

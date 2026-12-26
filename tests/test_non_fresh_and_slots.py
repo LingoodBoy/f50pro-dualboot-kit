@@ -781,7 +781,7 @@ def test_v124_dsp_live_precheck_ext4_snapshot_drift_bounds_and_bcab_reconcile(
     struct.pack_into("<I", flip_succ, 28, zlib.crc32(bytes(flip_succ[:28])) & 0xFFFFFFFF)
     assert _is_expected_openwrt_bcab_drift(bytes(flip_succ), base_ow_bcab, android_slot="a", openwrt_slot="b") is False
 
-    # 5. Rollback agrees with builder when backup misc Android slot has tries=0, successful=False
+    # 5. An exhausted Android slot cannot be promoted to a successful fallback.
     bdir_dead = tmp_path / "v124_dead_try"
     shutil.copytree(synthetic_env["backup_dir"], bdir_dead)
     dead_bcab = bytearray(build_slot_bcab_block("a", trial=False))
@@ -792,9 +792,8 @@ def test_v124_dsp_live_precheck_ext4_snapshot_drift_bounds_and_bcab_reconcile(
     (bdir_dead / "misc").write_bytes(bytes(misc_dead))
     _rehash_backup(bdir_dead)
     out_dead = tmp_path / "v124_dead_out"
-    build_profile(backup_dir=bdir_dead, profile_id="2-dual-stock-openwrt", out_dir=out_dead, tools_dir=synthetic_env["tools_dir"])
-    dry_dead = execute_rollback_a(out_dead / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=False)
-    assert dry_dead["rollback_sha256"] == sha256_bytes(build_slot_bcab_block("a", trial=False))
+    with pytest.raises(ValueError, match="bootable Android fallback"):
+        build_profile(backup_dir=bdir_dead, profile_id="2-dual-stock-openwrt", out_dir=out_dead, tools_dir=synthetic_env["tools_dir"])
 
     # 6. Interrupted BCAB commit reconciliation succeeds ONLY when all w_ops match target digests
     out_rec = tmp_path / "v124_reconcile_out"
@@ -1046,6 +1045,19 @@ def test_v124_round2_dsp_prewrite_ext4_snapshot_bcab_and_postboot_reconcile(
         encoding="utf-8",
     )
     target_map["fulldumpdb"] = bytes(target_fdb_hdr)
+    # Boot and ext4 drift can only follow a successful full readback of this exact plan.
+    from common import write_json
+    receipt = {
+        "status": "FLASH_AND_READBACK_VERIFIED",
+        "plan_sha256": hashlib.sha256((out_same / "flash_plan.json").read_bytes()).hexdigest(),
+        "device_identity_verified": {"verified": True, **plan_same["device_identity"]},
+        "verified_partitions": [
+            dict(partition=o["partition"], size_bytes=o["size_bytes"], method="already_verified", sha256=o["sha256"])
+            for o in plan_same["operations"]
+        ],
+    }
+    for name in ("flash_result.json", "flash_state.json"):
+        write_json(out_same / "flash-run" / name, receipt)
     live_fdb_booted = bytearray(target_fdb_hdr)
     live_fdb_booted[0x430:0x434] = struct.pack("<I", 125)
     live_fdb_booted[0x434:0x436] = struct.pack("<H", 1)
@@ -1195,8 +1207,10 @@ def test_v124_round3_reconcile_ext4_dirty_atomic_staging_and_resume(
         else "ok"
     )
     with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_bad_dirty):
-        with pytest.raises(RuntimeError, match="Unsafe live misc\\+2048 BCAB under allow_dirty_target=True"):
+        with pytest.raises(RuntimeError, match="bootable Android fallback"):
             execute_flash(out_t / "flash_plan.json", tools_dir=tools_t, execute=True, allow_dirty_target=True)
+    assert not bad_written
+    sess_bad_dirty.close.assert_called_once_with(reboot=False)
 
     dirty_boot_live = bytearray((bdir_t / "boot_b").read_bytes())
     dirty_boot_live[128:136] = b"DIRTY_B!"
@@ -1757,7 +1771,7 @@ def test_v125_prewrite_safe_reboot_and_8mib_boot_log_drift(
     assert rep2["safe_abort_reboot"] is False
     assert rep2["reset_sent"] is False
 
-    # 3. kit.run_auto single-session build_profile failure before execute_flash -> brom_sess.close(reboot=True)
+    # 3. A BCAB alone is insufficient evidence to restart after build_profile fails.
     ws_k = tmp_path / "v125_kit_ws"
     (ws_k / "backup").mkdir(parents=True)
     (ws_k / "backup" / "misc").write_bytes(bytes(2048) + build_slot_bcab_block("a"))
@@ -1801,9 +1815,9 @@ def test_v125_prewrite_safe_reboot_and_8mib_boot_log_drift(
         pytest.raises(RuntimeError, match="synthetic pre-flash build failure"),
     ):
         kit.run_auto(auto_args)
-    fake_brom_sess.close.assert_called_once_with(reboot=True)
+    fake_brom_sess.close.assert_called_once_with(reboot=False)
 
-    # 4. run_brom_backup_session non-transport failure -> sess.close(reboot=True)
+    # 4. Even a responsive connection does not prove the failed backup is safe.
     bak_out = tmp_path / "v125_bak_fail"
     bak_run = tmp_path / "v125_bak_run"
     mock_bak_sess = MagicMock()
@@ -1820,7 +1834,7 @@ def test_v125_prewrite_safe_reboot_and_8mib_boot_log_drift(
             tools_dir=tools,
             authorize_device_reboot=True,
         )
-    mock_bak_sess.close.assert_called_once_with(reboot=True)
+    mock_bak_sess.close.assert_called_once_with(reboot=False)
 
 
 def test_v126_ext4_mount_count_drift_and_firstboot_misc(tmp_path):

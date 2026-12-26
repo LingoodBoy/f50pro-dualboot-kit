@@ -59,6 +59,7 @@ from common import (
     opposite_slot,
     keep_unfinished_partitions,
     parse_boot_control,
+    UnsupportedBootControl,
     preferred_slot,
     read_json,
     recorded_android_slot,
@@ -241,6 +242,8 @@ def parse_misc_head(misc: bytes) -> dict[str, Any]:
     }
     try:
         bc = parse_boot_control(misc)
+    except UnsupportedBootControl:
+        raise
     except ValueError as exc:
         info["bcab_error"] = str(exc)
         return info
@@ -501,7 +504,8 @@ def _classify_with_session(
 def _boot_control_allows_reset(report: dict[str, Any]) -> bool:
     """Do not leave rescue mode via a corrupt selector or a known damaged slot."""
     bcab = report["misc"]["bcab"]
-    return bool(bcab and preferred_slot(bcab) and not any(slot["verity_corrupted"] for slot in bcab["slots"].values()))
+    return bool(bcab and preferred_slot(bcab) in report["bootable_slots"]
+                and not any(slot["verity_corrupted"] for slot in bcab["slots"].values()))
 
 
 def _incomplete_systems(build_dir: Path) -> set[str]:

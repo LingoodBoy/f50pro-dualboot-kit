@@ -410,7 +410,7 @@ $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25
       --execute
     ```
 - **情况二：彻底还原已修改过的系统与 BSP 分区回出厂状态**
-  - **切勿执行未经 GPT / 本机身份 / 读回核验的裸 `spd_dump w ... reset` 命令！**完整还原必须从 `flash_plan.json["operations"]` 派生实际修改过的全部目标分区（含 `_a`/`_b` 引导区、全部同步过的 `_b` 槽 BSP 分区与 `fulldumpdb`），并严格遵循 [docs/recovery-and-safety.md](recovery-and-safety.md) 场景 B 的受控核验与逐分区读回流程。
+  - **切回安卓只调整启动槽，完整还原还要恢复镜像。**合并 `flash_plan.json` 的 `operations` 和 `android_a_stage`，对照写入记录列出实际改动的引导区、同步的 BSP 分区和 `fulldumpdb`。方案 3 还要核对实际安卓槽的 `trustos_a`、`init_boot_a`（反槽为 `trustos_b`、`init_boot_b`）。按 [恢复与安全指南](recovery-and-safety.md) 场景 B 核验本机身份和 GPT，逐分区读回。切勿直接执行 `spd_dump w ... reset`。
 
 ### Q5：运行 `kit.py probe` 进行一键只读体检
 任何时候想检查设备当前双系统、按键配置、OpenClash 和宿主机网络路由是否健康，都可以运行只读巡检（不重启、不改设备）：

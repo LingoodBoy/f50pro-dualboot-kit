@@ -102,7 +102,44 @@ def sanitize_public_text(
     redact_paths: list[str | Path] | None = None,
 ) -> str:
     """Scrub free-form error text for a public issue: stricter than the local log sanitizer, and idempotent."""
-    out = _diag._redact_json_fields(str(text or ""))
+    def clean(value: Any, depth: int = 0) -> Any:
+        if depth >= 16:
+            return "<REDACTED>"
+        if isinstance(value, dict):
+            return {
+                scrub(k): "<REDACTED>" if _diag._private_json_key(k) else clean(v, depth + 1)
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [clean(item, depth + 1) for item in value]
+        if type(value) in (int, float):
+            # A device identifier may have been logged as a JSON number.
+            masked = scrub(str(value))
+            return value if masked == str(value) else masked
+        if not isinstance(value, str):
+            return value
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                parsed = json.loads(value)
+            except RecursionError:
+                return "<REDACTED>"
+            except ValueError:
+                pass
+            else:
+                return json.dumps(clean(parsed, depth + 1), ensure_ascii=False)
+        if "\n" in value:
+            # Worker messages can combine config output, ADB rows and complete JSON lines.
+            return "\n".join(clean(line, depth + 1) for line in value.split("\n"))
+        return scrub(value)
+
+    def scrub(value: str) -> str:
+        return _scrub_public_line(value, secrets, redact_paths)
+
+    return clean(str(text or ""))
+
+
+def _scrub_public_line(text: str, secrets: list[str] | None, redact_paths: list[str | Path] | None) -> str:
+    out = _diag._redact_json_fields(text)
     for sec in _diag.secret_spellings(secrets):
         out = out.replace(sec, "<REDACTED>")
     # All of this before the shared sanitizer, which stops at the first space of a path or a name.
