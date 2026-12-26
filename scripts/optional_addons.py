@@ -490,25 +490,47 @@ def _check_runtime(info: dict, packages: list[Package]) -> None:
         raise RuntimeError("缺少扩展前置程序 " + ", ".join(info["missing"]))
 
 
+def _older_floor(floor: str, version: str) -> bool:
+    """Keep the existing major/minor/patch rule and reject malformed tags."""
+    if floor != floor.strip():
+        return False
+    updater = sys.modules.get("_f50_shell_upd")
+    if updater is None:
+        from gui import github_updater as updater
+    try:
+        old = updater.parse_semver(floor if floor.startswith("v") else "v" + floor)
+        target = updater.parse_semver("v" + version)
+    except ValueError:
+        return False
+    return old is not None and target is not None and old[:3] < target[:3]
+
+
 def _check_items(info: dict, packages: list[Package]) -> list[Package]:
     if info["key"] != hashlib.sha256(_publisher()).hexdigest():
         raise RuntimeError("商店公钥与受信发布者不符")
     pending = []
     for p in packages:
         state = info["items"][p.name]
-        floor = state["floor"]
-        if floor and floor != p.pin.version:
-            match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:-[\w.-]+)?", floor)
-            if not match or tuple(map(int, match.groups())) >= tuple(map(int, p.pin.version.split("-")[0].split("."))):
-                raise RuntimeError(f"{p.name} 版本下限不匹配，拒绝降级")
+        if not isinstance(state, dict) or not isinstance(state.get("active"), bool) or "pack" not in state:
+            raise RuntimeError(f"{p.name} 商店读回记录不完整，请只读核对")
+        floor = state.get("floor", "")
+        if not isinstance(floor, str):
+            raise RuntimeError(f"{p.name} 版本下限读回类型异常，请只读核对商店记录")
         current = state["pack"]
         if current is None and state["active"] is False:
+            if floor and floor != p.pin.version and not _older_floor(floor, p.pin.version):
+                raise RuntimeError(f"{p.name} 版本下限无效或不允许本次导入，拒绝降级")
             pending.append(p)
-        elif (not current or current["version"] != p.pin.version
-              or current["payload"] != _payload_digest(p.manifest["files"])
-              or current["requires"] != p.manifest["requires_addons"]
-              or current["paths"] != p.manifest["requires_paths"]):
+            continue
+        if (not isinstance(current, dict) or current.get("version") != p.pin.version
+                or current.get("payload") != _payload_digest(p.manifest["files"])
+                or current.get("requires") != p.manifest["requires_addons"]
+                or current.get("paths") != p.manifest["requires_paths"]):
             raise RuntimeError(f"{p.name} 已有版本或内容不一致，不会覆盖，先在商店核对")
+        # The store switches the pack before persisting addon_floors. Apply
+        # the same completion rule on resume and on every batch readback.
+        if floor != p.pin.version:
+            raise RuntimeError(f"{p.name} 版本下限读回缺失或与已存包不符，导入未确认。请只读核对商店记录")
     return pending
 
 
@@ -571,7 +593,6 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
         current = _probe(ssh, packages, False)
         if (any(initial[k] != current[k] for k in ("root", "boot", "enabled", "manager", "store"))
                 or _check_items(current, packages) != pending[i + 1:]
-                or current["items"][p.name]["floor"] != p.pin.version
                 or current["items"][p.name]["active"] is not False):
             raise RuntimeError(f"{p.name} 读回、启用状态或设备环境有变，停止后续导入")
         report["imported"].append(p.name)

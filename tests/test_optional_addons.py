@@ -187,7 +187,7 @@ def test_conflict_in_last_item_blocks_whole_selection(bundle, tmp_path, monkeypa
     packs = _packages(bundle, tmp_path, "frpc", "vpn-mesh")
     info = _runtime(packs)
     item = info["items"]["vpn-mesh"]
-    item["pack"] = _existing(packs[1])
+    item.update(pack=_existing(packs[1]), floor=packs[1].pin.version)
     if problem == "floor":
         item["floor"] = "2.0.0"
     elif problem == "inconsistent":
@@ -547,3 +547,142 @@ def test_synthetic_archive_is_not_the_publisher_input(bundle, tmp_path):
     assert oa.CATALOG["frpc"].sha256 != pinned.sha256
     assert oa.CATALOG["frpc"].size < 4096
     assert oa.load_package(tmp_path, "frpc").manifest["total_bytes"] == len(INERT)
+
+
+@pytest.mark.parametrize("floor", ["", "0.9.0", None, False, 0, [], {}, 1, ["1.0.0-hardened"], "2.0.0"])
+def test_floor_retry_never_certifies_a_partial_import(tmp_path, bundle, monkeypatch, floor):
+    """The store can replace a pack and then fail before saving its floor."""
+    packs = _packages(bundle, tmp_path, "task-scheduler")
+    p, = packs
+    info = _runtime(packs)
+    report = tmp_path / "report.json"
+    calls = []
+
+    def partial(ssh, package, initial):
+        calls.append(package.name)
+        info["items"][p.name].update(pack=_existing(p), floor=floor)
+
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", partial)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="版本下限"):
+            oa.install(None, packs, report, PROFILE, "1"*64, "a")
+        saved = json.loads(report.read_bytes())
+        assert saved["status"] == "INCOMPLETE"
+        assert saved["pending"] == [p.name] and saved["already_present"] == [] and saved["imported"] == []
+        assert info["items"][p.name]["floor"] == floor
+    assert calls == [p.name]
+
+
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("floor", ["absent", "", "0.9.0", "1.0.0-hardened", "v1.0.0-hardened",
+                                   "1.0.0", "1.1.0", "bad", None, False, 0, 1, [], {}])
+def test_floor_for_existing_pack_requires_exact_record(tmp_path, bundle, monkeypatch, active, floor):
+    packs = _packages(bundle, tmp_path, "task-scheduler")
+    p, = packs
+    info = _runtime(packs)
+    item = info["items"][p.name]
+    item.update(pack=_existing(p), active=active, floor=floor)
+    if floor == "absent":
+        del item["floor"]
+    before = deepcopy(info)
+    report = tmp_path / "report.json"
+    monkeypatch.setattr(oa, "_probe", lambda *a: info)
+    monkeypatch.setattr(oa, "_transfer", lambda *a: pytest.fail("attempted to repair an existing pack"))
+    if floor == p.pin.version:
+        result = oa.install(None, packs, report, PROFILE, "1"*64, "a")
+        assert result["status"] == "ADDONS_IMPORTED" and result["already_present"] == [p.name]
+        assert result["previously_active"] == ([p.name] if active else [])
+        assert not result["imported"] and not result["activation_requested"]
+    else:
+        with pytest.raises(RuntimeError, match="版本下限"):
+            oa.install(None, packs, report, PROFILE, "1"*64, "a")
+        assert json.loads(report.read_bytes())["status"] == "INCOMPLETE"
+    assert info == before
+
+
+@pytest.mark.parametrize("floor", ["absent", "", "0.9.0", "v0.9.1-hardened", "1.0.0-hardened"])
+def test_floor_compatibility_only_before_first_install(tmp_path, bundle, monkeypatch, floor):
+    packs = _packages(bundle, tmp_path, "task-scheduler")
+    p, = packs
+    info = _runtime(packs)
+    item = info["items"][p.name]
+    item["floor"] = floor
+    if floor == "absent":
+        del item["floor"]
+    before = deepcopy(item)
+    calls = []
+
+    def install(ssh, package, initial):
+        calls.append(package.name)
+        assert initial["items"][p.name] == before
+        item.update(pack=_existing(p), floor=p.pin.version)
+
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", install)
+    args = (None, packs, tmp_path / "report.json", PROFILE, "1"*64, "a")
+    assert oa.install(*args)["imported"] == [p.name]
+    assert oa.install(*args)["already_present"] == [p.name]
+    assert calls == [p.name]
+
+
+@pytest.mark.parametrize("floor", [False, 0, None, [], {}, 1, ["0.9.0"], "bad", "0.9.0-bad..suffix",
+                                   "1.0.0", "1.1.0"])
+def test_floor_invalid_even_for_missing_pack(tmp_path, bundle, monkeypatch, floor):
+    packs = _packages(bundle, tmp_path, "task-scheduler")
+    info = _runtime(packs)
+    info["items"]["task-scheduler"]["floor"] = floor
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", lambda *a: pytest.fail("upload despite invalid floor"))
+    with pytest.raises(RuntimeError, match="版本下限"):
+        oa.install(None, packs, tmp_path / "report.json", PROFILE, "1"*64, "a")
+
+
+@pytest.mark.parametrize("state", [None, {}, {"active": False}, {"active": 0, "pack": None},
+                                   {"active": True, "pack": None}, {"active": True, "pack": ["bad"]}])
+def test_floor_cannot_turn_broken_records_into_install_or_success(tmp_path, bundle, monkeypatch, state):
+    packs = _packages(bundle, tmp_path, "task-scheduler")
+    info = _runtime(packs)
+    info["items"]["task-scheduler"] = state
+    monkeypatch.setattr(oa, "_probe", lambda *a: info)
+    monkeypatch.setattr(oa, "_transfer", lambda *a: pytest.fail("uploaded over incomplete state"))
+    with pytest.raises(RuntimeError):
+        oa.install(None, packs, tmp_path / "report.json", PROFILE, "1"*64, "a")
+
+
+@pytest.mark.parametrize("broken_index", [0, 1])
+def test_multi_pack_rechecks_all_floors_then_retry_preserves_state(tmp_path, bundle, monkeypatch, broken_index):
+    packs = _packages(bundle, tmp_path, "task-scheduler", "net-toolkit", "nas-share")
+    first, second, last = packs
+    info = _runtime(packs)
+    calls = []
+    report = tmp_path / "report.json"
+    args = (None, packs, report, PROFILE, "1"*64, "a")
+    broken = packs[broken_index]
+
+    def put(ssh, p, initial):
+        calls.append(p.name)
+        info["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
+        if p == second:
+            info["items"][broken.name]["floor"] = "0.9.0"
+
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    with pytest.raises(RuntimeError, match=broken.name):
+        oa.install(*args)
+    assert json.loads(report.read_bytes())["status"] == "INCOMPLETE"
+    info["boot"] = "new boot"
+    info["items"][first.name]["active"] = True
+    before = deepcopy(info)
+    with pytest.raises(RuntimeError, match=broken.name):
+        oa.install(None, list(reversed(packs)), report, PROFILE, "1"*64, "a")
+    assert info == before and calls == [first.name, second.name]
+    assert json.loads(report.read_bytes())["status"] == "INCOMPLETE"
+
+    # Simulate independent reconciliation. The tool never writes a floor.
+    info["items"][broken.name]["floor"] = broken.pin.version
+    result = oa.install(*args)
+    assert result["status"] == "ADDONS_IMPORTED"
+    assert result["previously_active"] == [first.name]
+    assert result["already_present"] == [first.name, second.name]
+    assert result["imported"] == [last.name] and calls == [p.name for p in packs]
