@@ -35,7 +35,17 @@ python -B scripts/kit.py check-addon-archives --addon-dir .\exports --addon frpc
 
 仅由③在已获授权的闲置 F50 Pro 上操作。以下步骤使用已有会话，①不建立连接。先核对 MU3356、当前目标和已有槽位证据。型号或槽位不明、设备忙、存在未完成的写入或商店事务时停止。勿执行 `auto`、`provision-openwrt`、`--execute`、商店导入或启用命令。设备端管理器的列表命令可能重放日志，直接查文件即可。
 
-1. 在设备现有 OpenWrt 会话只读查看架构、发行版本、模块、商店与接口。下面的脚本不安装程序，不写文件，不收集设备标识、地址、凭据或完整配置。缺少 Python 或读取失败就记录缺口。
+1. 在主机的工具目录打印只读挂载检查脚本。此命令只输出脚本，不连接设备。
+
+```powershell
+python -B scripts/kit.py print-addon-mount-check
+```
+
+仅③将输出从 `/usr/bin/python3` 到末行 `PY` 整段复制到已授权的 OpenWrt 会话中。脚本以只读方式打开目录，不写探测文件，也不调用商店。预期退出码为 0，输出 `MOUNT_VERIFIED` 且 `same_root`、`writable` 都为真。若为 `MOUNT_REFUSED`（退出码 42）、无输出或执行出错，立即停止。仅记录状态、原因码和退出码，无需回传完整挂载表。勿重新挂载或修改权限。
+
+选装检查与此脚本使用同一段逻辑。同一文件系统内的挂载可能使 `ismount` 返回假。检查读取当前进程的 `/proc/self/mountinfo`，要求 `/mnt/mu300-disk` 和 `/` 分别精确挂载同一 ext4 的 `/` 和 `/openwrt`。目录的挂载 ID 须与 `/proc/self/fdinfo` 相符，设备号须与实际目录相符，盘内 `openwrt` 须与当前根目录是同一目录。拒绝可疑链接、商店下的嵌套挂载、缺失或歧义记录、只读选项、只读文件系统或写入和目录访问权限不足。预检、导入前和读回还会比较本次会话的挂载身份。
+
+通过仅表示这些只读证据符合预期，实际写入能力、内核和商店仍需分别核验。继续在设备现有 OpenWrt 会话只读查看架构、发行版本、模块、商店与接口。下面的脚本不安装程序，不写文件，不收集设备标识、地址、凭据或完整配置。缺少 Python 或读取失败就记录缺口。
 
 ```sh
 python3 -I -B - <<'PY'
@@ -60,7 +70,6 @@ for p in (Path("/sys/kernel/btf/vmlinux"), Path("/usr/libexec/f50pro-addon-store
     print(p.name, digest(p) if p.is_file() else "missing")
 udc = Path("/sys/class/udc")
 print("UDC", udc.is_dir() and any(udc.iterdir()))
-print("mounted", os.path.ismount(base.parent))
 print("pending", os.path.lexists(state / "pack-switch.json") or any(state.glob("rootfs/*/intents/*.json")))
 PY
 ```

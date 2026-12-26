@@ -136,7 +136,7 @@ def _runtime(packages, count=268):
     image, btf, modules = oa.KERNEL_BUILDS[count]
     return dict(arch="aarch64", kernel=oa.KERNEL, release=True, count=count, btf=btf, modules=modules,
                 udc=True, image=image, store=list(oa.STORE_LIMITS)[-1], manager=sorted(oa.MANAGERS)[0], missing=[],
-                key=hashlib.sha256(oa._publisher()).hexdigest(), root="root", boot="boot", enabled="f"*64,
+                key=hashlib.sha256(oa._publisher()).hexdigest(), root="root", boot="boot", enabled="f"*64, mount="e"*64,
                 items={p.name: dict(active=False, floor="", pack=None) for p in packages},
                 free=[100 * oa.MIB, 100 * oa.MIB])
 
@@ -227,7 +227,7 @@ def test_restart_after_failed_import_no_overwrite(bundle, tmp_path, monkeypatch,
     assert final["pending"] == [] and not final["activation_requested"]
 
 
-@pytest.mark.parametrize("fault", ["missing", "boot", "root", "enabled", "active", "floor"])
+@pytest.mark.parametrize("fault", ["missing", "boot", "root", "enabled", "active", "floor", "mount"])
 def test_no_success_on_ambiguous_readback(bundle, tmp_path, monkeypatch, fault):
     packs = _packages(bundle, tmp_path, "frpc", "vpn-mesh")
     info = _runtime(packs)
@@ -236,7 +236,7 @@ def test_no_success_on_ambiguous_readback(bundle, tmp_path, monkeypatch, fault):
         if fault != "missing":
             info["items"][p.name].update(pack=_existing(p), active=fault == "active",
                                          floor="" if fault == "floor" else p.pin.version)
-        if fault in ("root", "boot", "enabled"):
+        if fault in ("root", "boot", "enabled", "mount"):
             info[fault] = "other"
     monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
     monkeypatch.setattr(oa, "_transfer", put)
@@ -288,7 +288,8 @@ def test_probe_read_only(monkeypatch, bundle, tmp_path):
         oa._probe(None, packs, True)
     assert "raw detail" not in str(error.value)
     cmd = run.call_args.args[1]
-    assert "python3 -B -c" in cmd and "pack-switch.json" in cmd and "frpc" in cmd
+    assert "python3 -I -B - " in cmd and "pack-switch.json" in cmd and "frpc" in cmd
+    assert cmd.endswith(f"<<'PY'\n{oa._PROBE}\nPY")
     assert " enable " not in cmd and " apply " not in cmd and "subprocess" not in cmd
 
 

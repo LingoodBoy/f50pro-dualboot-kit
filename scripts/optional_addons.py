@@ -361,11 +361,93 @@ def _payload_digest(files: list[dict]) -> str:
     return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
 
 
+# Shared by the read-only field check, both probes and the last guard before
+# store apply. / is the /openwrt subtree of the backing ext4 filesystem.
+_MOUNT_PROBE = r"""
+import hashlib, json, os, sys
+from pathlib import Path
+
+class InvalidMount(Exception):
+    pass
+
+def visible_mount(path):
+    # A mountinfo entry can be hidden by an overmount of its parent.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        rows = Path(f'/proc/self/fdinfo/{fd}').read_text(encoding='ascii').splitlines()
+        ids = [row.split(':', 1)[1].strip() for row in rows if row.startswith('mnt_id:')]
+        if len(ids) != 1:
+            raise InvalidMount('missing_mount_id')
+        return ids[0]
+    finally:
+        os.close(fd)
+
+def addon_mount():
+    disk = Path('/mnt/mu300-disk')
+    tree = disk / 'openwrt'
+    addons = disk / 'addons'
+    root = Path('/')
+    expected = {str(root): '/openwrt', str(disk): '/'}
+    mounts = {}
+    for line in Path('/proc/self/mountinfo').read_text(encoding='utf-8', errors='surrogateescape').splitlines():
+        head, sep, tail = line.partition(' - ')
+        fields, fs = head.split(), tail.split()
+        if not sep or len(fields) < 6 or len(fs) != 3:
+            raise InvalidMount('invalid_mountinfo')
+        target = fields[4]
+        if target in (str(tree), str(addons)) or target.startswith(str(addons) + '/'):
+            raise InvalidMount('nested_mount')
+        if target not in expected:
+            continue
+        if target in mounts or not fields[0].isdecimal() or not fields[1].isdecimal():
+            raise InvalidMount('ambiguous_mount')
+        if fields[3] != expected[target] or fs[0] != 'ext4':
+            raise InvalidMount('wrong_layout')
+        for options in (fields[5], fs[2]):
+            flags = options.split(',')
+            if 'rw' not in flags or 'ro' in flags:
+                raise InvalidMount('not_read_write')
+        mounts[target] = (fields[0], fields[2])
+    if mounts.keys() != expected.keys():
+        raise InvalidMount('missing_mount')
+    if mounts['/'][0] == mounts[str(disk)][0]:
+        raise InvalidMount('ambiguous_mount')
+    for path in (disk.parent, disk, tree, addons, addons / 'bin', addons / 'packs', addons / 'state'):
+        if path.is_symlink() or not path.is_dir():
+            raise InvalidMount('unsafe_path')
+    dev = disk.stat().st_dev
+    number = f'{os.major(dev)}:{os.minor(dev)}'
+    if any(device != number for _, device in mounts.values()) or root.stat().st_dev != dev:
+        raise InvalidMount('wrong_device')
+    if any(visible_mount(path) != mount_id for path, (mount_id, _) in mounts.items()):
+        raise InvalidMount('hidden_mount')
+    if not os.path.samefile(root, tree):
+        raise InvalidMount('wrong_running_root')
+    for path in (root, disk, addons, addons / 'packs', addons / 'state'):
+        if path.stat().st_dev != dev or os.statvfs(path).f_flag & os.ST_RDONLY or not os.access(path, os.W_OK | os.X_OK):
+            raise InvalidMount('not_writable')
+    identity = (mounts['/'], mounts[str(disk)], root.stat().st_ino, disk.stat().st_ino, addons.stat().st_ino)
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+try:
+    mount_token = addon_mount()
+except (InvalidMount, OSError, ValueError, AttributeError) as error:
+    reason = str(error) if isinstance(error, InvalidMount) else 'unavailable_evidence'
+    print(json.dumps(dict(status='MOUNT_REFUSED', reason=reason)))
+    raise SystemExit(42)
+"""
+
+
+def mount_check_script() -> str:
+    """Only render the diagnostic. The host does not connect to a device."""
+    return ("/usr/bin/python3 -I -B - <<'PY'\n" + _MOUNT_PROBE
+            + "print(json.dumps(dict(status='MOUNT_VERIFIED', writable=True, same_root=True)))\nPY")
+
+
 # Query files directly. Even 'list' on the manager can replay a journal.
 # Return only non-sensitive compatibility evidence, never raw config or credentials.
-_PROBE = r"""
-import base64, hashlib, json, os, re, stat, sys
-from pathlib import Path
+_PROBE = _MOUNT_PROBE + r"""
+import base64, re, stat
 params = json.loads(sys.argv[1])
 base = Path('/mnt/mu300-disk/addons')
 state = base / 'state'
@@ -404,7 +486,6 @@ check(re.fullmatch('[0-9a-f]{16,64}', rid))
 root = state / 'rootfs' / rid
 check(not os.path.lexists(state / 'pack-switch.json'))
 check(not any((root / 'intents').glob('*.json')))
-check(os.path.ismount(base.parent))
 check(all(p.is_dir() and p.resolve()==p for p in (base, state, base/'packs', root)))
 check(os.access(base / 'bin/f50pro-addon', os.X_OK) and os.access('/usr/bin/usign', os.X_OK))
 key = base64.b64decode(regular(cfg/'pubkey.usign').splitlines()[1], validate=True)
@@ -420,7 +501,7 @@ for name in params['names']:
     receipt = os.path.lexists(root/'installed'/(name+'.json'))
     check((name in active) == receipt and (present or not receipt))
     items[name] = dict(active=name in active, floor=floors.get(name, ''), pack=files_for(p) if present else None)
-out = dict(root=sha(rid.encode()), enabled=sha(enabled), items=items, key=sha(key),
+out = dict(root=sha(rid.encode()), enabled=sha(enabled), items=items, key=sha(key), mount=mount_token,
            manager=sha(regular(base/'bin/f50pro-addon')),
            store=sha(regular(Path('/usr/libexec/f50pro-addon-store.py'))),
            boot=regular(Path('/proc/sys/kernel/random/boot_id')).decode().strip())
@@ -462,11 +543,19 @@ def _probe(ssh, packages: list[Package], full: bool, slot: str = "") -> dict:
     params = json.dumps(dict(names=[p.name for p in packages], full=full,
                              stage3=any(p.name in STAGE3 for p in packages), slot=slot,
                              paths=sorted({v for p in packages for v in p.manifest["requires_paths"]})))
-    cmd = f"/usr/bin/python3 -B -c {shlex.quote(_PROBE)} {shlex.quote(params)}"
+    # Quoted stdin keeps the combined probe literal without expanding every
+    # single quote in the SSH command, including for multi-package requests.
+    cmd = f"/usr/bin/python3 -I -B - {shlex.quote(params)} <<'PY'\n{_PROBE}\nPY"
     rc, text, _ = po.ssh_run(ssh, cmd, timeout=120, check=False)
+    if rc == 42:
+        raise RuntimeError("无法确认 /mnt/mu300-disk 与当前 OpenWrt 的读写挂载，请用 print-addon-mount-check 只读核对")
     if rc:
         raise RuntimeError("未能核验当前槽内核、商店、公钥、启用记录或中断日志，请先只读核查")
-    return json.loads(text)
+    result = json.loads(text)
+    token = result.get("mount") if isinstance(result, dict) else None
+    if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{64}", token):
+        raise RuntimeError("缺少有效的商店挂载证据")
+    return result
 
 
 def _check_runtime(info: dict, packages: list[Package]) -> None:
@@ -551,15 +640,19 @@ def _transfer(ssh, p: Package, initial: dict) -> None:
                 raise ValueError("无效的远程摘要")
             return f'test "$(sha256sum {path} | cut -d" " -f1)" = {digest}'
 
+        mount_guard = _MOUNT_PROBE + "if mount_token != sys.argv[1]: raise SystemExit(42)\n"
         cmd = " && ".join([
             same(remote, p.pin.sha256), same(STORE, initial["store"]),
             same(base + "/bin/f50pro-addon", initial["manager"]),
             same(base + "/state/enabled.list", initial["enabled"]),
             f"test ! -e {base}/state/pack-switch.json",
             f"test ! -e {base}/packs/{p.name}", f"test ! -L {base}/packs/{p.name}",
+            f"/usr/bin/python3 -I -B -c {shlex.quote(mount_guard)} {shlex.quote(initial['mount'])}",
             f"/usr/bin/python3 -B {STORE} apply --pack {p.name} --file {remote}",
         ])
         rc, output, _ = po.ssh_run(ssh, cmd, timeout=240, check=False)
+        if rc == 42:
+            raise RuntimeError("商店挂载已变化或无法核实，停止导入，请只读核对")
         result = json.loads(output) if not rc else {}
         if (result.get("ok") != 1 or result.get("id") != p.name or result.get("version") != p.pin.version
                 or result.get("action") != "upgraded_pack" or result.get("active_resynced") is not False
@@ -592,6 +685,7 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
         _transfer(ssh, p, initial)
         current = _probe(ssh, packages, False)
         if (any(initial[k] != current[k] for k in ("root", "boot", "enabled", "manager", "store"))
+                or current.get("mount") != initial.get("mount")
                 or _check_items(current, packages) != pending[i + 1:]
                 or current["items"][p.name]["active"] is not False):
             raise RuntimeError(f"{p.name} 读回、启用状态或设备环境有变，停止后续导入")

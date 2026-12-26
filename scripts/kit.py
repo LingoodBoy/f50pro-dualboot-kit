@@ -1317,6 +1317,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--expected-report-sha256", help="Require the report_sha256 from a prior read-only check")
     p_rc.add_argument("--acknowledge-partial-write", action="store_true", help="Explicitly acknowledge a detected partial write")
 
+    sub.add_parser("print-addon-mount-check", help="只打印设备端的只读挂载检查脚本，不连接设备")
     p_check = sub.add_parser("check-addon-archives", help="离线核对扩展归档摘要和外签，不解包或生成安装批准")
     p_check.add_argument("--addon-dir", type=Path, required=True)
     p_check.add_argument("--addon", action="append", required=True, metavar="ID")
@@ -1682,6 +1683,9 @@ def main(argv: list[str] | None = None) -> int:
             expected_report_sha256=exp_rep_sha or None,
             acknowledge_partial_write=args.acknowledge_partial_write,
         )
+    elif cmd == "print-addon-mount-check":
+        print(oa.mount_check_script())
+        return 0
     elif cmd == "check-addon-archives":
         out = oa.check_archives(args.addon_dir, args.addon)
     elif cmd == "addons":
