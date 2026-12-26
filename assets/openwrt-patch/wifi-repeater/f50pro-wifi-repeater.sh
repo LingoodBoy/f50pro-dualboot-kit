@@ -535,7 +535,6 @@ cmd_watchdog() {
             continue
         fi
 
-        ap_missing_secs=0
         sta_ssid="$(uci -q get "wireless.$sta_sec.ssid")"
 
         # Case 1: STA is linked
@@ -552,16 +551,27 @@ cmd_watchdog() {
                 ap_mac=""
                 [ -n "$ap_dev" ] && ap_mac="$(iface_mac "$ap_dev")"
                 if [ -z "$ap_dev" ] || [ -z "$ap_ch" ] || [ "$ap_ch" != "$st_ch" ] || [ ! -e "/sys/class/net/br-lan/brif/$ap_dev" ] || { [ -n "$st_mac" ] && [ "$ap_mac" = "$st_mac" ]; }; then
-                    cmd_ensure_ap || true
+                    if cmd_ensure_ap; then
+                        ap_missing_secs=0
+                    else
+                        ap_missing_secs=$((ap_missing_secs + 5))
+                        if [ "$ap_missing_secs" -ge "$FAIL_TIMEOUT" ]; then
+                            ap_missing_secs=0
+                            cmd_fallback_ap "ap_start_failed" || true
+                        fi
+                    fi
                 else
+                    ap_missing_secs=0
                     write_state "repeater" "ok" "$sta_ssid" "$st_ch"
                 fi
             else
+                ap_missing_secs=0
                 write_state "repeater" "sta_only" "$sta_ssid" "$(sta_channel "$sta_dev")"
             fi
             continue
         fi
 
+        ap_missing_secs=0
         # Case 2: Currently in Fail-Safe AP mode (AP is up, STA vif removed)
         if [ -n "$ap_dev" ] && [ -z "$sta_dev" ]; then
             fail_secs=0

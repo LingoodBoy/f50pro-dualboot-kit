@@ -12,14 +12,14 @@
 | **本仓库支持现状** | **`VERIFIED`（上游 8/8 次实机成功连机路径）**；注意 `r all` 不主动备份 `eMMC boot1` (`splloader_bak`) | **`BLOCKED / NOT INCLUDED`（上游 0/18 次成功实证；本仓库不含官方 `.pac` 或 `UMS9632` 签名 `FDL1/FDL2`）** |
 
 ### Windows WinUSB 驱动安装要点
-- 当 `spd_dump` 提示 `Waiting for boot_diag` 或缺少 `1782:4D00` / `1782:4D03` 驱动时，在**管理员 PowerShell** 中直接运行 `.\scripts\install_unisoc_drivers.bat`（或在 `v1.1.2+` 中运行自动补全了 `--all` 的 `qmk_driver_installer\install_unisoc_drivers.bat`）；手动命令**必须带 `--all`** 才能在设备未进入下载模式时离线预装：
+- 当 `spd_dump` 提示 `Waiting for boot_diag` 或缺少 `1782:4D00` / `1782:4D03` 驱动时，在**管理员 PowerShell** 中直接运行 `.\scripts\install_unisoc_drivers.bat`，由它校验压缩包、驱动清单和安装器。请勿直接运行解压目录内的同名脚本；手动命令**必须带 `--all`** 才能在设备未进入下载模式时离线预装：
   ```powershell
   .\build\runtime-tools\host-tools-win64\qmk_driver_installer\qmk_driver_installer.exe --force --all `
     .\build\runtime-tools\host-tools-win64\qmk_driver_installer\unisoc_drivers.txt
   ```
 - **旧版 `v1.0.0` / `v1.1.0` / `v1.1.1` 注意**：若使用的是旧版包内未带 `--all` 的 `.bat`，在设备未处于 `1782:4D00` BROM 模式时会输出 `No matching device found` 且不会安装驱动；请显式补加 `--force --all unisoc_drivers.txt` 或改用 Zadig。
 - **Linux / macOS / Android Termux 主控说明**：详见 [docs/multi-platform-host.md](multi-platform-host.md)（Linux `udev` 规则、macOS `sudo` 权限与 Android Termux `--spd-mode su` vs `--usb-fd` 边界）。
-- **失败后常驻 FDL2（`0x8b wrong mode`）**：若前一次 `spd_dump` 操作异常中断，F50 Pro 在持续供电下可能停留在 FDL2 模式，导致下次握手报 `0x8b wrong mode`。只需**彻底拔掉 USB 线断电等待 5 秒**，重新插回主板后置 USB 口即可恢复正常。
+- **出现 `0x8b wrong mode` 时先保持供电和连接**。先在故障中心只读核查写入状态。启动槽写入不完整或启动标记不明时，不可拔线或重启。只有确认目标启动槽完整并且没有未完成写入时，才可断电等待 5 秒后重新连接。
 - **OTA 后原厂安卓位于 `_b` 槽的对称布局说明**：升级过官方 OTA 的设备原厂安卓可能位于 `_b` 槽（`misc suffix=_b`）。`v1.1.5+` 自动识别并保护当前活动安卓槽位，将 OpenWrt 对称构建到对面 `_a` 槽（并自动重打包 `initramfs` 注入 `/etc/mu300-android-slot=b`、`misc-bc-slot-b.bin` 与 `misc-bc-slot-a-trial.bin`）；`rollback-a` 也会自动读取 `flash_plan.json` 切回对应的原厂安卓槽位（`_a` 或 `_b`）。
 
 ---
@@ -55,7 +55,7 @@
 - 刷写槽位 `_b` 同步 `uboot_b <- uboot_a` 时，强制在切换 `misc+2048` 活动槽位**之前**完成全量 SHA-256 读回核验。
 
 ### 场景 A：卡在 OpenWrt 槽位 `<openwrt_slot>`，想切回原厂安卓槽位 `<android_slot>`
-- 方法 1：OpenWrt 正常运行时长按机身实体键 5 秒，或 SSH 执行 `/opt/mu300/bin/mu300-next-boot android && reboot`。
+- **两种方法都要求安卓启动分区完整。** 若有未完成的写入，保持连接，在原工作目录按原方案完成修复和读回校验后再切槽。状态不明时禁止长按或手动切槽。
 - 方法 2（推荐受控回退）：在同一个 `SPRD4` 会话内自动校验本机备份、GPT、设备身份、写前槽位状态与写后读回 SHA-256，校验通过才发送重启；务必将步骤 1 干跑输出的 `plan_sha256` 和 `rollback_sha256` 传入执行命令：
   ```powershell
   # 1. 先离线干跑核对本机指纹、plan_sha256 与 rollback_sha256：

@@ -375,3 +375,16 @@ def test_resuming_inside_android_does_not_wait_for_openwrt(monkeypatch: pytest.M
     os.utime(done, None)
     steps["brom_session_mode"] = "single_session"
     assert resumed() is None
+
+
+def test_android_stage_requires_an_openwrt_next_boot(android_stage: Any) -> None:
+    from common import build_slot_bcab_block
+
+    _out, _plan, dev, _ow, stage = android_stage
+    misc = bytearray(dev.parts["misc"])
+    misc[2048:2080] = build_slot_bcab_block("a")
+    dev.parts["misc"] = bytes(misc)
+    dev.writes.clear()
+    with pytest.raises(RuntimeError, match="下次启动目标"):
+        stage()
+    assert dev.writes == []

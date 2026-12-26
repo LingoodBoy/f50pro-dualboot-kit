@@ -68,10 +68,10 @@ Ask the user for:
 Run read-only BROM dump (on macOS or Linux without udev rules run the whole command under `sudo`; on rooted Android Termux add `--spd-mode su`; on non-root Termux add `--spd-mode termux-usb --usb-dev /dev/bus/usb/XXX/YYY` with target already in `1782:4d00` autodloader):
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\kit.py backup `
+.\.venv\Scripts\python.exe -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .\.venv\Scripts\python.exe scripts\kit.py backup `
   --output-dir build\device-session\backup `
   --authorize-device-reboot `
-  --webui-password "<WEBUI_PASSWORD>"
+  --secrets-stdin
 ```
 
 Verify output JSON shows `"checks_passed": true` and `SHA256SUMS.txt` was written.
@@ -119,10 +119,10 @@ Wait for confirmation, then proceed to Step 5 (pass the recorded `plan_sha256` t
 ## Step 5: Flash with Readback Verification
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\kit.py flash `
+.\.venv\Scripts\python.exe -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .\.venv\Scripts\python.exe scripts\kit.py flash `
   --plan build\device-session\build\flash_plan.json `
   --expected-plan-sha256 "<PLAN_SHA256>" `
-  --webui-password "<WEBUI_PASSWORD>" `
+  --secrets-stdin `
   --execute
 ```
 
@@ -153,7 +153,7 @@ Confirm:
 - `board_id` reported (`1` or `6`).
 - `rootfs_grow.filesystem_bytes == 2147483648` (`2 GiB`).
 - `wifi_device == "phy0-ap0"` and `f50pro-leds` active.
-- `buttons.long_action == "system-switch"` (`5s` physical button configured).
+- Check for `buttons.long_action == "system-switch"` on legacy installs. When the kit preserves a newer core or modular button service, verify the live 5-second action separately before reporting success.
 - Live `known-good-{openwrt_slot}-bcab.bin` captured (`suffix == "_{openwrt_slot}"`).
 - Report saved `openwrt-credentials.json` path (NEVER paste raw secrets into Git).
 

@@ -31,6 +31,7 @@ from common import (
     normalize_sha256,
     opposite_slot,
     parse_boot_control,
+    preferred_slot,
     read_json,
     read_verified_asset_bytes,
     resolve_auth_context,
@@ -529,38 +530,13 @@ def _commit_android_trial_boot_verified(
     }
 
 
-_ANDROID_MISC_PROBE_SCRIPT = (
-    'M=/dev/block/by-name/misc; [ -e "$M" ] || exit 2; '
-    'SZ=$(blockdev --getsize64 "$M" 2>/dev/null); '
-    "H=$(dd if=\"$M\" bs=2048 count=1 2>/dev/null | sha256sum | cut -d ' ' -f 1); "
-    "B=$(dd if=\"$M\" bs=1 skip=2048 count=32 2>/dev/null | od -An -tx1 -v | tr -d ' \\n\\r\\t'); "
-    "T=$( (dd if=\"$M\" bs=1 skip=2080 count=2016 2>/dev/null; dd if=\"$M\" bs=4096 skip=1 2>/dev/null) "
-    "| sha256sum | cut -d ' ' -f 1); "
-    "printf 'MISC_SIZE=%s\\nMISC_HEAD=%s\\nMISC_BCAB=%s\\nMISC_TAIL=%s\\n' \"$SZ\" \"$H\" \"$B\" \"$T\""
-)
-
-
 def _android_read_misc_state(adb_exe: Path, *, serial: str | None = None) -> dict[str, Any]:
-    """Read misc size, head/tail SHA-256 and the 32-byte BCAB over Android ADB root."""
-    out = _su(adb_exe, _ANDROID_MISC_PROBE_SCRIPT, serial=serial, check=False)
-    kv: dict[str, str] = {}
-    for ln in out.splitlines():
-        if "=" in ln:
-            k, v = ln.split("=", 1)
-            kv[k.strip().upper()] = v.strip().lower()
-    sz_s = kv.get("MISC_SIZE", "")
-    head_sha = kv.get("MISC_HEAD", "")
-    bcab_hex = kv.get("MISC_BCAB", "")
-    tail_sha = kv.get("MISC_TAIL", "")
-    if not (
-        sz_s.isdigit()
-        and int(sz_s) >= 4096
-        and re.fullmatch(r"[0-9a-f]{64}", head_sha)
-        and re.fullmatch(r"[0-9a-f]{64}", bcab_hex)
-        and re.fullmatch(r"[0-9a-f]{64}", tail_sha)
-    ):
-        raise RuntimeError(f"Incomplete or malformed misc boot-control probe over Android ADB: {out!r}")
-    return {"size": int(sz_s), "head_sha": head_sha, "bcab": bytes.fromhex(bcab_hex), "tail_sha": tail_sha}
+    """Require the same exact read lengths as OpenWrt, using Android's writable temporary directory."""
+    def run(cmd: str, timeout: float) -> tuple[int, str]:
+        cmd = cmd.replace("/tmp/.misc_probe.", "/data/local/tmp/.misc_probe.")
+        return 0, _su(adb_exe, cmd, serial=serial, timeout=timeout)
+
+    return _read_remote_misc_state(run, context_label="Android ADB")
 
 
 def _read_android_misc_checked(
@@ -969,6 +945,19 @@ def apply_slot_a_from_openwrt(
                     )
                 staged_remote.append((part, spec, remote_img))
 
+            if staged_remote:
+                # A power cut must not start the slot we are about to overwrite.
+                rc, running, _ = ssh_run(ssh, "cat /run/mu300/linux-slot", check=False, timeout=10)
+                if rc or running.strip() != openwrt_slot:
+                    raise RuntimeError("无法确认当前运行的是计划中的 OpenWrt 槽，拒绝写入安卓。")
+                state = _verify_misc_bcab_preimage(
+                    lambda c, t: ssh_run(ssh, c, check=False, timeout=t)[:2],
+                    expected_ow_slot=openwrt_slot, plan_obj=plan, context_label="before Android partition writes",
+                )
+                control = parse_boot_control(bytes(2048) + state["pre_bcab"])
+                if preferred_slot(control) != openwrt_slot:
+                    raise RuntimeError("下次启动目标不是 OpenWrt，拒绝写入安卓。请先完成 OpenWrt 配置并确认默认启动系统。")
+
             # Phase 3: write & readback-verify only after every precheck, snapshot, and upload succeeded.
             for idx, (part, spec, remote_img) in enumerate(staged_remote):
                 dev = f"/dev/block/by-name/{part}"
@@ -1057,6 +1046,8 @@ def provision_android(
     allow_dirty_target: bool = False,
 ) -> dict[str, Any]:
     """Provision Magisk runtime, UFI-TOOLS, 5s return daemon (Profile 3), and verify cold reboot."""
+    if serial is not None and not serial.strip():
+        raise ValueError("ADB serial must not be blank")
     plan_raw = plan_path.read_bytes()
     expected_plan_sha256 = normalize_sha256(expected_plan_sha256)
     if expected_plan_sha256 and sha256_bytes(plan_raw) != expected_plan_sha256:
@@ -1197,6 +1188,10 @@ def provision_android(
             label="Android provisioning",
             accept_permanent=True,
         )
+    unit_id = (plan.get("device_identity") or {}).get("unit_identity_sha256")
+    setup_state = out_dir / "android_provision_state.json"
+    setup = {"profile": profile_id, "plan_sha256": sha256_bytes(plan_raw), "device_mutated": True}
+    write_json(setup_state, {**setup, "status": "ANDROID_PROVISIONING"})
     if dual_boot:
         _known_good_openwrt_bcab(out_dir, openwrt_slot)
         # If this run is cut off, the pause marker must not outlive the next boot: it holds back the return to OpenWrt.
@@ -1255,10 +1250,11 @@ def provision_android(
 
         # Generate per-device random ttyd fallback password (eliminating APK hardcoded BACKUP_PASS)
         ttyd_cred_path = out_dir / "android-ttyd-credentials.json"
-        if ttyd_cred_path.is_file():
-            ttyd_pw = str(read_json(ttyd_cred_path).get("password") or "")
-        else:
-            ttyd_pw = ""
+        ttyd_pw = ""
+        if unit_id and ttyd_cred_path.is_file():
+            saved = read_json(ttyd_cred_path)
+            if saved.get("unit_identity_sha256") == unit_id:
+                ttyd_pw = str(saved.get("password") or "")
         if not ttyd_pw:
             alphabet = string.ascii_letters + string.digits
             ttyd_pw = "".join(secrets.choice(alphabet) for _ in range(16))
@@ -1266,6 +1262,7 @@ def provision_android(
                 ttyd_cred_path,
                 {
                     "service": "ufi-tools-ttyd",
+                    "unit_identity_sha256": unit_id,
                     "port": 1146,
                     "password": ttyd_pw,
                     "note": "Per-device fallback password when UFI-TOOLS app login_token is unset",
@@ -1527,6 +1524,7 @@ def provision_android(
             "android_permanent_bcab": permanent_android_res,
         }
         write_json(out_dir / "android_provision_report.json", res)
+        write_json(setup_state, {**setup, "status": "ANDROID_PROVISIONED"})
         return res
     except BaseException:  # Ctrl+C too
         if pause_marker_active and not switched_to_openwrt:

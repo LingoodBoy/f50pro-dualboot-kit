@@ -2220,7 +2220,7 @@ def test_v1210_diagnostics_super_trial_fallback_usb_bounce_and_super_preview(
     # 1. Empty super target slot: the exact build_profile refusal text -> SUPER_SLOT_EMPTY (export_diag, 0 writes).
     bdir = tmp_path / "super_empty_bdir"
     shutil.copytree(synthetic_env["backup_dir"], bdir)
-    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 0, "vendor_a": 0, "system_b": 4 * mib, "vendor_b": 2 * mib}))
+    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 0, "vendor_a": 0, "system_b": 128 << 10, "vendor_b": 64 << 10}))
     (bdir / "SHA256SUMS.txt").write_text(
         "\n".join(
             f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}"

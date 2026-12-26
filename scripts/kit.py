@@ -33,6 +33,7 @@ from common import (
     heartbeat_scope,
     normalize_sha256,
     parse_boot_control,
+    preferred_slot,
     read_json,
     read_verified_json,
     recorded_android_slot,
@@ -556,7 +557,10 @@ def _would_start_half_written(out_dir: Path, backup_dir: Path) -> bool:
     if not unfinished:
         return False
     try:
-        active = str(parse_boot_control((backup_dir / "misc").read_bytes())["suffix"]).lstrip("_")
+        misc = parse_boot_control((backup_dir / "misc").read_bytes())
+        active = preferred_slot(misc)
+        if active is None:
+            return True
     except (OSError, ValueError):
         return True  # cannot tell: then the user decides when it is powered on again
     os_name = "android" if active == recorded_android_slot(out_dir) else "openwrt"
@@ -1183,7 +1187,7 @@ def _merge_stdin_secrets(args: argparse.Namespace) -> None:
         return
     raw = sys.stdin.read()
     if not raw.strip():
-        return
+        raise ValueError("--secrets-stdin did not receive a JSON object; operation cancelled")
     payload = json.loads(raw)
     if not isinstance(payload, dict):
         raise ValueError("--secrets-stdin expects a JSON object")

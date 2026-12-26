@@ -21,10 +21,10 @@
 ### 配置 1：`1-android-ufi`（纯安卓高级后台）
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\kit.py auto `
+.\.venv\Scripts\python.exe -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .\.venv\Scripts\python.exe scripts\kit.py auto `
   --profile 1-android-ufi `
   --work-dir build\device-p1 `
-  --webui-password "<WEBUI_PASSWORD>" `
+  --secrets-stdin `
   --execute
 ```
 
@@ -32,13 +32,15 @@
 
 ---
 
+源码用户执行方案 2 或 3 前，请先按 README 配置发布方公钥 `F50PRO_PATCH_PUBKEY_HEX`。没有公钥时，可在下方命令的 `--execute` 前添加 `--skip-openwrt-updater`，跳过设备端更新器安装。
+
 ### 配置 2：`2-dual-stock-openwrt`（原厂安卓 + OpenWrt）
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\kit.py auto `
+.\.venv\Scripts\python.exe -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .\.venv\Scripts\python.exe scripts\kit.py auto `
   --profile 2-dual-stock-openwrt `
   --work-dir build\device-p2 `
-  --webui-password "<WEBUI_PASSWORD>" `
+  --secrets-stdin `
   --generate-password `
   --openclash `
   --execute
@@ -53,11 +55,11 @@
 ### 配置 3：`3-dual-full`（安卓高级后台 + OpenWrt 完全体双系统）
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\kit.py auto `
+.\.venv\Scripts\python.exe -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .\.venv\Scripts\python.exe scripts\kit.py auto `
   --profile 3-dual-full `
   --work-dir build\device-p3 `
   --wifi-ssid F50Pro-OpenWrt `
-  --webui-password "<WEBUI_PASSWORD>" `
+  --secrets-stdin `
   --generate-password `
   --openclash `
   --execute

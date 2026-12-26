@@ -1541,10 +1541,12 @@ def _refuse_short_rootfs(path: Path) -> None:
     with path.open("rb") as fh:
         head = fh.read(0x800)
     if len(head) < 0x800 or head[0x438:0x43A] != b"\x53\xef":
-        return
+        raise ValueError("OpenWrt 根文件系统镜像缺少有效的 ext4 超级块，请重新下载。")
     low, log_size, high = (struct.unpack_from("<I", head, off)[0] for off in (0x404, 0x418, 0x550))
     has_high = struct.unpack_from("<I", head, 0x460)[0] & 0x80
     want = ((high << 32 if has_high else 0) | low) * (1024 << min(log_size, 6))
+    if not want or log_size > 6:
+        raise ValueError("Invalid ext4 block count or block size")
     if path.stat().st_size < want:
         raise ValueError(
             f"OpenWrt 根文件系统镜像不完整（{path.stat().st_size} 字节，应为 {want} 字节），请删除它后重新下载 / "

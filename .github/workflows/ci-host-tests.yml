@@ -28,6 +28,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install Python test/runtime dependencies
+        shell: bash
         run: |
           python -m pip install --upgrade pip
           python -m pip install paramiko pyserial pytest
@@ -56,8 +57,13 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           python scripts\kit.py fetch-assets --list-packs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts\kit.py fetch-assets --host-platform win64 --profile none
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts\kit.py preflight --strict --operation backup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts\kit.py plan --profile 3-dual-full --work-dir "$env:RUNNER_TEMP\ci-plan"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\build\runtime-tools\host-tools-win64\spd_dump_251\spd_dump.exe -h | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\build\runtime-tools\host-tools-win64\platform-tools\adb.exe version

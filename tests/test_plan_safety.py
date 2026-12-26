@@ -744,6 +744,8 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         return s
 
     def _fake_ssh_run(client, cmd, *, check=True, timeout=60.0):
+        if cmd == "cat /run/mu300/linux-slot":
+            return 0, "b", ""
         if "MISC_BCAB=" in cmd:
             bc = post_a_bc if nextboot_state["done"] else pre_b_bc
             return (
@@ -807,7 +809,7 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
             return "0"
         if "MISC_BCAB=" in scmd:
             return (
-                f"MISC_SIZE=1048576\nMISC_HEAD={'0' * 64}\nMISC_BCAB={android_misc['bcab'].hex()}\nMISC_TAIL={'f' * 64}\n"
+                f"MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\nMISC_HEAD={'0' * 64}\nMISC_BCAB={android_misc['bcab'].hex()}\nMISC_TAIL={'f' * 64}\n"
             )
         if "seek=2048" in scmd and "/data/local/tmp/f50pro-bcab.bin" in scmd:
             android_misc["bcab"] = android_misc["staged"]

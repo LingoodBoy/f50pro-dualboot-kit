@@ -1044,6 +1044,7 @@ def public_route_audit(info: Any) -> Any:
     if isinstance(info, (list, tuple)):
         return [public_route_audit(v) for v in info]
     if isinstance(info, str):
+        info = re.sub(r"(?i)enx[0-9a-f]{12}", "enx***", info)
         return re.sub(r"(?i)(VID_[0-9A-F]{4}&PID_[0-9A-F]{4}[^\\/\s'\"]*)\\+[^\\\s'\"]+", r"\1\\***", info)
     return info
 

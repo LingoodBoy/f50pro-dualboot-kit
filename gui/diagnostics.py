@@ -66,7 +66,7 @@ def extract_last_json_object(text: str) -> dict[str, Any] | None:
             break
         try:
             obj, end = decoder.raw_decode(text, idx)
-            if isinstance(obj, dict):
+            if isinstance(obj, dict) and obj.get("worker_error") is not True:
                 last_obj = obj
             pos = end
         except json.JSONDecodeError:
@@ -1676,6 +1676,22 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
     text = log_text or ""
     low = text.lower()
 
+    if isinstance(failure_report, dict):
+        incomplete = failure_report.get("boots_half_written") is True
+        uncertain = "slot_switched" in failure_report and failure_report["slot_switched"] is None
+        if incomplete or uncertain:
+            return {
+                "code": "FLASH_SAFE_STOP",
+                "title": "下次启动的系统没有写完整" if incomplete else "启动标记写入或读回中断，无法确认下次启动槽",
+                "cause": "上次中断的写入尚未补齐。" if incomplete else "当前无法确认启动标记是否已改变。",
+                "steps": [
+                    "保持当前连接，不要强行重启。请先在故障修复中心只读核查中断锁与写入状态。",
+                    "保留原工作目录和备份，解决报错后用原方案补写完整。如无法确认，请导出脱敏诊断报告求助。",
+                ],
+                "fix_action": "open_fault_interrupted_lock",
+                "fix_label": "核查中断写入",
+            }
+
     if "device model is unverified" in low:
         return {
             "code": "MODEL_UNVERIFIED",
@@ -2052,8 +2068,8 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
     if failure_report or "flash_failure_report.json" in low or "rollback_failure_report.json" in low or ("readback" in low and "mismatch" in low):
         return {
             "code": "FLASH_SAFE_STOP",
-            "title": "刷写/读回校验中途安全暂停（未切槽、未盲目重启）",
-            "cause": "写入或读回 SHA-256 核验时出现传输中断；工具已原地止损，你的原厂安卓活动槽位通常完好无损！",
+            "title": "刷写或读回校验中途暂停",
+            "cause": "写入或读回校验没有完成，需核实分区与启动状态。",
             "steps": [
                 "切勿慌张反复插拔断电！先检查 USB 线是否松动并更换主板后置口。",
                 "重试前先拔线，完全断电 5 秒以上再插回一次：设备还停在刷机模式，不断电会连不上。",
@@ -2134,7 +2150,7 @@ def sanitize_diagnostic_text(
     )
     out = re.sub(
         # Not \b: in wifi_password there is none in front of "password".
-        r"(?<![A-Za-z0-9])((?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|sta_ssid|ssid|imei|meid|iccid|imsi)'?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;&'\"]+)",
+        r"(?<![A-Za-z0-9])((?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|sta_ssid|ssid|imei|meid|iccid|imsi)'?[^\S\r\n]*[:：=][^\S\r\n]*(?![”\s]))(?:\"[^\"]*\"|'[^']*'|[^\s,;&'\"]+)",
         r"\1<REDACTED>",
         out,
         flags=re.I,
@@ -2150,8 +2166,9 @@ def sanitize_diagnostic_text(
         out,
         flags=re.I,
     )
+    out = re.sub(r"(?i)enx[0-9a-f]{12}", "enx***", out)
     # MAC addresses
-    out = re.sub(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b", "<MAC_REDACTED>", out)
+    out = re.sub(r"(?<![A-Za-z0-9_])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![A-Za-z0-9_])", "<MAC_REDACTED>", out)
     # User paths & arbitrary non-Windows private drive paths (both `\` and `\\` and `/`)
     out = re.sub(r"([A-Za-z]:(?:\\{1,2}|/)+Users(?:\\{1,2}|/)+)[^/\\\s\"']+", r"\1<USER>", out, flags=re.I)
     out = re.sub(r"(/(?:Users|home)/)[^/\s\"']+", r"\1<USER>", out)

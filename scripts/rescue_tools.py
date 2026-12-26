@@ -47,6 +47,7 @@ from common import (
     build_slot_bcab_block,
     has_link_or_reparse_in_ancestry,
     hash_identity_partition_bytes,
+    usable_identity_data,
     is_link_or_reparse,
     opposite_slot,
     keep_unfinished_partitions,
@@ -411,7 +412,7 @@ def _read_unit_identity(sess: Any, table: dict[str, int], masks: dict[str, Any] 
         if size <= 0:
             continue
         raw = _read_head(sess, part, size, size)
-        if not any(raw):
+        if not usable_identity_data(raw):
             continue
         digest, mask = hash_identity_partition_bytes(
             part, raw, volatile_mask=(masks or {}).get(part), auto_detect=masks is None
@@ -443,7 +444,7 @@ def _classify_with_session(
             heads[part] = _read_head(sess, part, HEAD_BYTES, int(table.get(part) or 0))
         super_head = _read_head(sess, "super", SUPER_HEAD_BYTES, int(table.get("super") or 0))
         _write_bytes_checked(super_head_path, super_head)
-        super_slots = inspect_super_slots(super_head_path)
+        super_slots = inspect_super_slots(super_head_path, partition_bytes=int(table.get("super") or 0))
         unit_identity = _read_unit_identity(sess, table, identity_masks)
     finally:
         _cleanup_head_files(work_dir)
@@ -479,12 +480,16 @@ def _classify_with_session(
     return report, misc
 
 
+def _incomplete_systems(build_dir: Path) -> set[str]:
+    return unfinished_partitions(build_dir / "flash-run") | unfinished_partitions(build_dir / "build" / "flash-run")
+
+
 def _block_unfinished_slots(report: dict[str, Any], build_dir: Path) -> None:
     """Partition heads cannot show that uboot or trustos is half written, but the record of that write can.
 
     Such a slot must not be booted, and must not be what U-Boot falls back to when the other one fails to start.
     """
-    names = unfinished_partitions(build_dir / "flash-run") | unfinished_partitions(build_dir / "build" / "flash-run")
+    names = _incomplete_systems(build_dir)
     for slot, rec in report["slots"].items():
         reason = unfinished_slot_reason(names, slot, rec["os"]) if rec["bootable"] else None
         if reason:
@@ -527,6 +532,8 @@ def classify_live_slots(
     """
     _assert_safe_path(work_dir, "rescue work directory")
     work_dir.mkdir(parents=True, exist_ok=True)
+    # Even a read-only preview can reboot into the incomplete slot, directly or by fallback.
+    allow_reset = reset_after and not _incomplete_systems(work_dir.parent)
     own_session = active_session is None
     sess = active_session
     if sess is None:
@@ -549,13 +556,15 @@ def classify_live_slots(
     except Exception as exc:
         if own_session or reset_after:
             diag = _probe_failure_diag(sess, exc)
-            safe_reboot = bool(diag.get("responsive") is True and diag.get("transport_lost") is False)
+            safe_reboot = bool(allow_reset and diag.get("responsive") is True and diag.get("transport_lost") is False)
             _close_session(sess, reboot=safe_reboot)
         raise
 
     reset_sent = False
     if reset_after:
-        reset_sent, close_err = _close_session(sess, reboot=True)
+        reset_sent, close_err = _close_session(sess, reboot=allow_reset)
+        if not allow_reset:
+            report["reset_blocked"] = True
         if close_err:
             report["close_warning"] = close_err
     elif own_session:
@@ -974,6 +983,7 @@ def _rescue_preview_phase(
         "dry_run": True,
         "reset_sent": reset_sent,
         "rescue_preview_file": str(preview_path),
+        "reset_blocked": bool(live.get("reset_blocked")),
     }
 
 
@@ -1024,6 +1034,7 @@ def _rescue_execute_phase(
             # Cut off after this preview: the approved bytes would boot, or fall back to, a half-written slot.
             refuse_unfinished_slot(run_dir.parent, slot, str(rec.get("os")))
 
+    allow_abort_reset = not _incomplete_systems(run_dir.parent)
     earlier = unresolved_write(run_dir / "rescue_state.json")
     write_json(
         run_dir / "rescue_state.json",
@@ -1141,7 +1152,7 @@ def _rescue_execute_phase(
             diag = _probe_failure_diag(sess, exc)
             session_closed = True
             safe_abort_reboot = bool(
-                not any_write_attempted and diag.get("responsive") is True and diag.get("transport_lost") is False
+                allow_abort_reset and not any_write_attempted and diag.get("responsive") is True and diag.get("transport_lost") is False
             )
             abort_reset_sent, close_err = _close_session(sess, reboot=safe_abort_reboot)
             if close_err:

@@ -186,6 +186,8 @@ class _OpenWrt:
     def run(self, _ssh: object, cmd: str, *, check: bool = True, timeout: float = 60.0) -> tuple[int, str, str]:
         out = ""
         self.commands.append(cmd)
+        if cmd == "cat /run/mu300/linux-slot":
+            return 0, "b", ""
         if "MISC_BCAB=" in cmd:
             if self.cut_at == "probe":
                 raise PowerCut

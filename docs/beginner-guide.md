@@ -153,14 +153,14 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 把下面命令里的 `<你的WebUI密码>` 替换成你登录 `192.168.0.1:8080` 的密码（保留英文双引号）：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\kit.py backup `
+.\.venv\Scripts\python.exe -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .\.venv\Scripts\python.exe scripts\kit.py backup `
   --output-dir build\my-f50pro\backup `
   --authorize-device-reboot `
-  --webui-password "<你的WebUI密码>"
+  --secrets-stdin
 ```
 
 - **期间发生了什么**：脚本会调用原厂 WebUI 接口自动重启设备进入 `SPRD4:AutoD` 模式，并读取全部原厂分区到 `build\my-f50pro\backup\`，然后自动重启回原系统。
-- **如果没有原厂 WebUI 密码怎么办？** 可以去掉 `--webui-password "..."` 参数运行上面命令。当屏幕出现 `Waiting for boot_diag` 提示时，按照对应方式手动触发设备重启/短接进入下载模式即可（前提设备还能重启进 `boot_diag`）。
+- **未填写原厂后台密码时**，在隐藏输入提示处直接按回车。若需要手动进入下载模式，请先核实机身标签为 MU3356，并确认启动槽完整。
 - **成功标志**：输出 JSON 显示 **`"checks_passed": true`**。
 - **⚠️ 重要动作**：备份完成后，把 `D:\f50pro-kit\f50pro-dualboot-kit\build\my-f50pro\backup` 整个文件夹**复制一份存到 D 盘其他位置或网盘**作为保底备份！
 
@@ -194,11 +194,11 @@ $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25
 确认预览没问题后，执行正式刷入命令。**注意这里强烈建议加上 `--wifi-password` 和 `--generate-password`**，自己定好 OpenWrt 的 Wi-Fi 密码并随机生成安全的管理员 root 密码：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\kit.py auto `
+.\.venv\Scripts\python.exe -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .\.venv\Scripts\python.exe scripts\kit.py auto `
   --profile 3-dual-full `
   --work-dir build\my-f50pro `
   --reuse-backup `
-  --webui-password "<你的WebUI密码>" `
+  --secrets-stdin `
   --wifi-ssid F50Pro-OpenWrt `
   --wifi-password "<你要设置的WiFi密码_至少8位>" `
   --generate-password `
@@ -215,10 +215,10 @@ $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25
 如果你已经确认好备份空间和参数，不想分步敲命令，可以先按步骤 A3 设置公钥（方案 1 不用），再直接省略 `--reuse-backup` 并直接带上 `--execute`。**注意：方法 B 会自己做备份，必须换一个全新的空工作目录；如果已经按方法 A 备份过，请继续用 A3 的命令并保留 `--reuse-backup`，否则会报 `FileExistsError`（备份目录不是空的）。**
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\kit.py auto `
+.\.venv\Scripts\python.exe -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .\.venv\Scripts\python.exe scripts\kit.py auto `
   --profile 3-dual-full `
   --work-dir build\my-f50pro `
-  --webui-password "<你的WebUI密码>" `
+  --secrets-stdin `
   --wifi-ssid F50Pro-OpenWrt `
   --wifi-password "<你要设置的WiFi密码_至少8位>" `
   --generate-password `
@@ -318,7 +318,7 @@ $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25
 
 1. **Linux（`x86_64` / `aarch64`）**：
    - 安装引导：`bash scripts/bootstrap.sh --interactive`
-   - 安装免 root USB 规则（推荐，避免整套脚本以 root 运行）：
+   - 安装免 root USB 规则前，确认用户有 `plugdev` 组权限或桌面会话授予的设备权限。共享电脑请先检查规则，避免安装允许所有用户读写的旧版规则。
      ```bash
      sudo cp assets/udev/99-unisoc-f50pro.rules /etc/udev/rules.d/
      sudo udevadm control --reload-rules && sudo udevadm trigger
@@ -332,7 +332,7 @@ $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25
    - Mac 读不到 USB 线那头的型号，请先看机身标签，**确认写的是 `MU3356`** 才能加 `--confirm-mu3356`；`MU3353` / `MU5353`（焕新版）一进刷机模式就变砖。例：
      ```bash
      sudo F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058 \
-       .venv/bin/python scripts/kit.py auto --profile 3-dual-full --work-dir build/my-f50pro --confirm-mu3356 --webui-password "<密码>" --generate-password --execute
+       .venv/bin/python -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .venv/bin/python scripts/kit.py auto --profile 3-dual-full --work-dir build/my-f50pro --confirm-mu3356 --secrets-stdin --generate-password --execute
      ```
 
 3. **安卓手机 / 平板 OTG（Termux）**：
@@ -347,11 +347,11 @@ $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25
 
 ### Q1：刷机途中突然报错中断了怎么办？会变砖吗？
 - **先看屏幕和报错文件，不要慌张反复断电！**
-- 工具在写入/读回比对失败时，会**主动停止且不发送 `reset` 重启命令、不切换槽位**，并生成：
+- **写入或读回中断后保持供电和连接，先不要拔线、长按按键或切槽。** 启动标记写入或读回失败时，下次启动目标可能已经改变。用故障中心的只读核查查看中断状态，并保留以下记录。
   - `build\my-f50pro\build\flash-run\flash_state.json`
   - `build\my-f50pro\build\flash-run\flash_failure_report.json`
-- 绝大多数情况下原本的系统分区（`_a` 槽）丝毫未损！只要确认是连接线松动或读回校验失败，排除线材/USB 口后重新执行带 `--reuse-backup` 的命令或写回原槽引导块即可。
-- **分区已经写完，只是后面的 OpenWrt 设置或安卓部分失败**：不用重新刷。先让设备开机进入 OpenWrt（方案 1 是进入安卓），再接着做：
+- 方案 1 会改写当前安卓启动分区，方案 3 也可能正在补写安卓。发现未完成的分区时，保留本机备份、原工作目录和原方案，按核查结果补写并读回验证。只解锁不会修复分区。无法确认状态时请先导出脱敏诊断报告求助。
+- **只有在核查确认相关启动分区完整、下一启动目标安全后**，才可以开机继续未完成的配置。
   - 图形版：再点一次「③ 开始正式刷入」，在「分区上次已经写好」的提示里选「是」。
   - 命令行版：在原来的 `kit.py auto … --execute` 命令后面加 `--reuse-backup --resume`。
 - **提示「拒绝开始：上次刷机写到一半中断了」**：用原来的方案重新刷完，再换别的方案。没写完的系统在补写完整之前不能启动，解锁也不会让它变得能启动。
@@ -365,8 +365,8 @@ $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25
    - **优先换数据线和 USB 口**：很多纯充电线不支持高速数据；换一根确认能给手机传数据的 **USB-A 转 Type-C 或双 C 数据线**，直插台式机**主板后置 USB 口**（不要走扩展坞/前置面板）。
    - **检查设备管理器 RNDIS 驱动**：正常开机插上电脑应出现 `VID_19D2&PID_0246`（Remote NDIS 网卡；仅看到「便携设备 -> MTP USB 设备」说明数据线已通，请展开「网络适配器」检查 RNDIS 或进后台把 USB 模式设为自动/RNDIS）。若 RNDIS 带黄色感叹号，右键 **更新驱动程序 -> 浏览我的电脑 -> 让我从计算机上的可用驱动程序列表中选取 -> 网络适配器 -> Microsoft -> 基于远程 NDIS 的 Internet 共享设备**。
 3. **驱动已装仍卡在 `Waiting for boot_diag`，或报错 `0x8b wrong mode`**：
-   - **报错 `0x8b wrong mode`**：上次异常中断后设备常驻在 FDL2 状态。请**彻底拔掉 F50 Pro 数据线断电等待 5 秒**，重新直插主板后置 USB 口待开机后再重试。
-   - 确认你的 `--webui-password` 输入正确（如果修改过原厂密码，请填修改后的现用密码；填错会立刻报 `WebUIAuthError` 退出）；
+   - **报错 `0x8b wrong mode`** 时先按 Q1 核查。只有确认没有未完成写入、启动槽完整且启动目标明确时，才可断电等待 5 秒，再直插主板后置 USB 口。
+   - 隐藏输入时使用当前的原厂后台密码。
    - 如果电脑以前装过老版展锐串口驱动（`SPRD U2S Diag` 抢占了 `1782:4D00`），可用 **Zadig**（`Options -> List All Devices`）在刷机窗口将 `1782:4D00` 强行替换为 **WinUSB**；
    - 若你不知道原厂 WebUI 密码（也进不去后台），可在出现 `Waiting for boot_diag` 时手动按厂商进线刷模式方式重新插拔上电。
 
@@ -381,7 +381,7 @@ $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25
 
 ### Q4：怎么还原回纯原厂状态？
 - **情况一：卡在 OpenWrt `_b`，只想切回原厂安卓 `_a`**
-  - 若能通过 USB/Wi-Fi 连上 OpenWrt：直接长按按键 5 秒，或在 SSH 里执行 `/opt/mu300/bin/mu300-next-boot android && reboot`。
+  - 能连上 OpenWrt 仅说明当前系统可用。先按 Q1 核查，确认安卓启动分区完整后才可切换。安卓写入中断或状态不明时，禁止长按切槽、手动设置启动标记或执行回退。
   - 若进不去系统但能进 `SPRD4` 下载模式，请使用带设备指纹、GPT、写前槽位状态与读回 SHA-256 校验的受控回退命令切回 `_a`（务必传入步骤 1 干跑输出的 `plan_sha256` 与 `rollback_sha256`）：
     ```powershell
     .\.venv\Scripts\python.exe scripts\kit.py rollback-a --plan build\my-f50pro\build\flash_plan.json
@@ -399,7 +399,7 @@ $env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py probe `
-  --profile 3-dual-full `
+  --plan build\my-f50pro\build\flash_plan.json `
   --credentials-file build\my-f50pro\build\openwrt-credentials.json `
   --openclash
 ```

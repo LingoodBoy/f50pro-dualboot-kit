@@ -120,18 +120,20 @@ function parse_default_route() {
 }
 
 function find_uci_sections(c) {
-    let sta_sec = null, ap_sec = null;
+    let sta_sec = null, ap_sec = null, conflict = false;
     c.foreach('wireless', 'wifi-iface', (s) => {
         if (s.device != 'radio0') return;
         if (s.mode == 'sta') {
-            if (!sta_sec || s['.name'] == 'wwan_sta' || s.disabled != '1')
+            if (s['.name'] == 'wwan_sta')
                 sta_sec = s;
+            else if (s.disabled != '1')
+                conflict = true;
         } else if (s.mode == 'ap') {
             if (!ap_sec || s['.name'] == 'default_radio0')
                 ap_sec = s;
         }
     });
-    return { sta: sta_sec, ap: ap_sec };
+    return { sta: sta_sec, ap: ap_sec, conflict: conflict };
 }
 
 function get_iface_status(conn, name) {
@@ -390,7 +392,7 @@ function ensure_wwan_network_and_fw(c) {
         c.set('network', 'wwan', 'interface');
         c.set('network', 'wwan', 'proto', 'dhcp');
         c.set('network', 'wwan', 'metric', '40');
-        c.commit('network');
+        if (!c.commit('network')) return false;
     }
     let fw_changed = false;
     c.foreach('firewall', 'zone', (z) => {
@@ -405,10 +407,11 @@ function ensure_wwan_network_and_fw(c) {
         }
     });
     if (fw_changed) {
-        c.commit('firewall');
+        if (!c.commit('firewall')) return false;
         // fw4 only picks up the new zone member on a reload.
         system('/etc/init.d/firewall reload >/dev/null 2>&1');
     }
+    return true;
 }
 
 function ensure_ap_section(c, ap_name) {
@@ -461,6 +464,8 @@ function do_connect(args) {
 
     let c = uci.cursor();
     let secs = find_uci_sections(c);
+    if (secs.conflict)
+        return { ok: 0, error: '另一个无线客户端正在使用 radio0，请先在无线设置中停用该连接' };
     let key = args.key || '';
     if (bad_key(key))
         return { ok: 0, error: '密码只能用英文字母、数字和英文符号' };
@@ -481,21 +486,14 @@ function do_connect(args) {
     let ch_set = (ch_num > 0) ? sprintf('%d', ch_num) : 'auto';
 
     let macs = get_macs();
-    ensure_wwan_network_and_fw(c);
+    if (!ensure_wwan_network_and_fw(c))
+        return { ok: 0, error: '保存网络或防火墙配置失败，请检查可用空间' };
 
     // Ensure AP section exists and has distinct MAC
     let ap_name = secs.ap ? secs.ap['.name'] : 'default_radio0';
     ensure_ap_section(c, ap_name);
     c.set('wireless', ap_name, 'disabled', '0');
     c.set('wireless', ap_name, 'macaddr', macs.ap);
-
-    // Remove duplicate STA sections except wwan_sta
-    let stale = [];
-    c.foreach('wireless', 'wifi-iface', (s) => {
-        if (s.device == 'radio0' && s.mode == 'sta' && s['.name'] != 'wwan_sta')
-            push(stale, s['.name']);
-    });
-    for (let st in stale) c.delete('wireless', st);
 
     // Configure radio0
     c.set('wireless', 'radio0', 'disabled', '0');
@@ -516,7 +514,7 @@ function do_connect(args) {
     c.set('wireless', 'wwan_sta', 'macaddr', macs.sta);
     c.set('wireless', 'wwan_sta', 'disabled', '0');
 
-    c.commit('wireless');
+    if (!c.commit('wireless')) return { ok: 0, error: '保存无线配置失败，请检查可用空间' };
     async_trigger_reload();
     return { ok: 1, band: band, channel: ch_set };
 }
@@ -526,12 +524,9 @@ function do_disconnect(args) {
     let c = uci.cursor();
     let macs = get_macs();
 
-    c.foreach('wireless', 'wifi-iface', (s) => {
-        if (s.device == 'radio0' && s.mode == 'sta')
-            c.set('wireless', s['.name'], 'disabled', '1');
-    });
-
     let secs = find_uci_sections(c);
+    if (secs.sta)
+        c.set('wireless', 'wwan_sta', 'disabled', '1');
     let ap_name = secs.ap ? secs.ap['.name'] : 'default_radio0';
     ensure_ap_section(c, ap_name);
     c.set('wireless', ap_name, 'disabled', '0');
@@ -548,7 +543,7 @@ function do_disconnect(args) {
         c.set('wireless', 'radio0', 'htmode', 'HT20');
     }
 
-    c.commit('wireless');
+    if (!c.commit('wireless')) return { ok: 0, error: '保存无线配置失败，请检查可用空间' };
     async_trigger_reload();
     return { ok: 1, ap_band: ap_band };
 }
@@ -556,7 +551,8 @@ function do_disconnect(args) {
 function do_route_mode(args) {
     let mode = args.mode || '';
     let c = uci.cursor();
-    ensure_wwan_network_and_fw(c);
+    if (!ensure_wwan_network_and_fw(c))
+        return { ok: 0, error: '保存网络或防火墙配置失败，请检查可用空间' };
     let secs = find_uci_sections(c);
     let sta_net = (secs.sta && secs.sta.network) ? secs.sta.network : 'wwan';
 
@@ -575,7 +571,7 @@ function do_route_mode(args) {
         return { ok: 0, error: '无效的出口模式' };
     }
 
-    c.commit('network');
+    if (!c.commit('network')) return { ok: 0, error: '保存网络配置失败，请检查可用空间' };
     let conn = ubus.connect();
     conn.call('network', 'reload', {});
     conn.disconnect();
@@ -618,7 +614,7 @@ function do_ap_config(args) {
     else c.set('wireless', ap_name, 'key', key);
     c.set('wireless', ap_name, 'macaddr', macs.ap);
     c.set('wireless', ap_name, 'disabled', '0');
-    c.commit('wireless');
+    if (!c.commit('wireless')) return { ok: 0, error: '保存无线配置失败，请检查可用空间' };
 
     async_trigger_reload();
     return { ok: 1 };
@@ -627,6 +623,8 @@ function do_ap_config(args) {
 function do_retry() {
     let c = uci.cursor();
     let secs = find_uci_sections(c);
+    if (secs.conflict)
+        return { ok: 0, error: '另一个无线客户端正在使用 radio0，请先在无线设置中停用该连接' };
     if (!secs.sta || length(secs.sta.ssid || '') == 0)
         return { ok: 0, error: '尚未配置上级 Wi-Fi' };
     let macs = get_macs();
@@ -637,7 +635,7 @@ function do_retry() {
     c.set('wireless', 'radio0', 'htmode', saved_band == '5g' ? 'VHT20' : 'HT20');
     c.set('wireless', secs.sta['.name'], 'macaddr', macs.sta);
     c.set('wireless', secs.sta['.name'], 'disabled', '0');
-    c.commit('wireless');
+    if (!c.commit('wireless')) return { ok: 0, error: '保存无线配置失败，请检查可用空间' };
     async_trigger_reload();
     return { ok: 1, band: saved_band };
 }

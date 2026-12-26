@@ -30,7 +30,7 @@ FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "proxy_subscription_uri",
-        re.compile(r"\b(?:vmess|vless|trojan|ssr|hysteria2?|tuic)://[^\s\"'<>`]+", re.I),
+        re.compile(r"\b(?:vmess|vless|trojan|ss|ssr|hysteria2?|tuic)://[^\s\"'<>`]+", re.I),
     ),
     (
         "local_windows_user_path",

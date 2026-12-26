@@ -1986,12 +1986,14 @@ def _make_liblp_super(
     part_tbl = b""
     ext_tbl = b""
     n_ext = 0
+    sector = 1024
     for name, spec in parts.items():
         size, target_type = spec if isinstance(spec, tuple) else (spec, 0)
         cnt = 1 if size > 0 else 0
         part_tbl += name.encode("ascii").ljust(36, b"\x00") + struct.pack("<IIII", 0, n_ext, cnt, 0)
         if cnt:
-            ext_tbl += struct.pack("<QIQI", size // 512, target_type, 2048 + n_ext * 8192, 0)
+            ext_tbl += struct.pack("<QIQI", size // 512, target_type, sector, 0)
+            sector += size // 512
             n_ext += 1
     header_size = 128
     tables = part_tbl + ext_tbl
@@ -2009,16 +2011,16 @@ def test_v1210_inspect_super_slots_liblp_parse_and_safe_degrade(tmp_path: Path) 
     """inspect_super_slots parses liblp per-slot system/vendor bytes and degrades safely on missing/small/corrupt super."""
     from inspect_backup import inspect_super_slots
 
-    mib = 1 << 20
+    unit = 16 << 10  # Keep logical extents inside the 1 MiB synthetic super.
     sp = tmp_path / "super"
 
     # 1. Factory unit never OTA'd: only _a populated, *_b logical partitions exist with 0 extents.
-    sp.write_bytes(_make_liblp_super({"system_a": 8 * mib, "vendor_a": 4 * mib, "product_a": 2 * mib, "system_b": 0, "vendor_b": 0, "product_b": 0}))
+    sp.write_bytes(_make_liblp_super({"system_a": 8 * unit, "vendor_a": 4 * unit, "product_a": 2 * unit, "system_b": 0, "vendor_b": 0, "product_b": 0}))
     r_a = inspect_super_slots(sp)
     assert r_a["present"] is True and r_a["lp_parsed"] is True
     assert r_a["bootable_slots"] == ["a"]
-    assert r_a["slots"]["a"]["system_bytes"] == 8 * mib and r_a["slots"]["a"]["vendor_bytes"] == 4 * mib
-    assert r_a["slots"]["a"]["total_bytes"] == 14 * mib and r_a["slots"]["a"]["bootable"] is True
+    assert r_a["slots"]["a"]["system_bytes"] == 8 * unit and r_a["slots"]["a"]["vendor_bytes"] == 4 * unit
+    assert r_a["slots"]["a"]["total_bytes"] == 14 * unit and r_a["slots"]["a"]["bootable"] is True
     assert r_a["slots"]["b"] == {
         "partitions": {"product_b": 0, "system_b": 0, "vendor_b": 0},
         "system_bytes": 0,
@@ -2028,16 +2030,16 @@ def test_v1210_inspect_super_slots_liblp_parse_and_safe_degrade(tmp_path: Path) 
     }
 
     # 2. Only _b populated (post-OTA-on-_b with _a wiped); ZERO-target extents never count as data.
-    sp.write_bytes(_make_liblp_super({"system_a": (6 * mib, 1), "vendor_a": 0, "system_b": 6 * mib, "vendor_b": 3 * mib}))
+    sp.write_bytes(_make_liblp_super({"system_a": (6 * unit, 1), "vendor_a": 0, "system_b": 6 * unit, "vendor_b": 3 * unit}))
     r_b = inspect_super_slots(sp)
     assert r_b["bootable_slots"] == ["b"]
     assert r_b["slots"]["a"]["system_bytes"] == 0 and r_b["slots"]["a"]["bootable"] is False
-    assert r_b["slots"]["b"]["vendor_bytes"] == 3 * mib
+    assert r_b["slots"]["b"]["vendor_bytes"] == 3 * unit
 
     # 3. Both slots populated; backup geometry at 8192 alone is still accepted.
     sp.write_bytes(
         _make_liblp_super(
-            {"system_a": 5 * mib, "vendor_a": 1 * mib, "system_b": 5 * mib, "vendor_b": 1 * mib},
+            {"system_a": 5 * unit, "vendor_a": 1 * unit, "system_b": 5 * unit, "vendor_b": 1 * unit},
             geometry_offsets=(8192,),
         )
     )
@@ -2050,9 +2052,9 @@ def test_v1210_inspect_super_slots_liblp_parse_and_safe_degrade(tmp_path: Path) 
     assert inspect_super_slots(tmp_path / "no_such_super") == fallback_absent
     sp.write_bytes(b"\x00" * 16383)
     assert inspect_super_slots(sp) == fallback
-    sp.write_bytes(b"\x00" * mib)
+    sp.write_bytes(b"\x00" * unit)
     assert inspect_super_slots(sp) == fallback
-    good = bytearray(_make_liblp_super({"system_a": mib, "vendor_a": mib}))
+    good = bytearray(_make_liblp_super({"system_a": unit, "vendor_a": unit}))
     bad_hdr = bytearray(good)
     bad_hdr[12288:12292] = b"XXXX"
     sp.write_bytes(bytes(bad_hdr))
@@ -2074,12 +2076,12 @@ def test_v1210_inspect_super_slots_liblp_parse_and_safe_degrade(tmp_path: Path) 
 
 def test_v1210_build_profile_refuses_empty_super_android_slot(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
     """build_profile hard-refuses when super has no system/vendor data on the target Android slot; plan records summary."""
-    mib = 1 << 20
+    unit = 16 << 10  # Keep logical extents inside the 1 MiB synthetic super.
     bdir = tmp_path / "super_bdir"
     shutil.copytree(synthetic_env["backup_dir"], bdir)
 
     # Android is detected on _a, but super only carries system_b / vendor_b.
-    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 0, "vendor_a": 0, "system_b": 4 * mib, "vendor_b": 2 * mib}))
+    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 0, "vendor_a": 0, "system_b": 4 * unit, "vendor_b": 2 * unit}))
     _rehash_backup(bdir)
     facts = inspect_backup_dir(bdir)
     assert facts["android_slot"] == "a"
@@ -2099,7 +2101,7 @@ def test_v1210_build_profile_refuses_empty_super_android_slot(synthetic_env: dic
         assert not (tmp_path / f"out_refuse_{prof}" / "flash_plan.json").exists()
 
     # Populated target slot builds normally and records super_slots_summary in flash_plan.json.
-    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 4 * mib, "vendor_a": 2 * mib, "system_b": 0, "vendor_b": 0}))
+    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 4 * unit, "vendor_a": 2 * unit, "system_b": 0, "vendor_b": 0}))
     _rehash_backup(bdir)
     out_ok = tmp_path / "out_ok"
     plan = build_profile(backup_dir=bdir, profile_id="2-dual-stock-openwrt", out_dir=out_ok, tools_dir=synthetic_env["tools_dir"])
@@ -2110,7 +2112,7 @@ def test_v1210_build_profile_refuses_empty_super_android_slot(synthetic_env: dic
         "lp_parsed": True,
         "bootable_slots": ["a"],
         "slots": {
-            "a": {"system_bytes": 4 * mib, "vendor_bytes": 2 * mib, "bootable": True},
+            "a": {"system_bytes": 4 * unit, "vendor_bytes": 2 * unit, "bootable": True},
             "b": {"system_bytes": 0, "vendor_bytes": 0, "bootable": False},
         },
     }
@@ -2200,6 +2202,8 @@ def test_v1210_apply_slot_a_arms_trial_bcab_and_adb_wait_fails_fast_on_openwrt_f
 
     def _ssh(_client, cmd, *, check=True, timeout=60.0):
         cmds.append(cmd)
+        if cmd == "cat /run/mu300/linux-slot":
+            return 0, "b", ""
         if "MISC_BCAB=" in cmd:
             return 0, _misc_probe_reply(misc_state), ""
         if "blockdev --getsize64" in cmd:
@@ -2399,7 +2403,7 @@ def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_
     def _fake_su(_exe, scmd: str, **_k):
         events.append("su " + scmd)
         if "MISC_BCAB=" in scmd:
-            return f"MISC_SIZE=1048576\nMISC_HEAD={'1' * 64}\nMISC_BCAB={android_misc['bcab'].hex()}\nMISC_TAIL={'2' * 64}\n"
+            return f"MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\nMISC_HEAD={'1' * 64}\nMISC_BCAB={android_misc['bcab'].hex()}\nMISC_TAIL={'2' * 64}\n"
         if "seek=2048" in scmd and "/data/local/tmp/f50pro-bcab.bin" in scmd:
             android_misc["bcab"] = android_misc["staged"]
             return ""
@@ -2614,21 +2618,21 @@ def test_v1210_inspect_super_slots_per_slot_metadata_backup_and_overlap(
     synthetic_env: dict[str, Path], tmp_path: Path
 ) -> None:
     """inspect_super_slots reads slot 0 -> _a and slot 1 -> _b with backup fallback and overlap checks."""
-    mib = 1 << 20
+    unit = 16 << 10  # Keep logical extents inside the 1 MiB synthetic super.
     sp = tmp_path / "super_vab"
 
-    # 1. Post-OTA _b Virtual A/B: slot 0 holds stale _a @ sector 2048; slot 1 holds live _b @ sector 2048.
+    # 1. Post-OTA _b Virtual A/B: slot 0 holds stale _a @ sector 1024; slot 1 holds live _b @ sector 1024.
     ota_b_bytes = _make_per_slot_liblp_super(
         {
-            0: {"system_a": (8 * mib, 2048), "vendor_a": (4 * mib, 18432), "system_b": (0, 0), "vendor_b": (0, 0)},
-            1: {"system_a": (0, 0), "vendor_a": (0, 0), "system_b": (8 * mib, 2048), "vendor_b": (4 * mib, 18432)},
+            0: {"system_a": (8 * unit, 1024), "vendor_a": (4 * unit, 1280), "system_b": (0, 0), "vendor_b": (0, 0)},
+            1: {"system_a": (0, 0), "vendor_a": (0, 0), "system_b": (8 * unit, 1024), "vendor_b": (4 * unit, 1280)},
         }
     )
     sp.write_bytes(ota_b_bytes)
     r_ota = inspect_super_slots(sp)
     assert r_ota["lp_parsed"] is True
     assert r_ota["slots"]["b"]["bootable"] is True
-    assert r_ota["slots"]["b"]["system_bytes"] == 8 * mib and r_ota["slots"]["b"]["vendor_bytes"] == 4 * mib
+    assert r_ota["slots"]["b"]["system_bytes"] == 8 * unit and r_ota["slots"]["b"]["vendor_bytes"] == 4 * unit
     assert r_ota["slots_overlap"] is True
     assert r_ota["metadata_slot_sources"] == {"a": "primary:0", "b": "primary:1"}
 
@@ -2637,7 +2641,7 @@ def test_v1210_inspect_super_slots_per_slot_metadata_backup_and_overlap(
     shutil.copytree(synthetic_env["backup_dir"], bdir)
     for base in {"boot", "vendor_boot", "init_boot", "trustos", *BSP_SYNC_BASE_PARTITIONS}:
         (bdir / f"{base}_b").write_bytes((bdir / f"{base}_a").read_bytes())
-    (bdir / "misc").write_bytes(make_synthetic_misc("_b", total_size=mib))
+    (bdir / "misc").write_bytes(make_synthetic_misc("_b", total_size=1 << 20))
     (bdir / "super").write_bytes(ota_b_bytes)
     _rehash_backup(bdir)
 
@@ -2689,8 +2693,8 @@ def test_v1210_inspect_super_slots_per_slot_metadata_backup_and_overlap(
     # 5. Factory _a-only (both metadata slots hold _a and 0-byte _b) still blocks targeting _b.
     factory_a_bytes = _make_per_slot_liblp_super(
         {
-            0: {"system_a": (8 * mib, 2048), "vendor_a": (4 * mib, 18432), "system_b": (0, 0), "vendor_b": (0, 0)},
-            1: {"system_a": (8 * mib, 2048), "vendor_a": (4 * mib, 18432), "system_b": (0, 0), "vendor_b": (0, 0)},
+            0: {"system_a": (8 * unit, 1024), "vendor_a": (4 * unit, 1280), "system_b": (0, 0), "vendor_b": (0, 0)},
+            1: {"system_a": (8 * unit, 1024), "vendor_a": (4 * unit, 1280), "system_b": (0, 0), "vendor_b": (0, 0)},
         }
     )
     sp.write_bytes(factory_a_bytes)
@@ -2706,11 +2710,11 @@ def test_v1210_inspect_super_slots_per_slot_metadata_backup_and_overlap(
             tools_dir=synthetic_env["tools_dir"],
         )
 
-    # 6. Disjoint dual-slot across slot 0 ([2048..)) and slot 1 ([65536..)) reports non-overlapping both slots.
+    # 6. Disjoint dual-slot across slot 0 ([1024..)) and slot 1 ([1536..)) reports non-overlapping both slots.
     disjoint_bytes = _make_per_slot_liblp_super(
         {
-            0: {"system_a": (8 * mib, 2048), "vendor_a": (4 * mib, 18432), "system_b": (0, 0), "vendor_b": (0, 0)},
-            1: {"system_a": (0, 0), "vendor_a": (0, 0), "system_b": (8 * mib, 65536), "vendor_b": (4 * mib, 81920)},
+            0: {"system_a": (8 * unit, 1024), "vendor_a": (4 * unit, 1280), "system_b": (0, 0), "vendor_b": (0, 0)},
+            1: {"system_a": (0, 0), "vendor_a": (0, 0), "system_b": (8 * unit, 1536), "vendor_b": (4 * unit, 1792)},
         }
     )
     (bdir / "super").write_bytes(disjoint_bytes)

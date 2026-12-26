@@ -5,6 +5,7 @@
   },
   "www/luci-static/resources/view/mu300/home.js": {
     "before": "554074ba0b324d8f78898cbf9a3b72fde55021dbe290e356a46105cb6127a4de",
-    "after": "c6f307902f88f3577bfa76c0724dbc1e51a9b007c7379404e05dfc73f0e11056"
+    "previous": "c6f307902f88f3577bfa76c0724dbc1e51a9b007c7379404e05dfc73f0e11056",
+    "after": "b0cae833aeb9d4abc88fe9a77e80620052581f7ce23e509b62c83a450e010085"
   }
 }

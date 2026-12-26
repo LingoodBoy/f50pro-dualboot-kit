@@ -117,7 +117,7 @@ fi
 
 ADB_KEY_DIR="$HOME/.android"
 ADB_PUB="$ADB_KEY_DIR/adbkey.pub"
-if [[ ! -f "$ADB_PUB" ]]; then
+if [[ ! -s "$ADB_PUB" ]]; then
   ADB_BIN=""
   PLAT_ADB=""
   case "$DETECTED" in
@@ -138,7 +138,10 @@ if [[ ! -f "$ADB_PUB" ]]; then
   if [[ -n "$ADB_BIN" ]]; then
     mkdir -p "$ADB_KEY_DIR"
     if [[ -f "$ADB_KEY_DIR/adbkey" ]]; then
-      "$ADB_BIN" pubkey "$ADB_KEY_DIR/adbkey" > "$ADB_PUB"
+      # Never leave an empty/partial public key when derivation fails.
+      pubkey="$("$ADB_BIN" pubkey "$ADB_KEY_DIR/adbkey")"
+      [[ -n "$pubkey" ]] || { echo "Failed to derive adbkey.pub" >&2; exit 1; }
+      printf '%s\n' "$pubkey" > "$ADB_PUB"
     else
       "$ADB_BIN" keygen "$ADB_KEY_DIR/adbkey"
     fi

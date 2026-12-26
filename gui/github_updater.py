@@ -740,6 +740,7 @@ def verify_cached_kit_tree(
     pubkey_hex: str | None = None,
     require_ed25519: bool | None = None,
     include_verified_blobs: bool = False,
+    report_io_error: bool = False,
 ) -> dict[str, Any] | None:
     """Verify cached kit directly against its signed `.f50patch` (or caller-anchored archive digest), zero links/extras."""
     marker = tag_dir / ".kit_verified.json"
@@ -787,6 +788,7 @@ def verify_cached_kit_tree(
                 expected_tag=tag,
                 expected_archive_sha256=expected_src_sha256,
                 pubkey_hex=pubkey_hex,
+                report_io_error=report_io_error,
             )
             if verified_arc is None:
                 return None
@@ -847,6 +849,12 @@ def verify_cached_kit_tree(
         if include_verified_blobs:
             out_res["verified_blobs"] = archive_blobs
         return out_res
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if report_io_error:
+            raise
+        return None
     except Exception:
         return None
 

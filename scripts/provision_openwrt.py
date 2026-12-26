@@ -931,7 +931,7 @@ def _ensure_capacity_ui(sftp) -> dict[str, str]:
         if cur_sha == pair["after"]:
             results[rel] = cur_sha
             continue
-        if cur_sha != pair["before"]:
+        if cur_sha not in (pair["before"], pair.get("previous")):
             raise ValueError(f"Unexpected revision of {rpath}: {cur_sha}")
         local_name = "dash.uc" if rel.endswith("dash.uc") else "home.js"
         payload = read_verified_asset_bytes(ow_dir / local_name).replace(b"\r\n", b"\n")
@@ -2409,6 +2409,30 @@ def _expected_valid_bcabs(
     return expected
 
 
+def _matches_openwrt_rescue(plan: dict[str, Any] | None, slot: str, bcab: bytes) -> bool:
+    """Only accept the exact no-fallback block verified by this unit's slot rescue."""
+    if not plan or plan.get("profile") != "3-dual-full" or not plan.get("out_dir") or not plan.get("backup_dir"):
+        return False
+    if plan.get("openwrt_slot") != slot or bcab != build_slot_bcab_block(slot, trial=False):
+        return False
+    from rescue_tools import _load_verified_preview
+
+    run = Path(plan["out_dir"]) / "rescue-run"
+    try:
+        rec = read_json(run / "rescue_state.json")
+        if not isinstance(rec, dict) or rec.get("status") not in ("RESCUE_SLOT_VERIFIED", "RESCUE_WRITTEN_RESET_UNCONFIRMED"):
+            return False
+        if (rec.get("target_os") != "openwrt" or rec.get("target_slot") != slot
+                or rec.get("mode") != "openwrt_permanent_no_empty_fallback"
+                or rec.get("bcab_sha256") != sha256_bytes(bcab)):
+            return False
+        preview = _load_verified_preview(run, rec["preview_sha256"])
+        unit = compute_unit_identity_digest(preview["unit_identity"])["unit_identity_sha256"]
+        return bool(unit and unit == plan["device_identity"]["unit_identity_sha256"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def _verify_misc_bcab_preimage(
     exec_fn,
     *,
@@ -2445,7 +2469,8 @@ def _verify_misc_bcab_preimage(
     # Android trial (successful=0) with proven OpenWrt fallback (0xFE): OpenWrt itself is the bootable fallback.
     pre_is_android_trial = pre_bcab in android_trial_fallback_bcab_variants(android_slot, expected_ow_slot)
     pre_and = (pre_info.get("slots") or {}).get(android_slot) or {}
-    if not (pre_and.get("successful") or pre_and.get("tries_remaining")) and not pre_is_android_trial:
+    rescued = _matches_openwrt_rescue(plan_obj, expected_ow_slot, pre_bcab)
+    if not (pre_and.get("successful") or pre_and.get("tries_remaining")) and not pre_is_android_trial and not rescued:
         raise RuntimeError(
             f"Preimage misc+2048 lacks bootable Android fallback slot _{android_slot} on {context_label}"
         )
@@ -2487,7 +2512,7 @@ def _verify_misc_bcab_preimage(
                     }
                     if bak_bcab[:4] == android_prefix:
                         allowed_pre.add(bak_bcab)
-                if pre_bcab not in allowed_pre and not pre_is_android_trial:
+                if pre_bcab not in allowed_pre and not pre_is_android_trial and not rescued:
                     raise RuntimeError(
                         f"Preimage misc+2048 BCAB mismatches backup/plan-derived state on {context_label}"
                     )
@@ -2497,6 +2522,7 @@ def _verify_misc_bcab_preimage(
         "backup_bcab": bak_bcab,
         "planned_trial_bcab": planned_trial_bcab,
         "pre_is_android_trial": pre_is_android_trial,
+        "rescued_openwrt": rescued,
     }
 
 
@@ -2539,6 +2565,12 @@ def _commit_openwrt_next_boot_verified(
     pre_bcab = pre_chk["pre_bcab"]
     bak_bcab = pre_chk["backup_bcab"]
     planned_trial_bcab = pre_chk["planned_trial_bcab"]
+
+    if pre_chk.get("rescued_openwrt"):
+        if target != "linux" or bak_bcab is None:
+            raise RuntimeError("急救后请先按原计划完成安卓补写和读回校验，再试启动安卓。")
+        # Already permanently on Linux. Do not make the interrupted Android slot bootable again.
+        return pre_bcab
 
     run_dir = Path(str(plan_obj["out_dir"])) / "flash-run" if plan_obj and plan_obj.get("out_dir") else None
     if run_dir:

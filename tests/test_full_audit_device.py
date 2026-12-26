@@ -246,17 +246,18 @@ def test_a_rollback_frees_space_before_it_writes(updater: Any, monkeypatch: pyte
     assert order == ["delete new", "write old"]
 
 
-@pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None, reason="needs a POSIX shell")
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX shell")
 @pytest.mark.parametrize("payload", ["{}", "not json", '{"short":"none"}'])
 def test_the_button_script_answers_bad_input_with_json(payload: str, tmp_path: Path) -> None:
     (tmp_path / "etc/mu300").mkdir(parents=True)
-    (tmp_path / "etc/mu300/model").write_text("f50pro\n", encoding="utf-8")
+    (tmp_path / "etc/mu300/model").write_text("f50pro\n", encoding="utf-8", newline="\n")
     fake = tmp_path / "jsonfilter"
-    fake.write_text("#!/bin/sh\ncat >/dev/null\nexit 1\n", encoding="utf-8")
+    fake.write_text("#!/bin/sh\ncat >/dev/null\nexit 1\n", encoding="utf-8", newline="\n")
     fake.chmod(0o755)
     res = subprocess.run(
-        ["sh", str(OVERLAY / "buttons" / "buttons"), "set"], input=payload, capture_output=True, text=True, timeout=20,
-        env={**os.environ, "MU300_SYSROOT": str(tmp_path), "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
+        ["sh", (OVERLAY / "buttons" / "buttons").resolve().as_posix(), "set"],
+        input=payload, capture_output=True, text=True, timeout=20, cwd=tmp_path,
+        env={**os.environ, "MU300_SYSROOT": ".", "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
     )
     assert json.loads(res.stdout) == {"ok": 0, "error": "invalid_button_action"}
 
@@ -352,3 +353,36 @@ def test_command_line_guides_name_what_the_kit_asks_for() -> None:
     for doc in ("README.md", "AGENT-FLASH.md", "docs/beginner-guide.md", "docs/multi-platform-host.md"):
         for block in re.findall(r"```\w*\n(.*?)```", (REPO_ROOT / doc).read_text(encoding="utf-8"), re.DOTALL):
             assert "--spd-mode sudo" not in block, doc
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_other_saved_uplinks_are_preserved() -> None:
+    code = _ucode_function(REPEATER, "find_uci_sections") + """
+const saved = {device: "radio0", mode: "sta", ".name": "other", disabled: "1"};
+const own = {device: "radio0", mode: "sta", ".name": "wwan_sta"};
+const c = {foreach: (p, t, fn) => [own, saved].forEach(fn)};
+const a = find_uci_sections(c);
+saved.disabled = "0";
+const b = find_uci_sections(c);
+if (a.sta !== own || a.conflict || b.sta !== own || !b.conflict) throw Error("STA ownership");
+"""
+    subprocess.run(["node", "-e", code], check=True, timeout=20)
+    assert "c.delete('wireless', st)" not in _ucode_function(REPEATER, "do_connect")
+    for method in ("do_connect", "do_disconnect", "do_ap_config", "do_retry"):
+        body = _ucode_function(REPEATER, method)
+        assert body.index("if (!c.commit('wireless'))") < body.index("async_trigger_reload()")
+
+
+def test_manual_rollback_checks_recovery_space_first(updater: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    backup = tmp_path / "backup-legacy-delta.tar.gz"
+    backup.touch()
+    monkeypatch.setattr(updater, "_backup_dir", lambda: tmp_path)
+    monkeypatch.setattr(updater, "load_version_state", lambda: {})
+    monkeypatch.setattr(updater, "_inspect_backup_tar", lambda *_a, **_kw: ({"pack": "core"}, [("old", b"123", 0o644)], []))
+    monkeypatch.setattr(updater, "_collect_live_pack_snapshot", lambda _paths: ([("old", b"12", 0o644)], []))
+    check = MagicMock(side_effect=RuntimeError("no room"))
+    monkeypatch.setattr(updater, "_require_free_space", check)
+    monkeypatch.setattr(updater, "_restore_backup_tar", lambda *_a, **_kw: pytest.fail("started rollback"))
+    with pytest.raises(RuntimeError, match="no room"):
+        updater.rollback_backup(backup.name)
+    check.assert_called_once_with(tmp_path, 5)

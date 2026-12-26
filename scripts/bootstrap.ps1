@@ -17,7 +17,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-Set-Location $Root
+Set-Location -LiteralPath $Root
 
 function Invoke-Checked {
     param(
@@ -30,8 +30,18 @@ function Invoke-Checked {
     }
 }
 
-$Python = (Get-Command python -ErrorAction SilentlyContinue).Source
-if (-not $Python) { $Python = (Get-Command py -ErrorAction SilentlyContinue).Source }
+$Python = $null
+foreach ($name in @('py.exe', 'python.exe')) {
+    foreach ($candidate in @(Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue)) {
+        # Avoid starting the Microsoft Store through an unconfigured execution alias.
+        if ($candidate.Source -like '*\Microsoft\WindowsApps\python.exe' -and (Get-Item -LiteralPath $candidate.Source).Length -eq 0) { continue }
+        try {
+            & $candidate.Source -c 'import sys; sys.exit(sys.version_info < (3, 11))'
+            if ($LASTEXITCODE -eq 0) { $Python = $candidate.Source; break }
+        } catch { continue }
+    }
+    if ($Python) { break }
+}
 if (-not $Python) { throw "Python 3.11+ not found in PATH." }
 
 if ($ListPacks) {
@@ -39,12 +49,16 @@ if ($ListPacks) {
     exit $LASTEXITCODE
 }
 
-if (-not (Test-Path "$Root\.venv\Scripts\python.exe")) {
+if (-not (Test-Path -LiteralPath "$Root\.venv\Scripts\python.exe")) {
     Invoke-Checked -Exe $Python -ArgList @('-m', 'venv', "$Root\.venv")
 }
 $VenvPy = "$Root\.venv\Scripts\python.exe"
-Invoke-Checked -Exe $VenvPy -ArgList @('-m', 'pip', 'install', '--upgrade', 'pip')
-Invoke-Checked -Exe $VenvPy -ArgList @('-m', 'pip', 'install', 'paramiko', 'pyserial', 'pytest')
+Invoke-Checked -Exe $VenvPy -ArgList @('-c', 'import sys; sys.exit(sys.version_info < (3, 11))')
+& $VenvPy -c 'import importlib.util as u, sys; sys.exit(not all(u.find_spec(m) for m in (''paramiko'', ''serial'', ''pytest'')))'
+if ($LASTEXITCODE -ne 0) {
+    Invoke-Checked -Exe $VenvPy -ArgList @('-m', 'pip', 'install', 'paramiko', 'pyserial', 'pytest')
+}
+Invoke-Checked -Exe $VenvPy -ArgList @('-c', 'import paramiko, serial, pytest')
 
 $FetchArgs = @("$Root\scripts\fetch_assets.py")
 if ($Interactive) {
@@ -61,18 +75,19 @@ Invoke-Checked -Exe $VenvPy -ArgList $FetchArgs
 
 $AdbPriv = Join-Path $env:USERPROFILE ".android\adbkey"
 $AdbPub = Join-Path $env:USERPROFILE ".android\adbkey.pub"
-if (-not (Test-Path $AdbPub)) {
+if (-not (Test-Path -LiteralPath $AdbPub -PathType Leaf) -or (Get-Item -LiteralPath $AdbPub).Length -eq 0) {
     New-Item -ItemType Directory -Force -Path (Split-Path $AdbPub) | Out-Null
     $AdbExe = "$Root\build\runtime-tools\host-tools-win64\platform-tools\adb.exe"
-    if (-not (Test-Path $AdbExe)) {
+    if (-not (Test-Path -LiteralPath $AdbExe)) {
         $Cmd = Get-Command adb -ErrorAction SilentlyContinue
         if ($Cmd) { $AdbExe = $Cmd.Source }
     }
-    if ($AdbExe -and (Test-Path $AdbExe)) {
-        if (Test-Path $AdbPriv) {
+    if ($AdbExe -and (Test-Path -LiteralPath $AdbExe)) {
+        if (Test-Path -LiteralPath $AdbPriv) {
             # Derive missing .pub from existing private key without overwriting previously authorized identity.
-            & $AdbExe pubkey $AdbPriv | Set-Content -Path $AdbPub -Encoding Ascii
-            if ($LASTEXITCODE -ne 0) { throw "Failed to derive $AdbPub from existing $AdbPriv" }
+            $PublicKey = & $AdbExe pubkey $AdbPriv
+            if ($LASTEXITCODE -ne 0 -or -not $PublicKey) { throw "Failed to derive $AdbPub from existing $AdbPriv" }
+            Set-Content -LiteralPath $AdbPub -Value $PublicKey -Encoding Ascii
         } else {
             Invoke-Checked -Exe $AdbExe -ArgList @('keygen', $AdbPriv)
         }

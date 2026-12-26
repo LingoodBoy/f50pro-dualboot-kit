@@ -340,7 +340,11 @@ def synthetic_env(tmp_path: Path) -> dict[str, Path]:
             )
         )
     )
-    (ow_dir / "openwrt-f50pro-25.12.6-base-rootfs.ext4").write_bytes(b"EXT4" * 4096)
+    rootfs = bytearray(16 * 1024)
+    rootfs[0x438:0x43A] = b"\x53\xef"
+    struct.pack_into("<I", rootfs, 0x404, 16)
+    rootfs[0x800:] = b"EXT4" * ((len(rootfs) - 0x800) // 4)
+    (ow_dir / "openwrt-f50pro-25.12.6-base-rootfs.ext4").write_bytes(rootfs)
     (ow_dir / "mu300-keys").write_bytes(b"KEYS")
 
     # 4. Valid synthetic 524-byte ADB RSA-2048 public key

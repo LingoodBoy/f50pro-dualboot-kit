@@ -39,3 +39,7 @@ auto_execution_report.json
 *secret*
 .DS_Store
 Thumbs.db
+*.f50patch
+*.usign.key
+*.private
+*.priv

@@ -72,6 +72,10 @@ for iface in sipa+ v4-sipa+; do
 done
 
 k=0
+if [ "$FW_OK" != "1" ]; then
+  echo "ERROR: cellular firewall DROP rule setup failed; refusing to start UFI-TOOLS or ttyd"
+  exit 1
+fi
 while [ "$k" -lt 12 ]; do
   if ss -tln 2>/dev/null | grep -q ":2333 " && [ -x "$FILES_DIR/socat" ] && [ -x "$FILES_DIR/ttyd" ]; then
     break
@@ -155,9 +159,7 @@ if [ -s /data/adb/ufi-ttyd.sha256 ] && head -n 1 /data/adb/ufi-ttyd.sha256 | tr 
 elif grep -Eq '<string name="login_token">[0-9a-fA-F]{64}</string>' /data/data/com.minikano.f50_sms/shared_prefs/kano_ZTE_store.xml 2>/dev/null; then
   HAS_TTYD_HASH=1
 fi
-if [ "$FW_OK" != "1" ]; then
-  echo "ERROR: cellular firewall DROP rule setup failed; refusing to start ttyd on port 1146"
-elif [ -z "$TTYD_BIND_IFACE" ]; then
+if [ -z "$TTYD_BIND_IFACE" ]; then
   echo "ERROR: no safe non-cellular bind interface available; refusing to start unbound ttyd on port 1146"
 elif [ ! -x "$LOGIN_SCRIPT" ]; then
   echo "ERROR: hardened login script $LOGIN_SCRIPT missing; refusing to invoke APK login.sh with hardcoded fallback password"

@@ -61,12 +61,14 @@ from common import (
     file_is_all_zero,
     has_link_or_reparse_in_ancestry,
     hash_identity_partition_bytes,
+    usable_identity_data,
     is_interrupted_write,
     is_link_or_reparse,
     normalize_sha256,
     opposite_slot,
     parse_avb_footer,
     parse_boot_control,
+    preferred_slot,
     plan_identity_matches_backup,
     refuse_unfinished_slot,
     parse_newc_cpio,
@@ -1151,8 +1153,8 @@ def _verify_live_target_identity(
         digest, _ = hash_identity_partition_bytes(
             pname, raw, volatile_mask=spec.get("volatile_mask"), auto_detect=False
         )
-        if not raw or not any(raw):
-            raise RuntimeError(f"Live identity partition '{pname}' unexpectedly all-zero on target")
+        if not usable_identity_data(raw):
+            raise RuntimeError(f"Live identity partition '{pname}' unexpectedly all-zero or erased on target")
         if digest != spec["sha256"]:
             raise RuntimeError(
                 f"Target device identity mismatch on read-only '{pname}': connected hardware is NOT the backup source device"
@@ -1544,6 +1546,13 @@ def execute_flash(
             sess.safe_unlink("misc_id_probe_slot.bin")
             live_bcab_pre = parse_boot_control(live_misc_pre)
             active_slot = str(live_bcab_pre.get("suffix") or "")[1:]
+            next_slot = preferred_slot(live_bcab_pre)
+            if next_slot and next_slot != active_slot:
+                active_slot = next_slot  # the failure path must protect the slot that would actually boot
+                # Expired OpenWrt trials fall back to Android and can be rearmed after full readback below.
+                # The opposite direction would overwrite the system selected for the next boot.
+                if next_slot == openwrt_slot:
+                    raise RuntimeError("启动标记与下次启动槽不一致，已停止写入。 / Live misc boot priority conflicts with suffix")
             expected_misc_suffix = str(plan.get("expected_live_misc_suffix") or f"_{android_slot}")
             is_ow_active_plan = bool((plan.get("non_fresh_detected") or {}).get("openwrt_active_in_misc")) and (
                 expected_misc_suffix == f"_{openwrt_slot}"
@@ -2016,8 +2025,13 @@ def execute_flash(
         except Exception as exc:
             diag = _probe_failure_diag(sess, exc)
             session_closed = True
+            at_risk = set(half_written)
+            # The saved interruption predates this run. A command may have written even when it raised.
+            phase, _, target = failed_stage.partition(":")
+            if any_write_attempted and phase in ("write", "readback", "gpt_recheck_after_force"):
+                at_risk.add(target)
             boots_half_written = bool(
-                unfinished_in_slot(half_written, active_slot, "android" if active_slot == android_slot else "openwrt")
+                unfinished_in_slot(at_risk, active_slot, "android" if active_slot == android_slot else "openwrt")
             )
             safe_abort_reboot = bool(
                 not any_write_attempted
@@ -2058,6 +2072,7 @@ def execute_flash(
                 "status": "FLASH_FAILED",
                 "profile": plan["profile"],
                 **attempt_id,
+                "boots_half_written": boots_half_written,
                 "failed_stage": failed_stage,
                 "error": str(exc),
                 "device_mutated": bool(any_write_attempted or earlier),
@@ -2336,6 +2351,8 @@ def execute_rollback_a(
                 f"Rollback plan slot roles (android=_{android_slot}, openwrt=_{openwrt_slot}) mismatch verified backup "
                 f"(android=_{hw_rb['android_slot']}, openwrt=_{hw_rb['openwrt_slot']})"
             )
+        if out_dir.resolve() != plan_path.parent.resolve():
+            raise ValueError("计划目录与记录的输出目录不一致，请使用原工作目录。 / Rollback plan directory differs from out_dir")
         plan_identity = plan.get("device_identity") or plan.get("target_identity") or {}
         plan_uid = plan_identity.get("unit_identity_sha256")
         hw_uid = (hw_rb.get("device_identity") or {}).get("unit_identity_sha256")
@@ -2459,6 +2476,7 @@ def execute_rollback_a(
             )
 
         any_write_attempted = False
+        rollback_boot_unsafe = bool(unfinished_partitions(out_dir / "flash-run"))
         failed_stage = "precheck_gpt"
         try:
             before_tbl = sess.table("before.xml")
@@ -2552,8 +2570,10 @@ def execute_rollback_a(
         except Exception as exc:
             diag = _probe_failure_diag(sess, exc)
             rb_session_closed = True
+            # Before a successful rollback the next boot may still target the interrupted system.
             safe_abort_reboot = bool(
                 not any_write_attempted
+                and not rollback_boot_unsafe
                 and diag.get("responsive") is True
                 and diag.get("transport_lost") is False
             )
@@ -2571,6 +2591,7 @@ def execute_rollback_a(
                 abort_reset_sent = False
             fail_state = {
                 "status": "ROLLBACK_FAILED",
+                "boots_half_written": rollback_boot_unsafe,
                 "failed_stage": failed_stage,
                 "error": str(exc),
                 "device_mutated": bool(any_write_attempted or earlier),

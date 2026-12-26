@@ -2015,6 +2015,12 @@ def test_apply_slot_a_allow_dirty_target_snapshots_before_write(
 
     def _run_allow(client, cmd, *, check=True, timeout=60.0):
         cmds_allow.append(cmd)
+        if cmd == "cat /run/mu300/linux-slot":
+            return 0, "b", ""
+        if "MISC_BCAB=" in cmd:
+            bcab = Path(next(op["file"] for op in plan["operations"]
+                             if op["op"] == "wof" and op["partition"] == "misc")).read_bytes()
+            return 0, re.sub(r"MISC_BCAB=[0-9a-f]+", f"MISC_BCAB={bcab.hex()}", _fake_misc_probe_output()), ""
         if "blockdev --getsize64" in cmd:
             return 0, str(16 * 1024 * 1024) + "\n", ""
         if "dd if=/tmp/trustos_a.new.img of=/dev/block/by-name/trustos_a" in cmd:

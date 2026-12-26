@@ -95,7 +95,7 @@ jobs:
           cp spreadtrum_flash/spd_dump-termux-usb out/
           cp spreadtrum_flash/README.md out/README_spreadtrum_flash.md
           cp spreadtrum_flash/README_zh.md out/README_spreadtrum_flash_zh.md
-          sha256sum out/spd_dump-termux-usb > out/SHA256SUMS.txt
+          (cd out && sha256sum spd_dump-termux-usb > SHA256SUMS.txt)
           cat out/SHA256SUMS.txt
 
       - name: Upload artifact

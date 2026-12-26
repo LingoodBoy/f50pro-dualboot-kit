@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
-import shutil
 import stat
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -24,9 +25,11 @@ from common import (
     TOOL_PACK_UNPACKING_MARK,
     detect_host_platform,
     ensure_executable,
+    has_link_or_reparse_in_ancestry,
     is_link_or_reparse,
     read_json,
     read_verified_json,
+    replace_retrying,
     sha256_file,
 )
 
@@ -173,8 +176,16 @@ def _build_download_urls(url: str) -> list[str]:
     """Return ordered download URLs honoring optional HTTPS F50PRO_GITHUB_MIRROR with direct fallback."""
     mirror = os.environ.get("F50PRO_GITHUB_MIRROR", "").strip()
     if mirror and url.startswith("https://github.com/"):
-        if not mirror.startswith("https://"):
-            raise ValueError(f"Refusing non-HTTPS F50PRO_GITHUB_MIRROR: {mirror}")
+        # URLs are recorded in download logs and JSON reports. Never echo rejected credentials.
+        try:
+            parts = urllib.parse.urlsplit(mirror)
+            _ = parts.port
+        except ValueError:
+            raise ValueError("Invalid F50PRO_GITHUB_MIRROR URL") from None
+        if not mirror.startswith("https://") or not parts.hostname:
+            raise ValueError("Refusing non-HTTPS or empty F50PRO_GITHUB_MIRROR")
+        if parts.username is not None or parts.query or parts.fragment:
+            raise ValueError("F50PRO_GITHUB_MIRROR must not contain credentials, query or fragment")
         proxied = f"{mirror.rstrip('/')}/{url}"
         return [proxied, url]
     return [url]
@@ -201,20 +212,21 @@ def _download_file(url: str, dst: Path, *, expected_sha256: str | None = None, e
             if expected_sha256 is not None:
                 actual = sha256_file(tmp)
                 if actual != expected_sha256:
-                    tmp.unlink(missing_ok=True)
                     raise ValueError(
                         f"Downloaded archive {dst.name} SHA-256 mismatch from {candidate}: {actual} != {expected_sha256}"
                     )
-            tmp.replace(dst)
+            replace_retrying(tmp, dst)
             return candidate
         except Exception as exc:
             last_exc = exc
-            tmp.unlink(missing_ok=True)
             print(f"Download attempt failed ({candidate}): {exc}", file=sys.stderr, flush=True)
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
     if urllib.request.getproxies().get("https", "").lower().startswith("socks"):
         print(
-            "当前 HTTPS 代理是 SOCKS 类型，本工具不支持：请在代理软件里改用 HTTP（混合）端口，或设置 F50PRO_GITHUB_MIRROR 镜像后重试 / "
-            "The HTTPS proxy is a SOCKS one, which is not supported: use the proxy's HTTP (mixed) port or set F50PRO_GITHUB_MIRROR.",
+            "当前 HTTPS 代理是 SOCKS 类型，本工具不支持：请在代理软件里改用 HTTP（混合）端口，或取消 SOCKS 代理后重试 / "
+            "The HTTPS proxy is a SOCKS one, which is not supported: use the proxy's HTTP (mixed) port or disable the SOCKS proxy.",
             file=sys.stderr,
             flush=True,
         )
@@ -622,14 +634,20 @@ def _normalize_win64_driver_scripts(sub_out: Path) -> bool:
     return True
 
 
-def _clean_dir_contents(target_dir: Path) -> None:
-    if is_link_or_reparse(target_dir):
-        try:
-            target_dir.unlink()
-        except OSError:
-            os.rmdir(target_dir)
-    elif target_dir.exists():
-        shutil.rmtree(target_dir)
+def _prepare_pack_directory(target_dir: Path) -> None:
+    """Never delete an unverified directory. A user-provided tools path may contain the only backup."""
+    if has_link_or_reparse_in_ancestry(target_dir):
+        raise ValueError(f"Refusing linked tools directory: {target_dir}")
+    if target_dir.is_dir() and any(target_dir.iterdir()):
+        markers = (".verified.sha256", ".verified.manifest.json", TOOL_PACK_UNPACKING_MARK)
+        if not any((target_dir / name).is_file() for name in markers) or any(
+            (target_dir / name).exists() for name in ("partition_list.xml", "flash_plan.json", "backup", "misc")
+        ):
+            raise FileExistsError(f"工具目录可能包含个人文件或备份，已保留原目录。请另选 --tools-dir: {target_dir}")
+        # Even a previously managed cache may have gained other files since extraction.
+        saved = Path(tempfile.mkdtemp(prefix=f".{target_dir.name}.previous-", dir=target_dir.parent))
+        target_dir.rename(saved / target_dir.name)
+        print(f"保留原工具缓存 / Previous cache preserved in {saved}", file=sys.stderr, flush=True)
     target_dir.mkdir(parents=True, exist_ok=True)
 
 
@@ -651,6 +669,8 @@ def fetch_and_extract(
     if local_release_dir is None:
         local_release_dir = REPO_ROOT / "dist" / f"release-{manifest['release_tag']}"
 
+    if has_link_or_reparse_in_ancestry(tools_dir):
+        raise ValueError(f"Refusing linked tools directory: {tools_dir}")
     selected = select_pack_keys(
         manifest,
         host_platform=host_platform,
@@ -692,7 +712,7 @@ def fetch_and_extract(
                     manifest_f.write_text(json.dumps(ext_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
                 extracted[key] = {"archive": str(arc), "dir": str(sub_out), "status": "cached"}
                 continue
-            _clean_dir_contents(sub_out)
+            _prepare_pack_directory(sub_out)
             unpacking = sub_out / TOOL_PACK_UNPACKING_MARK
             unpacking.write_text("", encoding="utf-8")
             files = (

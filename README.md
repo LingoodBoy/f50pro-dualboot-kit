@@ -123,10 +123,10 @@ This creates `.venv`, installs `paramiko`, `pyserial`, and `pytest`, downloads &
 .venv/bin/python scripts/kit.py preflight --strict --operation backup
 
 # 2. Read-only non-reboot online probe (SSH/ADB/LuCI/route audit; never triggers REBOOT_DEVICE)
-.venv/bin/python scripts/kit.py probe --profile 3-dual-full --root-password "<PW>"
+.venv/bin/python -c "import getpass,json; print(json.dumps(dict(root_password=getpass.getpass())))" | .venv/bin/python scripts/kit.py probe --profile 3-dual-full --secrets-stdin
 
 # 3. Capture BROM backup (requires explicit --authorize-device-reboot because AutoD resets device)
-.venv/bin/python scripts/kit.py backup --output-dir build/my-device/backup --authorize-device-reboot --webui-password "<YOUR_WEBUI_PASSWORD>"
+.venv/bin/python -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .venv/bin/python scripts/kit.py backup --output-dir build/my-device/backup --authorize-device-reboot --secrets-stdin
 
 # 4. 100% Offline Plan & Dry-Run (ZERO HTTP downloads, ZERO WebUI reboot, ZERO flash/NIC writes)
 .venv/bin/python scripts/kit.py plan --profile 3-dual-full --work-dir build/my-device --openclash
@@ -134,21 +134,21 @@ This creates `.venv`, installs `paramiko`, `pyserial`, and `pytest`, downloads &
 
 # 5a. You ran step 3: reuse that verified backup. Without --reuse-backup, auto refuses to back up into the
 #     non-empty build/my-device/backup again (FileExistsError).
-.venv/bin/python scripts/kit.py auto \
+.venv/bin/python -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .venv/bin/python scripts/kit.py auto \
   --profile 3-dual-full \
   --work-dir build/my-device \
   --reuse-backup \
-  --webui-password "<YOUR_WEBUI_PASSWORD>" \
+  --secrets-stdin \
   --generate-password \
   --openclash \
   --execute
 
 # 5b. Or skip steps 3-4: one single-session run that captures the backup, derives images, flashes and
 #     readback-verifies inside ONE SPRD4 session (WebUI / OpenWrt SSH / ADB auto-reboot). Use a new, empty --work-dir.
-.venv/bin/python scripts/kit.py auto \
+.venv/bin/python -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .venv/bin/python scripts/kit.py auto \
   --profile 3-dual-full \
   --work-dir build/my-device-oneshot \
-  --webui-password "<YOUR_WEBUI_PASSWORD>" \
+  --secrets-stdin \
   --generate-password \
   --openclash \
   --execute

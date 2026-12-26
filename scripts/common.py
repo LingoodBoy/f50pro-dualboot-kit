@@ -514,6 +514,11 @@ def windows_system_exe(rel_exe: str) -> str:
     return str(cand)
 
 
+def usable_identity_data(raw: bytes) -> bool:
+    """A zeroed or erased partition cannot distinguish two devices."""
+    return bool(raw) and any(raw) and raw.count(0xff) != len(raw)
+
+
 def compute_unit_identity_digest(part_records: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Derive a one-way cryptographic unit fingerprint strictly from non-zero read-only partitions."""
     sources = sorted(part_records.keys())
@@ -545,7 +550,7 @@ def plan_identity_matches_backup(identity: dict[str, Any], backup_dir: Path) -> 
         if is_link_or_reparse(path):
             return False
         raw = path.read_bytes() if path.is_file() else b""
-        if not any(raw):
+        if not usable_identity_data(raw):
             if part in specs:
                 return False
             continue
@@ -578,7 +583,7 @@ def build_backup_identity_record(
         if not p.is_file():
             continue
         raw = p.read_bytes()
-        if raw and any(raw):
+        if usable_identity_data(raw):
             digest, vmask = hash_identity_partition_bytes(pname, raw, auto_detect=True)
             rec: dict[str, Any] = {"size_bytes": len(raw), "sha256": digest}
             if vmask is not None:
@@ -1121,16 +1126,15 @@ def replace_retrying(src: Path, dst: Path, *, attempts: int = 60, delay: float =
 
 def _persist_rename(path: Path) -> None:
     """After a power cut the new record has to be there: a partition write starts as soon as this returns."""
-    with contextlib.suppress(OSError):
-        if _host_is_windows():
-            with path.open("r+b") as fh:  # NTFS writes out what it logged about the file, the rename included
-                os.fsync(fh.fileno())
-        else:
-            fd = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+    if _host_is_windows():
+        with path.open("r+b") as fh:  # NTFS writes out what it logged about the file, the rename included
+            os.fsync(fh.fileno())
+    else:
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def write_json(path: Path, obj: Any) -> None:
@@ -1288,7 +1292,7 @@ def parse_boot_control(misc_bytes: bytes) -> dict[str, Any]:
     return {
         "suffix": suffix,
         "version": blk[8],
-        "nb_slot": blk[9],
+        "nb_slot": blk[9] & 7,
         "slots": slots,
         "crc32": f"0x{crc_stored:08x}",
         "raw_hex": blk.hex(),

@@ -39,7 +39,9 @@ from common import (
     REPO_ROOT,
     AuthContext,
     detect_host_platform,
+    has_link_or_reparse_in_ancestry,
     is_link_or_reparse,
+    unfinished_partitions,
     parse_boot_control,
     parse_dhtb_header,
     parse_simghdr,
@@ -54,6 +56,7 @@ from common import (
     sha256_file,
     win_no_window_kwargs,
     windows_system_exe,
+    unfinished_partitions,
     write_json,
 )
 
@@ -1154,6 +1157,8 @@ def _attempt_zte_webui_reboot_once(
             reb = json.loads(resp.read(65536).decode("utf-8", "replace"))
     except (OSError, http.client.HTTPException, urllib.error.URLError) as exc:
         reb = {"connection_reset_during_reboot": True, "detail": str(exc)}
+    if isinstance(reb, dict) and str(reb.get("result", "")).strip().lower() in {"failure", "failed", "fail", "error", "false"}:
+        return None
     return {
         "method": "webui_reboot_device",
         "webui_host": base,
@@ -1220,7 +1225,9 @@ def _try_openwrt_ssh_reboot_once(
             rc, model_out, _ = ssh_run(ssh, "cat /etc/mu300/model 2>/dev/null", check=False, timeout=3.0)
             if rc != 0 or model_out.strip() != "f50pro":
                 return None
-            ssh_run(ssh, DETACHED_REBOOT_CMD, check=False, timeout=3.0)
+            rc, _, _ = ssh_run(ssh, DETACHED_REBOOT_CMD, check=False, timeout=3.0)
+            if rc != 0:
+                return None
             return {"method": "openwrt_ssh_reboot", "host": openwrt_host}
         finally:
             ssh.close()
@@ -1488,6 +1495,24 @@ def spd_candidate_usb_devices() -> list[tuple[int, int]] | None:
     return [d for d in devices if _is_spd_candidate(*d)]
 
 
+def _usb_probe_route(adapter: dict[str, Any], target: str) -> bool:
+    """A source address alone does not select a Linux interface on overlapping networks."""
+    source = adapter.get("source_ip")
+    if not source:
+        return False
+    if not detect_host_platform().startswith("linux"):
+        return True
+    try:
+        route = subprocess.run(
+            ["ip", "-j", "-4", "route", "get", str(ipaddress.IPv4Address(target)), "from", str(ipaddress.IPv4Address(source))],
+            capture_output=True, text=True, timeout=2, check=True,
+        )
+        rows = json.loads(route.stdout)
+        return len(rows) == 1 and bool(adapter.get("adapter_id")) and rows[0].get("dev") == adapter["adapter_id"]
+    except (ValueError, TypeError, AttributeError, KeyError, OSError, subprocess.SubprocessError):
+        return False
+
+
 def probe_connected_zte_model(webui_host: str = "auto") -> tuple[str, bool]:
     """Read model_name from the stock WebUI without logging in: (MODEL or "", answered over the USB link).
 
@@ -1512,7 +1537,7 @@ def probe_connected_zte_model(webui_host: str = "auto") -> tuple[str, bool]:
         return "", False  # the scan was cut short, so another adapter may not have been asked
     if model and from_usb:
         # Without the adapter's own address the request was not bound to it and may have left through Wi-Fi.
-        return model, bool(disc.get("source_ip"))
+        return model, _usb_probe_route(disc, str(disc.get("gateway_ip") or ""))
     try:
         if normalize_webui_host(webui_host) != "auto":
             urls = candidate_explicit_webui_urls(webui_host)  # the same address on one or two ports
@@ -1522,7 +1547,7 @@ def probe_connected_zte_model(webui_host: str = "auto") -> tuple[str, bool]:
                 info = probe_zte_webui_host(url, **({"source_ip": src_ip} if src_ip else {}))
                 if info:
                     # _BoundHTTPHandler only binds plain HTTP; an HTTPS request may leave through any adapter.
-                    typed_over_usb = bool(src_ip) and url.startswith("http://")
+                    typed_over_usb = url.startswith("http://") and _usb_probe_route(adapter or {}, str(urllib.parse.urlsplit(url).hostname or ""))
                     return str(info.get("model_name") or "").strip().upper(), typed_over_usb
     except Exception:
         pass
@@ -1570,6 +1595,11 @@ def refuse_unsupported_model_before_spd_dump(
         raise UnsupportedDeviceModel(
             f"Refusing to start spd_dump: the USB-connected ZTE device reports model_name={shown!r}; "
             "this kit only supports MU3356."
+        )
+    if (devices is None or devices_now is None) and not confirmed:
+        raise UnsupportedDeviceModel(
+            "Refusing to start spd_dump: the device model is unverified (USB enumeration failed). "
+            "请拔掉其他设备，核实机身标签为 MU3356 后再用 --confirm-mu3356。"
         )
     if (model == "MU3356" and via_usb) or checked_before:
         return model
@@ -1647,12 +1677,16 @@ def parse_partition_xml(xml_path: Path) -> dict[str, int]:
     """
     root = ET.parse(xml_path).getroot()
     out: dict[str, int] = {}
+    seen: set[str] = set()
     for elem in root.iter("Partition"):
         name, raw = elem.attrib["id"], int(elem.attrib["size"], 0)
-        if name in out or name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or raw <= 0:
+        if name.casefold() in seen or name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or raw <= 0:
             raise ValueError(f"Invalid or duplicate entry in {xml_path.name}: {name!r} size={raw}")
+        seen.add(name.casefold())
         if raw == 0xFFFFFFFF:
-            out[elem.attrib["id"]] = 0
+            if name != "userdata":
+                raise ValueError(f"Invalid fill-to-end partition: {name!r}")
+            out[name] = 0
         elif raw < 1048576:
             out[elem.attrib["id"]] = raw * (1 << 20)
         else:
@@ -1663,6 +1697,7 @@ def parse_partition_xml(xml_path: Path) -> dict[str, int]:
 def _parse_sha256sums(sums_path: Path) -> dict[str, str]:
     """Parse standard `<64-hex>  <filename>` SHA256SUMS.txt manifest strictly (no duplicates or path traversal)."""
     expected: dict[str, str] = {}
+    seen: set[str] = set()
     for lineno, raw in enumerate(sums_path.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw.strip()
         if not line:
@@ -1679,14 +1714,17 @@ def _parse_sha256sums(sums_path: Path) -> dict[str, str]:
             or Path(name).name != name
         ):
             raise ValueError(f"Unsafe filename in SHA256SUMS.txt line {lineno}: {name!r}")
-        if name in expected:
+        if name.casefold() in seen:
             raise ValueError(f"Duplicate filename in SHA256SUMS.txt line {lineno}: {name!r}")
+        seen.add(name.casefold())
         expected[name] = m.group(1).lower()
     return expected
 
 
 def _ensure_clean_backup_dir(output_dir: Path) -> None:
     """Refuse dumping a fresh backup into a non-empty directory containing stale backup or partition files."""
+    if has_link_or_reparse_in_ancestry(output_dir):
+        raise ValueError(f"Refusing linked backup directory: {output_dir}")
     if not output_dir.exists():
         return
     ignored_os_meta = {".DS_Store", "Thumbs.db", "desktop.ini"}
@@ -1729,6 +1767,10 @@ def _verify_backup_dir_impl(
     errors: list[str] = []
     warnings: list[str] = []
     sums_path = backup_dir / "SHA256SUMS.txt"
+    if has_link_or_reparse_in_ancestry(backup_dir) or any(
+        is_link_or_reparse(p) for p in (xml_path, sums_path, backup_dir / "splloader")
+    ):
+        raise ValueError("Refusing linked backup directory, table or manifest")
 
     def _write_fail_report(errs: list[str], mode_label: str = "failed") -> None:
         if backup_dir.is_dir():
@@ -1794,6 +1836,8 @@ def _verify_backup_dir_impl(
     for part, expected_sz in table.items():
         pulse_heartbeat()
         fpath = backup_dir / part
+        if is_link_or_reparse(fpath):
+            raise ValueError(f"Refusing linked backup partition: {part}")
         if not fpath.is_file():
             if part in optional_excluded or expected_sz == 0:
                 if part in optional_excluded:
@@ -1860,6 +1904,8 @@ def _verify_backup_dir_impl(
     if existing_sums is not None:
         root_resolved = backup_dir.resolve()
         for name, exp_digest in existing_sums.items():
+            if is_link_or_reparse(backup_dir / name):
+                raise ValueError(f"Refusing linked manifest entry: {name}")
             target_f = (backup_dir / name).resolve()
             try:
                 target_f.relative_to(root_resolved)
@@ -1935,7 +1981,12 @@ def _verify_backup_dir_impl(
         "errors": errors,
         "warnings": warnings,
     }
-    write_json(backup_dir / "verification_report.json", report)
+    try:
+        write_json(backup_dir / "verification_report.json", report)
+    except PermissionError:
+        if not require_existing_manifest or existing_sums is None:
+            raise
+        warnings.append("备份目录只读，本次复验结果未写入 verification_report.json。")
     if errors:
         raise ValueError(f"Backup verification failed: {errors}")
     return report
@@ -1983,6 +2034,7 @@ def build_spd_invocation(
     usb_dev: str | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Construct cross-platform command list for spd_dump (direct, sudo, Android su, or termux-usb --usb-fd)."""
+    tools_dir = tools_dir.absolute()
     plat = detect_host_platform()
     mode = spd_mode
     if mode == "auto":
@@ -2204,8 +2256,12 @@ class SpdSession:
         self._last_usb_cmd_ts: float | None = None
         self.keepalive_pings = 0
         self.on_reset_written: Callable[[], None] | None = None
-        self._reader_thread = threading.Thread(target=self._reader, daemon=True)
-        self._reader_thread.start()
+        try:
+            self._reader_thread = threading.Thread(target=self._reader, daemon=True)
+            self._reader_thread.start()
+        except BaseException:
+            self.close(reboot=False)
+            raise
 
     def _reader(self) -> None:
         assert self.proc.stdout
@@ -2426,12 +2482,13 @@ class SpdSession:
             raise RuntimeError(f"spd_dump trimmed the {part} tail read at +{offset} to {trimmed} B (expected {size} B)")
         rel = bsp_tail_reread_offset(trimmed)
         tail_fname, joined = f".{fname}.tail", self.work_dir / f".{fname}.joined"
+        self.safe_unlink(joined.name)
         try:
             tail_p = self._read_part_into(
                 part, offset + rel, size - rel, tail_fname, timeout=timeout, allow_bsp_tail=False
             )
             # Put together in a new file: with sudo or su the two parts belong to root and are read-only here.
-            with p.open("rb") as head_fh, tail_p.open("rb") as tail_fh, joined.open("wb") as whole:
+            with p.open("rb") as head_fh, tail_p.open("rb") as tail_fh, joined.open("xb") as whole:
                 shutil.copyfileobj(head_fh, whole, 1 << 20)
                 head_fh.seek(rel)
                 if head_fh.read() != tail_fh.read(trimmed - rel):
@@ -2633,6 +2690,12 @@ def open_sprd4_session(
     raise RuntimeError(f"Failed to connect to F50 Pro SPRD4/BROM port: {last_exc}")
 
 
+def _record_backup_operations(output_dir: Path, report: dict[str, Any]) -> None:
+    # Persist only operation names, never login responses or USB identifiers.
+    safe = {key: value for key, value in report.items() if key not in ("reboot_trigger", "spd_launch")}
+    write_json(output_dir / "verification_report.json", safe)
+
+
 def run_brom_backup_session(
     output_dir: Path,
     flash_run_dir: Path,
@@ -2659,6 +2722,7 @@ def run_brom_backup_session(
     _ensure_clean_backup_dir(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     flash_run_dir.mkdir(parents=True, exist_ok=True)
+    incomplete_before_backup = bool(unfinished_partitions(flash_run_dir))
     prefer_var = "termux-usb" if spd_mode == "termux-usb" else ("su" if spd_mode == "su" else None)
     spd_dump = resolve_tool("spd_dump", tools_dir, prefer_variant=prefer_var)
 
@@ -2697,6 +2761,7 @@ def run_brom_backup_session(
             "enter_sprd4_autod",
         ]
         rep["network_downloads"] = []
+        _record_backup_operations(output_dir, rep)
         return rep, sess
     except Exception as exc:
         err_txt = str(exc)
@@ -2706,7 +2771,7 @@ def run_brom_backup_session(
             or "exited early" in err_txt.lower()
         )
         try:
-            sess.close(reboot=not transport_lost)
+            sess.close(reboot=not transport_lost and not incomplete_before_backup)
         except Exception:
             pass
         raise
@@ -2736,6 +2801,8 @@ def run_brom_backup(
             "pass authorize_device_reboot=True / --authorize-device-reboot (or --verify-only for offline check)."
         )
     _refuse_unencodable_path(output_dir)
+    if unfinished_partitions(output_dir.parent / "build" / "flash-run"):
+        raise RuntimeError("上次写入没有完成，普通备份会自动重启。请先在原工作目录核查并补写完整。")
     refuse_unsupported_model_before_spd_dump(webui_host)
     _ensure_clean_backup_dir(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2769,6 +2836,7 @@ def run_brom_backup(
             proc = subprocess.Popen(
                 cmd,
                 cwd=output_dir,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -2781,23 +2849,24 @@ def run_brom_backup(
             log_fh.close()
             raise
 
-        lines: queue.Queue[str | None] = queue.Queue()
-        banner = f"\n--- pre-handshake retry attempt {attempt} ---\n" if attempt > 1 else None
-        reader_thread = threading.Thread(
-            target=_drain_stream_to_queue,
-            args=(proc.stdout, lines, log_fh),
-            kwargs={"banner": banner},
-            daemon=True,
-        )
-        reader_thread.start()
-        boot_diag_seen = False
-        autod_seen = False
-        handshake_seen = False
-        reboot_deadline: float | None = None
-        last_probe_ts: float | None = None
-        deadline = time.monotonic() + wait_sec + 900
-        tail = []
+        reader_thread = None
         try:
+            lines: queue.Queue[str | None] = queue.Queue()
+            banner = f"\n--- pre-handshake retry attempt {attempt} ---\n" if attempt > 1 else None
+            reader_thread = threading.Thread(
+                target=_drain_stream_to_queue,
+                args=(proc.stdout, lines, log_fh),
+                kwargs={"banner": banner},
+                daemon=True,
+            )
+            reader_thread.start()
+            boot_diag_seen = False
+            autod_seen = False
+            handshake_seen = False
+            reboot_deadline: float | None = None
+            last_probe_ts: float | None = None
+            deadline = time.monotonic() + wait_sec + 900
+            tail = []
             while time.monotonic() < deadline:
                 try:
                     item = lines.get(timeout=0.5)
@@ -2857,10 +2926,16 @@ def run_brom_backup(
                     kill_fn = getattr(proc, "kill", None)
                     if callable(kill_fn):
                         _stop_process(proc, kill=True)
-                        with contextlib.suppress(subprocess.TimeoutExpired):  # the real error is on its way up
+                        with contextlib.suppress(subprocess.TimeoutExpired):
                             proc.wait(timeout=5)
-            reader_thread.join(timeout=2)
+            if getattr(proc, "stdin", None) is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    proc.stdin.close()
+            if reader_thread is not None and reader_thread.is_alive():
+                reader_thread.join(timeout=2)
             log_fh.close()
+            if proc.poll() is None:
+                raise RuntimeError("未确认备份进程已退出，请勿接入其他设备！ / spd_dump may still be running")
         if rc == 0:
             break
         pre_race = (not handshake_seen) and any(
@@ -2879,11 +2954,12 @@ def run_brom_backup(
     rep["reboot_trigger"] = reboot_info
     rep["device_read_ops"] = ["brom_r_all"]
     rep["device_mutations"] = [
-        *([reboot_info["method"]] if reboot_info and reboot_info.get("method") else (["webui_reboot_device"] if webui_password else [])),
+        *([reboot_info["method"]] if reboot_info and reboot_info.get("method") else []),
         "enter_sprd4_autod",
         "spd_reset_device",
     ]
     rep["network_downloads"] = []
+    _record_backup_operations(output_dir, rep)
     return rep
 
 
@@ -2894,7 +2970,9 @@ def main() -> int:
     parser.add_argument("--authorize-device-reboot", action="store_true", help="Explicitly authorize entering SPRD4:AutoD and rebooting the device for full BROM dump")
     parser.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     parser.add_argument("--wait-sec", type=int, default=120)
-    parser.add_argument("--webui-password", help="Stock WebUI password for automatic REBOOT_DEVICE trigger")
+    passwords = parser.add_mutually_exclusive_group()
+    passwords.add_argument("--webui-password", help="Stock WebUI password (visible in argv, prefer --ask-webui-password)")
+    passwords.add_argument("--ask-webui-password", action="store_true", help="Prompt for the WebUI password without echo")
     parser.add_argument("--webui-host", default="auto", help="Stock WebUI URL or 'auto' (auto-detects VID_19D2 gateway IP)")
     parser.add_argument("--openwrt-host", default="192.168.77.1")
     parser.add_argument("--adb-serial")
@@ -2908,6 +2986,10 @@ def main() -> int:
     if args.verify_only:
         res = verify_backup_dir(out_dir, require_complete_table=True, require_existing_manifest=True)
     else:
+        if args.ask_webui_password:
+            import getpass
+
+            args.webui_password = getpass.getpass("原厂后台密码 / WebUI password: ")
         res = run_brom_backup(
             out_dir,
             tools_dir=args.tools_dir,

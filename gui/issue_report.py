@@ -32,12 +32,13 @@ _KIT_VERSION_RE = re.compile(r"^(?:v\d+\.\d+\.\d+|bundled|local)$")
 _GENERIC_ERROR_TYPES = frozenset({"RuntimeError", "ValueError", "OSError", "SystemExit", "Exception", "FileNotFoundError", "KeyError"})
 
 _KEPT_URL_HOSTS = frozenset({"github.com", "api.github.com", "ghfast.top", "gh-proxy.com"})
-_WINDOWS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+[^\r\n\"'<>|:*?]*")
-_UNC_PATH_RE = re.compile(r"(?<![\\\w:])\\\\[^\s\\\"'<>|:*?]+\\[^\r\n\"'<>|:*?]*")
-_UNIX_PATH_RE = re.compile(r"(?<![\w.<>/])/(?:Users|home|Volumes|media|private|run/media|mnt/[a-z])/[^\r\n\"'<>|:*?]*")
+_PATH_TAIL = r"(?:(?!(?<![A-Za-z0-9_])[A-Za-z]:[\\/])[^\r\n\"'<>|:*?])*"
+_WINDOWS_PATH_RE = re.compile(rf"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+{_PATH_TAIL}")
+_UNC_PATH_RE = re.compile(rf"(?<![\\A-Za-z0-9_:])\\\\[^\s\\\"'<>|:*?]+\\{_PATH_TAIL}")
+_UNIX_PATH_RE = re.compile(rf"(?<![A-Za-z0-9_.<>/])/(?:Users|home|Volumes|media|private|run/media|mnt/[a-z])/{_PATH_TAIL}")
 # Text copied from the local log: its sanitizer stops at the first space, so the rest of the path is still there.
 _HALF_MASKED_PATH_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+Users[\\/]+|/(?:Users|home)/)?(?:<LOCAL_PATH_REDACTED>|<USER>)+(?:[^\r\n\"'<>|:*?]*[\\/][^\r\n\"'<>|:*?]*)?"
+    rf"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+Users[\\/]+|/(?:Users|home)/)?(?:<LOCAL_PATH_REDACTED>|<USER>)+(?:{_PATH_TAIL}[\\/]{_PATH_TAIL})?"
 )
 _KEPT_FILE_RE = re.compile(
     r"^(?:[a-z][a-z0-9_]{1,30}_[ab]|misc|super|splloader|fulldumpdb|[A-Za-z0-9_-]{1,40}\.(?:py|json|xml|exe))(?=\s|[,;)\]}.]|$)"
@@ -84,7 +85,7 @@ _PLACEHOLDER = r"(?-i:<(?:NAME|USER|PATH|HOST|EMAIL|SERIAL|REDACTED|[A-Z_]+_REDA
 _DOUBLE_QUOTED, _SINGLE_QUOTED = r'"(?:\\.|[^"\\\r\n])*"?', r"'(?:\\.|[^'\\\r\n])*'?"
 _QUOTED = rf"(?:{_DOUBLE_QUOTED}|{_SINGLE_QUOTED}|“[^”\r\n]*”?|”[^“”\r\n]*[“”]?)"  # some input methods open with ”
 _GAP = r"[^\S\r\n]*"  # never into the next line, which is the error itself
-_LABEL = rf"(?:(?<![A-Za-z0-9])SSID|Wi-?Fi{_GAP}名称|热点名称|密码|口令)"
+_LABEL = rf"(?:(?<![A-Za-z0-9])SSID|Wi-?Fi{_GAP}名称|热点名称(?:{_GAP}[(（]SSID[)）])?|密码|口令)"
 _SEPARATOR = rf"[\"'”]?{_GAP}[:：=]{_GAP}"  # {'ssid': 'x'} as well
 _LABELLED_QUOTED_RE = re.compile(
     # In “热点名称：”不能为空 the second mark closes the label: it does not open a value.
@@ -105,11 +106,12 @@ def sanitize_public_text(
     for sec in _diag.secret_spellings(secrets):
         out = out.replace(sec, "<REDACTED>")
     # All of this before the shared sanitizer, which stops at the first space of a path or a name.
+    out = re.sub(
+        r"((?:https?|socks[45]h?|socks|ftp|ssh)://)(?:<USER>:<REDACTED>@|[^/\s@\"'<>]*@)?(\[[0-9a-f:.]+\]|[^/\s:\"'<>\[]+)", _mask_url_host, out, flags=re.I
+    )
+    # Mask URL authorities first. A path with spaces could swallow the scheme or the next drive letter.
     for pat in (_HALF_MASKED_PATH_RE, _WINDOWS_PATH_RE, _UNC_PATH_RE, _UNIX_PATH_RE):
         out = pat.sub(_mask_path, out)
-    out = re.sub(
-        r"(https?://)(?:<USER>:<REDACTED>@|[^/\s@\"'<>]*@)?(\[[0-9a-f:.]+\]|[^/\s:\"'<>\[]+)", _mask_url_host, out, flags=re.I
-    )
     # After a label the value runs to the end of the line: names and passwords may contain spaces.
     for pat in (_LABELLED_QUOTED_RE, _LABELLED_RE):
         out = pat.sub(r"\1<REDACTED>", out)
@@ -136,8 +138,9 @@ def sanitize_public_text(
     out = re.sub(r"\b(device\s+)(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\")", r"\1'<SERIAL>'", out, flags=re.I)
     out = re.sub(r"(?<!\S)(-s\s+)(?![<-])\S+", r"\1<SERIAL>", out)
     out = re.sub(r"(['\"]-s['\"],\s*)(['\"])(?!<)[^'\"\r\n]+\2", r"\1\2<SERIAL>\2", out)  # a whole command, printed as a list
-    out = re.sub(r"(?<![\w:.])(?=[0-9a-f]*:[0-9a-f]*:)[0-9a-f:]+(?:(?:\.\d{1,3}){3})?(?![\w:])", _mask_ipv6, out, flags=re.I)
-    out = re.sub(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.]*\d)", _mask_ipv4, out)
+    out = re.sub(r"(?<![A-Za-z0-9_:.])(?=[0-9a-f]*:[0-9a-f]*:)[0-9a-f:]+(?:(?:\.\d{1,3}){3})?(?![A-Za-z0-9_:])", _mask_ipv6, out, flags=re.I)
+    out = re.sub(r"(?<![A-Za-z0-9_.])\d{1,3}(?:\.\d{1,3}){3}(?![A-Za-z0-9_.]*\d)", _mask_ipv4, out)
+    out = re.sub(r"(?i)enx[0-9a-f]{12}", "enx***", out)
     # Serial numbers, phone/SIM numbers, digests and keys: none of them help to locate a bug.
     out = re.sub(r"(?<![A-Za-z0-9])(?:0x)?[0-9a-fA-F]{12,}(?![A-Za-z0-9])", "<ID>", out)
     out = re.sub(r"(?<![A-Za-z0-9])\d{9,}(?![A-Za-z0-9])", "<ID>", out)

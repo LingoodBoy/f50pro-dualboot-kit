@@ -1825,6 +1825,10 @@ def rollback_backup(backup_name: str = "") -> dict[str, Any]:
             if _is_allowed_relpath(tracked_rel, pack=pack):
                 snap_paths.add(tracked_rel)
     pre_existing, pre_absent = _collect_live_pack_snapshot(sorted(snap_paths))
+    # A failed service check must leave room to put back the running version too.
+    restore_bytes = sum(len(blob) for _, blob, _ in staged_restore)
+    recovery_bytes = sum(len(blob) for _, blob, _ in pre_existing)
+    _require_free_space(bdir, restore_bytes + recovery_bytes)
 
     try:
         meta = _restore_backup_tar(

@@ -89,7 +89,7 @@ jobs:
           otool -L out/spd_dump
           vtool -show-build out/spd_dump | head -n 30 || true
           out/spd_dump -h >/dev/null
-          shasum -a 256 out/spd_dump > out/SHA256SUMS.txt
+          (cd out && shasum -a 256 spd_dump > SHA256SUMS.txt)
           cat out/SHA256SUMS.txt
 
       - name: Upload macOS Universal artifact

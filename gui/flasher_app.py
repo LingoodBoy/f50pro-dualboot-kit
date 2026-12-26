@@ -14,7 +14,6 @@ import queue
 import runpy
 import secrets as _secrets
 import stat
-import string
 import subprocess
 import sys
 import threading
@@ -267,6 +266,8 @@ def _format_rescue_slot_status(preview: dict[str, Any] | None) -> str:
     else:
         cur = "当前启动控制块已损坏（CRC/魔数无效），修复会写入全新的有效控制块"
     lines = [cur]
+    if preview.get("reset_blocked"):
+        lines.append("发现未完成的写入，未发送重启指令。请勿切换到未补写完整的系统。")
     for s in ("a", "b"):
         info = slots.get(s) or {}
         mark = "✅" if info.get("bootable") else "⛔"
@@ -368,7 +369,20 @@ class _WriteLock:
         earlier attempt left behind goes back: this one did not repair it. Returns True when no lock is left.
         """
 
-        touched = any(_file_version(p) != old for p, old in self._before.items())
+        try:
+            intent = json.loads(self.path.read_bytes())
+            if intent.get("attempt_id") != self._record["attempt_id"]:
+                return False
+            return self._settle_records(**details)
+        except (OSError, ValueError, AttributeError):
+            # The device may have changed. Missing media or an unreadable record cannot prove otherwise.
+            return False
+
+    def _settle_records(self, **details: Any) -> bool:
+        current = {p: _file_version(p) for p in self._before}
+        if any(old is not None and current[p] is None for p, old in self._before.items()):
+            return False
+        touched = current != self._before
         # An unfinished write counts whoever left it: it is unresolved either way.
         unfinished = any(_unfinished_write(p) for p in self._before)
         written: list[str] = []  # what this attempt completed before it failed at a later step
@@ -379,10 +393,15 @@ class _WriteLock:
         wrote_nothing = not unfinished and not written
         if self._previous is not None and (wrote_nothing or not touched):
             # Both files: next to the old lock, this attempt's "nothing written" would pass for evidence about the old one.
-            self.state_path.unlink(missing_ok=True)
-            for path, (data, mtime) in self._previous.items():
-                path.write_bytes(data)
-                os.utime(path, (mtime, mtime))
+            if self.state_path not in self._previous:
+                self.state_path.unlink(missing_ok=True)
+            for path in (self.state_path, self.path):  # restore the old intent only after its state
+                if path in self._previous:
+                    data, mtime = self._previous[path]
+                    tmp = path.with_suffix(".tmp")
+                    tmp.write_bytes(data)
+                    os.utime(tmp, (mtime, mtime))
+                    os.replace(tmp, path)
             return False
         if not unfinished and all(status.endswith(("_VERIFIED", "_UNCONFIRMED")) for status in written):
             self.release()  # nothing is half written: the next attempt may go on from there
@@ -1439,11 +1458,6 @@ def _no_window_kwargs() -> dict[str, Any]:
     if sys.platform == "win32":
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
     return {}
-
-
-def _generate_strong_wifi_password(length: int = 16) -> str:
-    alphabet = string.ascii_letters + string.digits
-    return "".join(_secrets.choice(alphabet) for _ in range(length))
 
 
 def _enable_windows_dpi_awareness() -> None:
@@ -2656,6 +2670,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 self.nb.select(self.tab_env)
                 messagebox.showinfo("当前是离线模式", "离线模式不会联网。需要下载时，请先把上面的「下载线路」改成其他选项，再点「一键拉取并完成全部体检」。")
             elif action == "switch_mirror":
+                self.custom_mirror_var.set("")
                 cur = self.mirror_choice_var.get()
                 if cur == PRESET_MIRRORS[1][0]:
                     self.mirror_choice_var.set(PRESET_MIRRORS[2][0])
@@ -2930,6 +2945,9 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
         ) -> tuple[int, str]:
             out_lines: list[str] = []
             out_lock = threading.Lock()
+            cancel_ev = cfg.get("cancel_event") or threading.Event()
+            if cancel_ev.is_set():
+                raise _WorkerNotStarted("任务已取消，后续步骤未执行。")
             use_stdin = stdin_secrets is not None
             redact_paths = [p for p in (self.workspace_dir, cfg["session_dir"], cfg["tools_dir"], cfg["cache_dir"]) if p is not None]
             try:
@@ -2947,7 +2965,6 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             except Exception as exc:
                 raise _WorkerNotStarted(f"没能启动工作进程，这次没有操作设备。可能是杀毒软件拦截，请把本程序加入信任后重试：{exc}") from exc
             self.active_proc = proc
-            cancel_ev = threading.Event()
             timed_out = threading.Event()
             self._active_cancel_event = cancel_ev
             timer: threading.Timer | None = None
@@ -2983,7 +3000,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if use_stdin and proc.stdin is not None:
                     try:
                         proc.stdin.write(json.dumps(stdin_secrets, ensure_ascii=False))
-                    except BrokenPipeError:
+                    except OSError:
+                        # Windows also reports EINVAL if the worker already exited. Always reap it below.
                         pass
                     finally:
                         try:
@@ -3087,6 +3105,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             if confirmed is None:
                 return
             self._op_model_confirmed = confirmed
+            self._task_cancel = cfg["cancel_event"] = threading.Event()
             self._hide_diag_banner()
             self._failed_worker_output = ""
             self._set_busy(True, title, is_flash=is_flash)
@@ -3171,6 +3190,9 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 return
             failure = self._last_failure
             if failure is None:
+                if self._is_offline_mode():
+                    messagebox.showinfo("当前是离线模式", "暂无报错记录。请联网后再打开反馈页面。")
+                    return
                 if messagebox.askyesno("还没有报错记录", "这次打开程序后还没有任务失败，没有可以自动填写的内容。\n要打开问题页面手动填写吗？"):
                     webbrowser.open(ISSUES_URL)
                 return
@@ -3192,12 +3214,15 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if not offline:
                     try:
                         match = find_matching_issue(failure, fetch_recent_issues())
-                        tag = fetch_latest_release_info(timeout=8.0)["tag"]
-                        latest, current = parse_semver(tag), parse_semver(cfg["kit_version"])
-                        newer_tag = tag if latest and current and latest > current else ""
                         checked = True
                     except Exception as exc:
                         self.log_from_worker(f"[WARN] 无法连接 GitHub 查询重复问题：{type(exc).__name__}", "WARN")
+                    try:
+                        tag = fetch_latest_release_info(timeout=8.0)["tag"]
+                        latest, current = parse_semver(tag), parse_semver(cfg["kit_version"])
+                        newer_tag = tag if latest and current and latest > current else ""
+                    except Exception as exc:
+                        self.log_from_worker(f"[WARN] 无法查询最新版本：{type(exc).__name__}", "WARN")
                 report = build_issue_report(failure, kit_version=cfg["kit_version"], source="图形版", host_facts=facts)
 
                 def show() -> None:
@@ -3310,6 +3335,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             if self.active_is_flash:
                 messagebox.showerror("禁止中断", "当前处于写入/校验阶段，禁止强行停止！")
                 return
+            if self.busy and getattr(self, "_task_cancel", None) is not None:
+                self._task_cancel.set()
             cancel_ev = getattr(self, "_active_cancel_event", None)
             if cancel_ev is not None:
                 cancel_ev.set()
@@ -3496,6 +3523,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self._hide_update_banner()
             self._invalidate_approved_plan()
             self.kit_ver_badge.configure(text=f"工具脚本: {self.active_kit_version} (待重启→{target_label})")
+            self.btn_revert_patch.configure(state="disabled" if target_label.startswith("基线 ") else "normal")
 
         def _confirm_startup_patch_healthy(self) -> None:
             try:
@@ -4016,6 +4044,19 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             if self._refuse_while_busy() or not self._validate_common_form():
                 return
             session_dir = Path(self.session_dir_var.get())
+            if not self._check_reconcile_write_intent(session_dir):
+                return
+            # Reconciliation can clear a lock while retaining unfinished partitions for a repair flash.
+            kept = session_dir / "build" / "flash-run" / "unfinished_partitions.json"
+            try:
+                unfinished = json.loads(kept.read_text(encoding="utf-8"))["partitions"] != []
+            except FileNotFoundError:
+                unfinished = False
+            except (OSError, ValueError, TypeError, KeyError):
+                unfinished = True
+            if unfinished:
+                messagebox.showerror("上一次写入没有完成", "普通备份会自动重启。请先在原工作目录核查并补写完整，切勿断电。")
+                return
             backup_dir = session_dir / "backup"
             if backup_dir.exists() and any(backup_dir.iterdir()):
                 stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -4025,7 +4066,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     f"当前目录已有旧备份。\n为保护旧备份不被覆盖，是否自动切换到新目录：\n{new_session}\n并重新备份？",
                 ):
                     return
-                self.session_dir_var.set(str(new_session))
+                session_dir = new_session
             if self.webui_pw_var.get() == "":
                 if not messagebox.askyesno(
                     "未填原厂后台密码",
@@ -4033,6 +4074,9 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 ):
                     self.nb.select(self.tab_cfg)
                     return
+
+            if session_dir != Path(self.session_dir_var.get()):
+                self.session_dir_var.set(str(session_dir))
 
             def task(cfg: dict[str, Any]) -> None:
                 bdir = cfg["session_dir"] / "backup"
@@ -4166,9 +4210,11 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     f"• BROM 写入分区清单：\n{op_lines or '  (无 BROM 写入)'}"
                     f"{a_stage_txt}\n"
                 )
-                self.log_from_worker(f"[OK] 离线干跑预览通过：plan_sha256={plan_sha[:16]}...（已绑定批准计划）", "OK")
-
                 def apply_approval() -> None:
+                    if not self._matches_selection(approved):
+                        self.log_ui("[WARN] 预览期间更换了方案或目录，请重新预览。", "WARN")
+                        return
+                    self.log_ui(f"[OK] 离线干跑预览通过：plan_sha256={plan_sha[:16]}...（已绑定批准计划）", "OK")
                     self._approved_plan = approved
                     self.plan_badge_lbl.configure(
                         text=f"✓ 已通过干跑预览（plan_sha256={plan_sha[:12]}... · 设备指纹={unit_sha[:12]}... · 共 {len(ops)} 项 BROM 操作）",
@@ -4240,6 +4286,14 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 self._open_fault_center("interrupted_lock")
             return False
 
+        def _matches_selection(self, plan: dict[str, Any]) -> bool:
+            return (
+                plan.get("profile") == self.profile_var.get()
+                and plan.get("session_dir") == str(Path(self.session_dir_var.get()))
+                and plan.get("openclash") == bool(self.openclash_var.get())
+                and plan.get("kit_root") == str(self.active_kit_root)
+            )
+
         def _action_execute_auto(self) -> None:
             if not self._validate_common_form(require_wifi=True):
                 return
@@ -4249,13 +4303,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             cur_prof = self.profile_var.get()
             cur_oc = bool(self.openclash_var.get())
             ap = self._approved_plan
-            if (
-                not ap
-                or ap.get("profile") != cur_prof
-                or ap.get("session_dir") != cur_session
-                or ap.get("openclash") != cur_oc
-                or ap.get("kit_root") != str(self.active_kit_root)
-            ):
+            if not ap or not self._matches_selection(ap):
                 messagebox.showwarning(
                     "必须先通过离线干跑预览",
                     "安全门禁要求：正式刷入前必须针对当前方案、工作目录与脚本版本完成「① 只读备份」和「② 生成并核对干跑预览」。",
@@ -4326,9 +4374,10 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     secrets_payload["webui_password"] = cfg["webui_pw"]
                 if prof in ("2-dual-stock-openwrt", "3-dual-full"):
                     args += ["--wifi-ssid", cfg["wifi_ssid"]]
-                    effective_wifi_pw = _generate_strong_wifi_password(16) if cfg["auto_wifi_pw"] else cfg["wifi_pw"]
-                    secrets_payload["wifi_password"] = effective_wifi_pw
-                    cfg["secrets"] = [*cfg["secrets"], effective_wifi_pw]
+                    # The worker can reuse a pending key if the previous run stopped after configuring Wi-Fi.
+                    if not cfg["auto_wifi_pw"]:
+                        secrets_payload["wifi_password"] = cfg["wifi_pw"]
+                        cfg["secrets"] = [*cfg["secrets"], cfg["wifi_pw"]]
                     if cfg["gen_root_pw"]:
                         args.append("--generate-password")
                     else:
@@ -4429,17 +4478,21 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     raise RuntimeError(f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），拒绝运行探针工作进程。")
                 cred_file = cfg["session_dir"] / "build" / "openwrt-credentials.json"
                 plan_file = cfg["session_dir"] / "build" / "flash_plan.json"
-                args = ["probe", "--profile", cfg["profile"], "--tools-dir", str(cfg["tools_dir"])]
+                args = ["probe", "--tools-dir", str(cfg["tools_dir"])]
+                probe_profile = cfg["profile"]
                 if plan_file.is_file():
                     args += ["--plan", str(plan_file)]
+                    probe_profile = json.loads(plan_file.read_text(encoding="utf-8"))["profile"]
+                else:
+                    args += ["--profile", probe_profile]
+                if cfg["openclash"] and probe_profile != "1-android-ufi":
+                    args.append("--openclash")
                 secrets_payload: dict[str, str] | None = None
                 if cred_file.is_file():
                     args += ["--credentials-file", str(cred_file)]
                 elif not cfg["gen_root_pw"] and cfg["custom_root_pw"] != "":
                     args.append("--secrets-stdin")
                     secrets_payload = {"root_password": cfg["custom_root_pw"]}
-                if cfg["openclash"] and cfg["profile"] != "1-android-ufi":
-                    args.append("--openclash")
                 rc, _out = self._run_subprocess_streaming(
                     build_worker_command("--run-kit", cfg["kit_root"], args),
                     cfg=cfg,
@@ -4448,7 +4501,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 )
                 if rc != 0:
                     raise RuntimeError(f"只读巡检存在异常项（exit={rc}），请查看上方日志细节。")
-                self.log_from_worker("[OK] 只读巡检 PASS：双系统状态与宿主机防断网隔离全部健康！", "OK")
+                self.log_from_worker("[OK] 只读巡检 PASS：当前系统和宿主机路由检查通过。", "OK")
 
             self._launch_bg_task("正在执行刷后只读体检 (probe)...", task)
 
@@ -4555,7 +4608,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if ok:
                     self._execute_controlled_rollback(plan_path, expected_plan_sha=p_sha, expected_rollback_sha=r_sha)
 
-            self._launch_bg_task("正在执行受控回退干跑校验...", dry_run_task, on_success=ask_user_after_idle)
+            self._launch_bg_task("正在执行受控回退干跑校验...", dry_run_task, on_success=self._for_this_session_dir(ask_user_after_idle))
 
         def _execute_controlled_rollback(
             self,
@@ -4604,13 +4657,13 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                         diag,
                     )
                 lock.release()
-                self.log_from_worker("[OK] 已完成身份、写前槽位与读回校验并发送重启指令，请等待约 25 秒确认顶部雷达变为原厂安卓 (19D2:0246)。", "OK")
+                self.log_from_worker("[OK] 已完成身份、写前槽位与读回校验并发送重启指令，请等待安卓启动。方案 3 可能只显示 ADB。", "OK")
                 self._post_ui(
                     "call",
                     lambda: messagebox.showinfo(
                         "受控回退指令已发送",
                         "已通过全部身份、写前状态与读回校验，并已确认发送重启指令（reset_sent=true）。\n"
-                        "请等待约 25 秒，待顶部 USB 雷达显示「原厂安卓 (19D2:0246)」且可访问原厂管理后台即确认成功启动回原厂安卓。",
+                        "请等待安卓启动。方案 3 默认仅提供 USB ADB，可能看不到原厂网卡，请连接设备 Wi-Fi 查看管理后台。",
                     ),
                 )
 
@@ -4877,6 +4930,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self._launch_bg_task("正在只读核查中断写入锁...", task, on_success=self._for_this_session_dir(self._apply_reconcile_preview))
 
         def _action_reconcile_clear(self) -> None:
+            if self._refuse_while_busy():
+                return
             if not self._trusted_runtime_available:
                 messagebox.showerror("受限只读模式", f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），已禁止解锁操作。")
                 return
@@ -4977,6 +5032,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                         _kill_process_tree(self.active_proc)
                     except Exception:
                         pass
+            self._confirm_startup_patch_healthy()
             self._closing = True
             self.root.destroy()
 

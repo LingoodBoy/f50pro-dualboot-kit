@@ -1058,6 +1058,7 @@ def verify_signed_patch_archive_integrity(
     expected_tag: str = "",
     expected_archive_sha256: str | None = None,
     pubkey_hex: str | None = None,
+    report_io_error: bool = False,
 ) -> tuple[dict[str, Any], bytes, str] | None:
     """Verify `.f50patch` Ed25519 signature, tag, shell ABI, and payload digest via a single bounded read."""
     upd = _get_updater_mod()
@@ -1084,6 +1085,10 @@ def verify_signed_patch_archive_integrity(
         if payload_sha != exp_payload_sha:
             return None
         return manifest, payload_bytes, actual_arc_sha
+    except OSError:
+        if report_io_error:
+            raise
+        return None
     except Exception:
         return None
 
@@ -1210,14 +1215,19 @@ def resolve_startup_kit_root(
                 quarantine_bad_patch(kit_store_dir, tag, "unconfirmed_startup_crash", src_sha256=active_sha)
             return {"kit_root": bundled_root, "tag": fallback_tag, "is_patched": False, "reason": "boot_guard_tripped"}
 
-    verified = verify_cached_kit_tree(
-        kit_store_dir / cache_dir_name,
-        expected_src_sha256=active_sha or None,
-        min_tag=floor_tag if parse_semver(floor_tag) else "",
-        pubkey_hex=pubkey_hex,
-        require_ed25519=True,
-        include_verified_blobs=True,
-    )
+    try:
+        verified = verify_cached_kit_tree(
+            kit_store_dir / cache_dir_name,
+            expected_src_sha256=active_sha or None,
+            min_tag=floor_tag if parse_semver(floor_tag) else "",
+            pubkey_hex=pubkey_hex,
+            require_ed25519=True,
+            include_verified_blobs=True,
+            report_io_error=True,
+        )
+    except OSError:
+        # Keep the activation for the next launch, but never run an unreadable tree.
+        return {"kit_root": bundled_root, "tag": fallback_tag, "is_patched": False, "reason": "cache_read_error"}
     if verified is None:
         if not read_only:
             clear_active_patch(kit_store_dir, expected_tag=tag, expected_src_sha256=active_sha)
@@ -1533,6 +1543,9 @@ def check_for_patch_update(
                     raise ValueError(f"Invalid tag {tag!r}")
                 rem_sv = parse_semver(tag)
                 avail = bool(rem_sv is not None and (cur_sv is None or rem_sv > cur_sv))
+                if not avail and cand != latest_url:
+                    # A mirror may have a genuine but stale manifest. Only the origin can confirm no update.
+                    continue
                 min_abi = int(man.get("min_shell_abi", 1))
                 max_abi = int(man.get("max_shell_abi", min_abi))
                 abi_ok = min_abi <= SHELL_ABI_VERSION <= max_abi
