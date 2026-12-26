@@ -383,6 +383,14 @@ def verify_win64_driver_installer_integrity(
             with zipfile.ZipFile(spool) as zf:
                 exp_exe = hashlib.sha256(zf.read("qmk_driver_installer/qmk_driver_installer.exe")).hexdigest()
                 exp_txt = hashlib.sha256(zf.read("qmk_driver_installer/unisoc_drivers.txt")).hexdigest()
+                # Companion code must be shipped in the same verified archive.
+                for child in qmk_dir.rglob("*"):
+                    if _is_link_or_reparse(child):
+                        return {"ok": False, "error": "驱动目录含链接，拒绝执行。"}
+                    if child != installer and child.suffix.lower() in {".dll", ".exe", ".sys", ".ocx", ".cpl", ".manifest"}:
+                        member = child.relative_to(pack_dir).as_posix()
+                        if _sha256_path(child) != hashlib.sha256(zf.read(member)).hexdigest():
+                            return {"ok": False, "error": "驱动目录中存在未通过校验的附带文件。"}
         except Exception as exc:
             return {"ok": False, "error": f"读取已认证压缩包成员失败：{exc}"}
 
@@ -2157,7 +2165,8 @@ def sanitize_diagnostic_text(
     )
     out = re.sub(r"\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)\S+", r"\1<REDACTED>", out, flags=re.I)
     out = re.sub(r"\b(Cookie\s*:\s*)[^\r\n]+", r"\1<REDACTED>", out, flags=re.I)
-    out = re.sub(r"(https?://)([^:@/\s]+):([^@/\s]+)@", r"\1<USER>:<REDACTED>@", out, flags=re.I)
+    out = re.sub(r"((?:https?|socks[45]h?)://)[^/\s@]+@", r"\1<USER>:<REDACTED>@", out, flags=re.I)
+    out = re.sub(r"\b(?:ssr?|trojan|vmess|vless|hysteria2?|tuic)://[^\s\"'<>]+", "<REDACTED>", out, flags=re.I)
 
     # USB instance IDs (raw `\` AND JSON-escaped `\\` AND `/`)
     out = re.sub(
@@ -2169,6 +2178,13 @@ def sanitize_diagnostic_text(
     out = re.sub(r"(?i)enx[0-9a-f]{12}", "enx***", out)
     # MAC addresses
     out = re.sub(r"(?<![A-Za-z0-9_])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![A-Za-z0-9_])", "<MAC_REDACTED>", out)
+    def _private_path(match: re.Match[str]) -> str:
+        leaf = re.split(r"[\\/]+", match.group(0))[-1]
+        partition = re.match(r"(?:[a-z][a-z0-9_]{1,30}_[ab]|misc|super|splloader|fulldumpdb)(?=\s|$)", leaf)
+        return "<LOCAL_PATH_REDACTED>" + ("/" + partition.group() if partition else "")
+
+    out = re.sub(r"""(?:\\\\[^\\/"'\r\n]+\\|[a-zA-Z]:[\\/]+Users[\\/]+|/(?:home|Users)/)[^"'\r\n,;<>|:]+""",
+                 _private_path, out, flags=re.I)
     # User paths & arbitrary non-Windows private drive paths (both `\` and `\\` and `/`)
     out = re.sub(r"([A-Za-z]:(?:\\{1,2}|/)+Users(?:\\{1,2}|/)+)[^/\\\s\"']+", r"\1<USER>", out, flags=re.I)
     out = re.sub(r"(/(?:Users|home)/)[^/\s\"']+", r"\1<USER>", out)
@@ -2181,7 +2197,7 @@ def sanitize_diagnostic_text(
     # Any 15-digit numeric IMEI (not restricted to 86-prefix) & 19-20 digit ICCID / 15-digit IMSI
     out = re.sub(r"(?<![0-9a-fA-F])(?:89\d{17,18}[Ff]?|460\d{12})(?![0-9a-fA-F])", "<SIM_ID_REDACTED>", out)
     out = re.sub(r"(?<![\d-])\d{2}[- ]\d{6}[- ]\d{6}[- ]\d(?![\d-])", "<IMEI_OR_ID_REDACTED>", out)
-    out = re.sub(r"(?<![0-9a-fA-F.])\d{15}(?![0-9a-fA-F.])", "<IMEI_OR_ID_REDACTED>", out)
+    out = re.sub(r"(?<![0-9a-fA-F.])\d{15}(?![0-9a-fA-F]|\.\d)", "<IMEI_OR_ID_REDACTED>", out)
     # Cloud / GitHub tokens
     out = re.sub(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{10,}\b", "<TOKEN_REDACTED>", out)
     out = re.sub(r"\b(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{20,})\b", "<TOKEN_REDACTED>", out)

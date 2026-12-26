@@ -5,6 +5,7 @@
 
 LOCK_DIR="/tmp/f50pro-repeater.lock"
 STATE_FILE="/tmp/run/f50pro-repeater.state"
+RELOAD_FILE="/tmp/run/f50pro-repeater.reload"
 HOSTAPD_SRC="/var/run/hostapd-phy0.conf"
 HOSTAPD_OUT="/var/run/hostapd-phy0-repeater.conf"
 FAIL_TIMEOUT=25
@@ -63,14 +64,14 @@ release_lock() {
 write_state() {
     local mode="$1" reason="$2" ssid="$3" ch="$4"
     mkdir -p /tmp/run 2>/dev/null || true
-    cat > "${STATE_FILE}.tmp" <<EOF
+    cat > "${STATE_FILE}.tmp.$$" <<EOF
 MODE=$mode
 REASON=$reason
 STA_SSID=$ssid
 CHANNEL=$ch
 UPDATED=$(date +%s)
 EOF
-    mv -f "${STATE_FILE}.tmp" "$STATE_FILE"
+    mv -f "${STATE_FILE}.tmp.$$" "$STATE_FILE"
 }
 
 find_iface_by_mode() {
@@ -190,7 +191,7 @@ import * as fs from "fs";
 let c = uci.cursor();
 let ch = ARGV[0], hw = ARGV[1], sec = ARGV[2], bssid = ARGV[3], out = ARGV[4];
 let ssid = c.get("wireless", sec, "ssid") || "F50Pro-OpenWrt";
-let enc = c.get("wireless", sec, "encryption") || "psk2";
+let enc = split(c.get("wireless", sec, "encryption") || "psk2", "+")[0];
 let key = c.get("wireless", sec, "key") || "";
 let country = c.get("wireless", "radio0", "country") || "CN";
 if (enc != "none" && length(key) < 8) {
@@ -483,6 +484,10 @@ exit(1);
 
 cmd_trigger_reload() {
     local sta_sec sta_ssid
+    acquire_lock || return 1
+    mkdir -p /tmp/run
+    # A new connection, even to the same SSID, gets its own full association timeout.
+    cat /proc/sys/kernel/random/uuid > "$RELOAD_FILE.tmp.$$" && mv -f "$RELOAD_FILE.tmp.$$" "$RELOAD_FILE"
     sta_sec="$(find_iface_by_mode sta)"
     sta_ssid=""
     [ -n "$sta_sec" ] && sta_ssid="$(uci -q get "wireless.$sta_sec.ssid")"
@@ -494,14 +499,24 @@ cmd_trigger_reload() {
     wifi down >/dev/null 2>&1 || true
     sleep 1
     wifi up >/dev/null 2>&1 || true
+    release_lock
 }
 
 cmd_watchdog() {
     log_msg "Watchdog started (fail_timeout=${FAIL_TIMEOUT}s)"
     local fail_secs=0 fallback_secs=0 retry_backoff=90 ap_missing_secs=0
+    local last_reload="" reload=""
 
     while true; do
         sleep 5
+        reload="$(cat "$RELOAD_FILE" 2>/dev/null)"
+        if [ "$reload" != "$last_reload" ]; then
+            last_reload="$reload"
+            fail_secs=0
+            ap_missing_secs=0
+            fallback_secs=0
+            continue
+        fi
 
         if [ ! -d /sys/class/ieee80211/phy0 ] || [ "$(uci -q get wireless.radio0.disabled)" = "1" ]; then
             fail_secs=0

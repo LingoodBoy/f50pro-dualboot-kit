@@ -406,7 +406,9 @@ def test_github_updater_anchors_cache_to_direct_digest_blocks_downgrade_and_bad_
             }
         },
     }
-    with patch("gui.github_updater._http_get_bytes", return_value=poisoned_tar):
+    # Bootstrap tests may have reloaded the module. Stub the exact namespace used by the imported function.
+    updater_globals = download_and_verify_kit_release.__globals__
+    with patch.dict(updater_globals, {"_http_get_bytes": lambda *_a, **_kw: poisoned_tar}):
         r_old = download_and_verify_kit_release(rel_poison, kit_store_dir=store, min_tag="v1.1.4")
         assert r_old["src_sha256"] == poisoned_sha
 
@@ -431,7 +433,7 @@ def test_github_updater_anchors_cache_to_direct_digest_blocks_downgrade_and_bad_
             return b"TAMPERED_MIRROR_TAR"
         return tar_v2
 
-    with patch("gui.github_updater._http_get_bytes", side_effect=fake_get):
+    with patch.dict(updater_globals, {"_http_get_bytes": fake_get}):
         r_new = download_and_verify_kit_release(rel_real, kit_store_dir=store, mirror_prefix="https://ghfast.top", min_tag="v1.1.4")
         assert r_new["status"] == "downloaded"
         assert r_new["src_sha256"] == tar_v2_sha
@@ -452,7 +454,7 @@ def test_github_updater_anchors_cache_to_direct_digest_blocks_downgrade_and_bad_
                 }
             },
         }
-        with patch("gui.github_updater._http_get_bytes", return_value=blob):
+        with patch.dict(updater_globals, {"_http_get_bytes": lambda *_a, **_kw: blob}):
             with pytest.raises(ValueError):
                 download_and_verify_kit_release(rel_bad, kit_store_dir=store, min_tag="v1.1.4")
 
@@ -509,6 +511,11 @@ def test_fetch_assets_binds_executables_to_zip_and_falls_back_past_corrupt_local
         assert r1["packs"]["host_tools_win64"]["status"] == "extracted"
         exe_p = tools_d / "host-tools-win64" / "qmk_driver_installer" / "qmk_driver_installer.exe"
         assert verify_win64_driver_installer_integrity(tools_d, manifest_path=mpath, cache_dir=cache_d)["ok"] is True
+
+        companion = exe_p.with_name("unexpected.dll")
+        companion.write_bytes(b"not part of the pack")
+        assert verify_win64_driver_installer_integrity(tools_d, manifest_path=mpath, cache_dir=cache_d)["ok"] is False
+        companion.unlink()
 
         # Attacker tampers BOTH qmk_driver_installer.exe AND .verified.manifest.json in writable tools_d!
         exe_p.write_bytes(b"TROJAN_EXE_PAYLOAD")

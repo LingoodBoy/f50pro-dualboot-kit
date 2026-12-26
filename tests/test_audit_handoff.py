@@ -502,3 +502,59 @@ def test_package_scanner_covers_shadowsocks():
     from build_windows_gui import SANITIZE_PATTERNS
     pattern = dict(SANITIZE_PATTERNS)["proxy_subscription_uri"]
     assert pattern.search("ss" + "://" + "example.invalid")
+
+
+def test_admin_runtime_does_not_adopt_untrusted_existing_directory(tmp_path, monkeypatch):
+    import gui_bootstrap as gb
+    root = tmp_path / "F50Pro-Flasher"
+    root.mkdir()
+    for mod in (gb, fa):
+        monkeypatch.setattr(mod, "_verify_windows_admin_acl", lambda _: False)
+        monkeypatch.setattr(mod, "_apply_windows_admin_root_sddl", lambda _: pytest.fail("unexpected ACL change"))
+    monkeypatch.setattr(gb, "_known_program_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(fa, "is_windows_admin", lambda: True)
+    monkeypatch.setattr(fa.sys, "platform", "win32")
+    assert gb._ensure_verified_admin_programdata_root() is None
+    assert not fa._harden_admin_dir_acl(root)
+    assert not list(root.iterdir())
+
+
+@pytest.mark.parametrize("journal", ["android_stage_state.json", "openwrt_boot_flag_state.json"])
+def test_boot_flag_interruption_after_verified_flash_has_safe_guidance(tmp_path, journal):
+    from gui.diagnostics import diagnose_failure
+    lock = fa._WriteLock(tmp_path, state="flash_state.json", report="flash_failure_report.json")
+    (tmp_path / "flash_state.json").write_text(json.dumps({"status": "FLASH_AND_READBACK_VERIFIED", "device_mutated": True}))
+    (tmp_path / journal).write_text(json.dumps({"status": "ANDROID_BOOT_FLAG_WRITING", "device_mutated": True}))
+    diag = diagnose_failure("0x8b wrong mode", failure_report=lock.failure_report())
+    assert diag["fix_action"] == "open_fault_interrupted_lock"
+    assert not lock.settle_failure(rc=1)
+
+
+def test_confirmed_patch_survives_concurrent_starts(monkeypatch, tmp_path):
+    from gui import patch_manager as pm
+    tag, sha = "v1.6.0", "a" * 64
+    monkeypatch.setattr(pm, "read_active_patch", lambda _: {"tag": tag, "src_sha256": sha})
+    assert pm.record_boot_attempt(tmp_path, tag, src_sha256=sha) == 1
+    assert pm.confirm_boot_healthy(tmp_path, tag, src_sha256=sha)
+    for _ in range(3):
+        assert pm.record_boot_attempt(tmp_path, tag, src_sha256=sha) == 0
+    assert json.loads((tmp_path / "boot_guard.json").read_text())["confirmed"]
+
+
+def test_diagnostic_text_scrubs_proxy_private_paths_and_sentence_final_id():
+    from gui.diagnostics import sanitize_diagnostic_text
+    ident = "12345" * 3
+    for text in (r"\\privatebox\local path\user", "socks5://privatebox:pass@example.invalid",
+                 "C:" + "/Users/" + "local privatebox/my files", f"IMEI {ident}."):
+        result = sanitize_diagnostic_text(text)
+        assert "privatebox" not in result and ident not in result
+
+
+def test_patch_download_rejects_short_body(monkeypatch):
+    import io
+    from gui import github_updater as updater
+    response = io.BytesIO(b"short")
+    response.headers = {"Content-Length": "100"}
+    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda *a, **kw: response)
+    with pytest.raises(ValueError, match="长度不符"):
+        updater._http_get_bytes("https://example.invalid/")

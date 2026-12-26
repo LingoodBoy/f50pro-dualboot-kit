@@ -168,6 +168,7 @@ function do_status() {
 
     let sta_enabled = !!(secs.sta && secs.sta.disabled != '1');
     let sta_net = (secs.sta && secs.sta.network) ? secs.sta.network : 'wwan';
+    if (type(sta_net) == 'array') sta_net = sta_net[0] || 'wwan';
     let link = parse_sta_link(sta_if ? sta_if.name : '');
     let wwan_st = get_iface_status(conn, sta_net);
     let wan_st = get_iface_status(conn, 'wan');
@@ -479,7 +480,7 @@ function do_connect(args) {
 
     let ch_raw = trim(sprintf('%s', args.channel || 'auto'));
     let ch_num = match(ch_raw, /^\d+$/) ? int(ch_raw) : 0;
-    let band = (args.band == '5g' || ch_num > 14) ? '5g' : '2g';
+    let band = (args.band == '5g' || (!args.band && ch_num > 14)) ? '5g' : '2g';
     let htmode = (band == '5g') ? 'VHT20' : 'HT20';
     if (ch_raw != 'auto' && !valid_channel(band, ch_num))
         return { ok: 0, error: '信道不正确：2.4G 为 1~13，5G 为 36~165 中的有效信道，不确定请填 auto' };
@@ -555,6 +556,7 @@ function do_route_mode(args) {
         return { ok: 0, error: '保存网络或防火墙配置失败，请检查可用空间' };
     let secs = find_uci_sections(c);
     let sta_net = (secs.sta && secs.sta.network) ? secs.sta.network : 'wwan';
+    if (type(sta_net) == 'array') sta_net = sta_net[0] || 'wwan';
 
     if (mode == 'cell_first') {
         c.set('network', 'wan', 'disabled', '0');

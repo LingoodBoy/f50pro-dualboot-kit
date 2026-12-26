@@ -359,31 +359,22 @@ def _ensure_verified_admin_programdata_root() -> Path | None:
     if _has_reparse_in_ancestry(root):
         return None
     try:
-        root.mkdir(parents=True, exist_ok=True)
+        root.mkdir(exist_ok=False)
+    except FileExistsError:
+        # Replacing ACLs cannot revoke existing handles. Never adopt an untrusted directory.
+        if not _verify_windows_admin_acl(root):
+            return None
     except OSError:
         return None
-    if _has_reparse_in_ancestry(root) or _is_link_or_reparse(root):
-        return None
-    # Atomically replace owner + protected DACL on `root` BEFORE creating `store` or touching any descendants.
-    if not _apply_windows_admin_root_sddl(root) or not _verify_windows_admin_acl(root):
+    else:
+        if not _apply_windows_admin_root_sddl(root):
+            return None
+    if _has_reparse_in_ancestry(root) or not _verify_windows_admin_acl(root):
         return None
     try:
-        store.mkdir(parents=True, exist_ok=True)
+        store.mkdir(exist_ok=True)
     except OSError:
         return None
-    if _has_reparse_in_subtree(root):
-        return None
-    try:
-        children = sorted(root.iterdir())
-    except OSError:
-        return None
-    for child in children:
-        if _is_link_or_reparse(child):
-            return None
-        if not _run_icacls([str(child), "/setowner", "*S-1-5-32-544", "/T", "/C", "/L"]):
-            return None
-        if not _run_icacls([str(child), "/reset", "/T", "/C", "/L"]):
-            return None
     if _has_reparse_in_subtree(root):
         return None
     if not _verify_windows_admin_acl(root) or not _verify_windows_admin_acl(store):

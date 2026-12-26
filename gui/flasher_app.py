@@ -354,9 +354,20 @@ class _WriteLock:
 
     def failure_report(self) -> dict[str, Any] | None:
         try:
-            return json.loads(self.report_path.read_text(encoding="utf-8"))
+            report = json.loads(self.report_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return None
+            report = None
+        if not isinstance(report, dict):
+            report = None
+        if self.state_path.name == "flash_state.json":
+            # The Android stage and the OpenWrt boot flag have their own journals after BROM success.
+            for name in ("android_stage_state.json", "openwrt_boot_flag_state.json"):
+                path = self.state_path.with_name(name)
+                if _unfinished_write(path):
+                    return {**(report or {}), "slot_switched": None, "device_mutated": True}
+            if report is None and _unfinished_write(self.state_path):
+                return {"slot_switched": None, "device_mutated": True}
+        return report
 
     def release(self) -> None:
         self.path.unlink(missing_ok=True)
@@ -708,33 +719,21 @@ def _apply_windows_admin_root_sddl(path: Path) -> bool:
 
 
 def _harden_admin_dir_acl(path: Path) -> bool:
-    """Atomically lock ProgramData root via SDDL before touching descendants, reset child ACLs, and verify every node."""
+    """Protect a newly created root, or verify an existing trusted tree without taking ownership."""
     if sys.platform != "win32" or not is_windows_admin():
         return True
     try:
-        icacls_exe = _windows_system_exe("icacls.exe")
-        if icacls_exe is None:
-            return False
         if _has_reparse_in_ancestry(path):
             return False
-        path.mkdir(parents=True, exist_ok=True)
-        if _has_reparse_in_ancestry(path) or _path_is_link_or_reparse(path):
-            return False
-        if not _apply_windows_admin_root_sddl(path) or not _verify_windows_admin_acl(path):
-            return False
-        if _has_reparse_in_subtree(path):
-            return False
-        for child in sorted(path.iterdir()):
-            if _path_is_link_or_reparse(child):
+        try:
+            path.mkdir(exist_ok=False)
+        except FileExistsError:
+            if not _verify_windows_admin_acl(path):
                 return False
-            for cmd in (
-                [icacls_exe, str(child), "/setowner", "*S-1-5-32-544", "/T", "/C", "/L"],
-                [icacls_exe, str(child), "/reset", "/T", "/C", "/L"],
-            ):
-                r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30.0, **_no_window_kwargs())
-                if r.returncode != 0:
-                    return False
-        if _has_reparse_in_subtree(path):
+        else:
+            if not _apply_windows_admin_root_sddl(path):
+                return False
+        if _has_reparse_in_ancestry(path) or _has_reparse_in_subtree(path):
             return False
         if not _verify_windows_admin_acl(path):
             return False

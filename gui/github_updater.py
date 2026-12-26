@@ -322,6 +322,8 @@ def _http_get_bytes(
             chunks.append(buf)
             if progress_cb:
                 progress_cb(done, total)
+        if cl_hdr and cl_hdr.isdigit() and done != total:
+            raise ValueError(f"下载长度不符，预期 {total} B，实际 {done} B")
         return b"".join(chunks)
 
 
@@ -409,7 +411,7 @@ def _validate_tar_member_path(name: str) -> tuple[str, ...]:
     return tuple(parts)
 
 
-def _safe_extract_tar_gz(archive: Path, dst_dir: Path) -> Path:
+def _safe_extract_tar_gz(archive: Path | bytes, dst_dir: Path) -> Path:
     """Safely stream-extract release source tarball: regular files & dirs ONLY, pre-bounded gzip, data filter required."""
     if dst_dir.exists():
         shutil.rmtree(dst_dir)
@@ -421,7 +423,9 @@ def _safe_extract_tar_gz(archive: Path, dst_dir: Path) -> Path:
     total_files = 0
     total_bytes = 0
 
-    gz_bytes = _read_bounded_file_bytes(archive, max_bytes=MAX_ARCHIVE_BYTES)
+    gz_bytes = archive if isinstance(archive, bytes) else _read_bounded_file_bytes(archive, max_bytes=MAX_ARCHIVE_BYTES)
+    if len(gz_bytes) > MAX_ARCHIVE_BYTES:
+        raise ValueError("Archive exceeds safety limit")
     raw_tar = _decompress_gzip_bounded(gz_bytes, max_uncompressed_bytes=MAX_EXTRACTED_BYTES)
     with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
         while (member := tf.next()) is not None:
