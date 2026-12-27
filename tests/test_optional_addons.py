@@ -1243,6 +1243,9 @@ def test_ownership_only_selected_storage_invalidates_approval(tmp_path, bundle, 
     else:
         assert old["addons_sha256"] == current["addons_sha256"]
         oa.check_approval(opts, packs, plan)
+    # Vary only the plan, so an obsolete package digest cannot mask a missing plan check.
+    opts.expected_addons_sha256 = current["addons_sha256"]
+    oa.check_approval(opts, packs, plan)
     with pytest.raises(ValueError, match="重新预览"):
         oa.check_approval(opts, packs, "8"*64)
 
@@ -1559,6 +1562,119 @@ def test_ownership_untrusted_snapshot_has_no_package_findings(tmp_path, bundle, 
     assert "private detail" not in path.read_text("utf8") and "单独选择" not in saved["notice"]
     if blocked:
         assert saved["component_review"]["package_evidence"] == "UNVERIFIED"
+
+
+@pytest.mark.parametrize("order", [OWNERSHIP_IDS, OWNERSHIP_IDS[::-1]])
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("floor", ["matching", "empty", "omitted", "older"])
+def test_ownership_vanished_pack_is_pending_again(tmp_path, bundle, monkeypatch, order, existing, floor):
+    packs = _packages(bundle, tmp_path, *order)
+    first, last = packs
+    info = _runtime(packs)
+    victim = info["items"][first.name]
+    if existing:
+        victim.update(pack=_existing(first), floor=first.pin.version)
+    calls = []
+
+    def put(ssh, p, initial):
+        calls.append(p.name)
+        info["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
+        if p is last:
+            victim["pack"] = None
+            if floor == "omitted":
+                del victim["floor"]
+            else:
+                victim["floor"] = {"matching": first.pin.version, "older": "0.9.0", "empty": ""}[floor]
+
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    path = tmp_path / "report.json"
+    with pytest.raises(RuntimeError, match="读回") as exc:
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    assert saved["status"] == "INCOMPLETE" and saved["pending"] == list(order)
+    assert not saved["imported"] and not saved["already_present"] and not saved["activation_requested"]
+    assert list(saved["package_errors"]) == [first.name] and "未找到" in saved["package_errors"][first.name]
+    assert saved["notice"] == str(exc.value) and "单独选择" not in saved["notice"]
+    assert "floor_review" not in saved and "version_conflicts" not in saved
+    assert calls == ([last.name] if existing else list(order))
+    assert victim["pack"] is None and not victim["active"]
+
+
+@pytest.mark.parametrize("current_visible", [True, False])
+@pytest.mark.parametrize("future_visible", [True, False])
+def test_ownership_vanished_multiple_preserves_unaffected_confirmations(
+        tmp_path, bundle, monkeypatch, current_visible, future_visible):
+    names = ["vpn-mesh", "task-scheduler", "storage-pro", "nas-share", "net-toolkit", "terminal-qos"]
+    packs = _packages(bundle, tmp_path, *names)
+    info = _runtime(packs)
+    items = info["items"]
+    for p in (packs[2], packs[3]):
+        items[p.name].update(pack=_existing(p), floor=p.pin.version, active=p.name == "nas-share")
+    calls = []
+
+    def put(ssh, p, initial):
+        calls.append(p.name)
+        if p is not packs[4] or current_visible:
+            items[p.name].update(pack=_existing(p), floor=p.pin.version)
+        if p is packs[4]:
+            items["vpn-mesh"]["pack"] = None
+            items["storage-pro"].update(pack=None, floor="")
+            if future_visible:
+                items["terminal-qos"].update(pack=_existing(packs[5]), floor=packs[5].pin.version)
+
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    path = tmp_path / "report.json"
+    with pytest.raises(RuntimeError, match="读回"):
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    assert saved["status"] == "INCOMPLETE"
+    assert saved["pending"] == ["vpn-mesh", "storage-pro", "net-toolkit", "terminal-qos"]
+    assert saved["already_present"] == saved["previously_active"] == ["nas-share"]
+    assert saved["imported"] == ["task-scheduler"]
+    assert set(saved["package_errors"]) == {"vpn-mesh", "storage-pro"}
+    assert calls == ["vpn-mesh", "task-scheduler", "net-toolkit"]
+
+
+@pytest.mark.parametrize("fault", ["root", "boot", "mount", "enabled", "no_mount", "no_root", "both_no_mount", "manager",
+                                   "store", "key", "items", "active", "future_present", "just_sent_absent"])
+def test_ownership_vanished_requires_trusted_same_environment(tmp_path, bundle, monkeypatch, fault):
+    packs = _packages(bundle, tmp_path, *OWNERSHIP_IDS, "task-scheduler")
+    first, current, future = packs
+    info = _runtime(packs)
+    if fault == "both_no_mount":
+        del info["mount"]
+    items = info["items"]
+    items[first.name].update(pack=_existing(first), floor=first.pin.version)
+    calls = []
+
+    def put(ssh, p, initial):
+        assert p is current
+        calls.append(p.name)
+        if fault != "just_sent_absent":
+            items[p.name].update(pack=_existing(p), floor=p.pin.version)
+        if fault == "future_present":
+            items[future.name].update(pack=_existing(future), floor=future.pin.version)
+        elif fault != "just_sent_absent":
+            items[first.name]["pack"] = None
+            if fault.startswith("no_"):
+                del info[fault[3:]]
+            elif fault == "active":
+                items[current.name]["active"] = True
+            elif fault != "both_no_mount":
+                info[fault] = "0"*64
+
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    path = tmp_path / "report.json"
+    with pytest.raises(RuntimeError):
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    assert saved["status"] == "INCOMPLETE" and not saved["imported"]
+    assert saved["pending"] == [current.name, future.name] and saved["already_present"] == [first.name]
+    assert "未找到" not in saved["notice"] and "package_errors" not in saved
+    assert calls == [current.name]
 
 
 def test_ownership_readback_revokes_disputed_pack(tmp_path, bundle, monkeypatch):

@@ -6,7 +6,8 @@
 
 | 编号 | 原因与整改 | 复核边界 |
 | --- | --- | --- |
-| KIT-ADDON-09 | 按③ `b58da90` 和交接 `eeb3e67` 仅更新 `storage-pro` 至 `1.0.4-hardened`，涉及 NFS 未决操作和文件替换归属。`vpn-mesh` 保持 `1.0.3-hardened`，其余 14 项不变。 | `tests/test_optional_addons.py -k ownership`。逐包核对版本、历史替代、选择摘要、双向续跑及 KIT-ADDON-06 至 08 的混合错误。见[当前候选边界](optional-addons.md#storage-pro-与-vpn-mesh-的本地候选)。待②复核，未实机。 |
+| KIT-ADDON-10 | ②在 `1b69a56` 和 `11ee37a` 复现，`2f0f69c` 仍有 8 组失效确认。现对相同环境下的可信读回撤销消失包的确认，按原选择顺序列回待核，保留有效确认，不自动重传。 | `tests/test_optional_addons.py -k ownership_vanished`。覆盖已存和本轮导入、多个包消失、下限保留或缺失、环境和信任条件变化。见[读回与续跑](optional-addons.md#商店版本下限与续跑)。待②复核。 |
+| KIT-ADDON-09 | 按③ `b58da90` 和交接 `eeb3e67` 仅更新 `storage-pro` 至 `1.0.4-hardened`，涉及 NFS 未决操作和文件替换归属。`vpn-mesh` 保持 `1.0.3-hardened`，其余 14 项不变。 | `tests/test_optional_addons.py -k ownership`。逐包核对版本、历史替代、选择摘要、双向续跑及 KIT-ADDON-06 至 08 的混合错误。见[当前候选边界](optional-addons.md#storage-pro-与-vpn-mesh-的本地候选)。②已通过 `11ee37a` 选包更新的离线复核，未实机。 |
 | KIT-ADDON-08 | ②追加复现前置包自身版本或内容不符时漏报缺下限，待装包自身下限过高时漏报依赖。现先核实安装状态，分别记录 `bluetooth` 缺下限、`bt-pan` 和 `bt-extras` 受阻及各包错误。保留版本冲突和组件拦截，不建议另选批次。 | `tests/test_optional_addons.py -k "floor_dependency_facts or ownership_intersection_dependency"`。覆盖预检、读回、续跑、启用状态、受信及未受信管理器、依赖顺序和无效记录。见[核对指引](optional-addons.md#已存包缺版本下限时怎么处理)。待②复核。 |
 | KIT-ADDON-07 | ②复现同次读回中，另一包的下限或内容错误提前中止检查，丢失已存包的版本冲突和待核状态。现汇总同次证据，撤销失效确认，分列 `version_conflicts` 和 `package_errors`。 | `tests/test_optional_addons.py -k ownership_intersection`。覆盖选择顺序、已存及刚导入、组件拦截、续跑，保留 KIT-ADDON-06 的同包诊断。公钥或商店记录整体不可信时不作包级推断。 |
 | KIT-ADDON-06 | ②在 `7a80034` 复现，`639f7f5` 仍漏报。异版分支提前跳过同包的缺下限检查。现在预检和逐包读回同时记录 `storage-pro` 或 `vpn-mesh` 的两项问题，冲突优先，整批停止。 | `tests/test_optional_addons.py -k same_package`。覆盖下限空串和缺字段、启用与未启用、撤销确认和续跑。无分批建议，不改候选包、签名或受信条件。见[只读核对](optional-addons.md#storage-pro-与-vpn-mesh-的本地候选)。 |

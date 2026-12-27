@@ -872,7 +872,21 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
             write_json(report_path, report)
             raise refusal from None
         try:
-            return _check_items(snapshot, packages, readback=readback)
+            absent = _check_items(snapshot, packages, readback=readback)
+            if readback:
+                active = [p.name for p in packages if snapshot["items"][p.name]["active"]]
+                if active != report["previously_active"]:
+                    raise RuntimeError("扩展启用状态在读回时有变，停止后续导入")
+                # Only revoke earlier confirmations. The current transfer and
+                # later selections stay pending until the whole readback agrees.
+                confirmed = set(report["already_present"]) | set(report["imported"])
+                vanished = {p.name: "本次读回未找到此前已确认的包，整批停止，请只读核对商店记录"
+                            for p in absent if p.name in confirmed}
+                # The probe validates the mount token. Without this evidence
+                # the pending mismatch must stop without attributing a loss.
+                if vanished and snapshot.get("mount"):
+                    raise _PackageReviewRequired([], [], vanished, absent, snapshot, readback=True)
+            return absent
         except _PackageReviewRequired as error:
             _record_package_review(report, packages, error)
             report["notice"] = str(error)
@@ -895,10 +909,9 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
     for i, p in enumerate(pending):
         _transfer(ssh, p, initial)
         current = _probe(ssh, packages, False)
-        if (any(initial[k] != current[k] for k in ("root", "boot", "enabled"))
+        if (any(not initial.get(k) or current.get(k) != initial[k] for k in ("root", "boot", "enabled"))
                 or current.get("mount") != initial.get("mount")
-                or checked_items(current, readback=True) != pending[i + 1:]
-                or current["items"][p.name]["active"] is not False):
+                or checked_items(current, readback=True) != pending[i + 1:]):
             raise RuntimeError(f"{p.name} 读回、启用状态或设备环境有变，停止后续导入")
         report["imported"].append(p.name)
         report["pending"].pop(0)
