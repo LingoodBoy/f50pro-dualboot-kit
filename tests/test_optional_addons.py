@@ -1782,9 +1782,21 @@ def test_ownership_untrusted_snapshot_has_no_package_findings(tmp_path, bundle, 
         assert saved["component_review"]["package_evidence"] == "UNVERIFIED"
 
 
+def _stopped_readback(tmp_path, monkeypatch, packs, info, put):
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    path = tmp_path / "report.json"
+    with pytest.raises(RuntimeError) as exc:
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    assert saved["status"] == "INCOMPLETE" and not saved["activation_requested"]
+    assert not saved.get("floor_review", {}).get("new_batch_candidates")
+    return saved, str(exc.value)
+
+
 @pytest.mark.parametrize("order", [OWNERSHIP_IDS, OWNERSHIP_IDS[::-1]])
 @pytest.mark.parametrize("existing", [True, False])
-@pytest.mark.parametrize("floor", ["matching", "empty", "omitted", "older"])
+@pytest.mark.parametrize("floor", ["matching", "empty", "omitted", "older", "high", "malformed"])
 def test_ownership_vanished_pack_is_pending_again(tmp_path, bundle, monkeypatch, order, existing, floor):
     packs = _packages(bundle, tmp_path, *order)
     first, last = packs
@@ -1802,18 +1814,15 @@ def test_ownership_vanished_pack_is_pending_again(tmp_path, bundle, monkeypatch,
             if floor == "omitted":
                 del victim["floor"]
             else:
-                victim["floor"] = {"matching": first.pin.version, "older": "0.9.0", "empty": ""}[floor]
+                victim["floor"] = {"matching": first.pin.version, "older": "0.9.0", "empty": "",
+                                   "high": "9.0.0", "malformed": ["private detail"]}[floor]
 
-    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
-    monkeypatch.setattr(oa, "_transfer", put)
-    path = tmp_path / "report.json"
-    with pytest.raises(RuntimeError, match="读回") as exc:
-        oa.install(None, packs, path, PROFILE, "1"*64, "a")
-    saved = json.loads(path.read_bytes())
-    assert saved["status"] == "INCOMPLETE" and saved["pending"] == list(order)
+    saved, message = _stopped_readback(tmp_path, monkeypatch, packs, info, put)
+    assert saved["pending"] == list(order) and "读回" in message
     assert not saved["imported"] and not saved["already_present"] and not saved["activation_requested"]
     assert list(saved["package_errors"]) == [first.name] and "未找到" in saved["package_errors"][first.name]
-    assert saved["notice"] == str(exc.value) and "单独选择" not in saved["notice"]
+    assert saved["notice"] == message and "单独选择" not in message and "private detail" not in str(saved)
+    assert ("版本下限" in saved["package_errors"][first.name]) == (floor in ("high", "malformed"))
     assert "floor_review" not in saved and "version_conflicts" not in saved
     assert calls == ([last.name] if existing else list(order))
     assert victim["pack"] is None and not victim["active"]
@@ -1841,13 +1850,8 @@ def test_ownership_vanished_multiple_preserves_unaffected_confirmations(
             if future_visible:
                 items["terminal-qos"].update(pack=_existing(packs[5]), floor=packs[5].pin.version)
 
-    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
-    monkeypatch.setattr(oa, "_transfer", put)
-    path = tmp_path / "report.json"
-    with pytest.raises(RuntimeError, match="读回"):
-        oa.install(None, packs, path, PROFILE, "1"*64, "a")
-    saved = json.loads(path.read_bytes())
-    assert saved["status"] == "INCOMPLETE"
+    saved, message = _stopped_readback(tmp_path, monkeypatch, packs, info, put)
+    assert "读回" in message
     assert saved["pending"] == ["vpn-mesh", "storage-pro", "net-toolkit", "terminal-qos"]
     assert saved["already_present"] == saved["previously_active"] == ["nas-share"]
     assert saved["imported"] == ["task-scheduler"]
@@ -1883,16 +1887,84 @@ def test_ownership_vanished_requires_trusted_same_environment(tmp_path, bundle, 
             elif fault != "both_no_mount":
                 info[fault] = "0"*64
 
-    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
-    monkeypatch.setattr(oa, "_transfer", put)
-    path = tmp_path / "report.json"
-    with pytest.raises(RuntimeError):
-        oa.install(None, packs, path, PROFILE, "1"*64, "a")
-    saved = json.loads(path.read_bytes())
-    assert saved["status"] == "INCOMPLETE" and not saved["imported"]
+    saved, _ = _stopped_readback(tmp_path, monkeypatch, packs, info, put)
+    assert not saved["imported"]
     assert saved["pending"] == [current.name, future.name] and saved["already_present"] == [first.name]
     assert "未找到" not in saved["notice"] and "package_errors" not in saved
     assert calls == [current.name]
+
+
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("environment", ["same", "manager", "store", "trusted_store", "no_mount", "bad_mount",
+                                         "active", "invalid_active"])
+@pytest.mark.parametrize("fault", ["missing", "payload", "conflict", "future_floor", "combined"])
+def test_ownership_vanished_mixed_readback(tmp_path, monkeypatch, existing, environment, fault):
+    from gui.diagnostics import diagnose_failure
+
+    names = ["nas-share", "storage-pro", "vpn-mesh", "net-toolkit", "task-scheduler"]
+    keep, lost, other, sent, future = names
+    packs = [oa.Package(n, oa.CATALOG[n], INERT, dict(files=[], requires_paths=[], requires_addons=[]),
+                        len(INERT)) for n in names]
+    info = _runtime(packs)
+    items = info["items"]
+    items[keep].update(active=True, pack=_existing(packs[0]), floor=packs[0].pin.version)
+    # The second package has its own prior confirmation, independent of the loss.
+    first, second = (1, 2) if existing else (2, 1)
+    items[names[first]].update(pack=_existing(packs[first]), floor=packs[first].pin.version)
+    if environment == "no_mount":
+        del info["mount"]
+    if environment == "bad_mount":
+        info["mount"] = "invalid"
+    calls = []
+
+    def put(ssh, p, initial):
+        calls.append(p.name)
+        items[p.name].update(pack=_existing(p), floor=p.pin.version)
+        if p.name != sent:
+            return
+        items[lost]["pack"] = None
+        if environment in ("manager", "store"):
+            info[environment] = "0"*64
+        elif environment == "trusted_store":
+            info["store"] = next(d for d in oa.STORE_LIMITS if d != initial["store"])
+        elif environment == "active":
+            items[keep]["active"] = False
+        elif environment == "invalid_active":
+            items[sent]["active"] = 0
+        if fault in ("missing", "combined"):
+            items[other]["floor"] = ""
+        if fault in ("conflict", "combined"):
+            items[other]["pack"]["version"] = "1.0.1-hardened"
+        if fault == "payload":
+            items[other]["pack"]["payload"] = "0"*64
+        if fault in ("future_floor", "combined"):
+            items[future]["floor"] = "9.0.0"
+
+    saved, message = _stopped_readback(tmp_path, monkeypatch, packs, info, put)
+    assert calls == [names[second], sent] and saved["previously_active"] == [keep]
+    assert saved["notice"] == message and "单独选择" not in message
+    revoked = {lost} if environment == "same" else set()
+    if fault != "future_floor":
+        revoked.add(other)
+    assert saved["pending"] == [n for n in names if n in revoked or n in (sent, future)]
+    assert saved["already_present"] == [n for n in (keep, names[first]) if n not in revoked]
+    assert saved["imported"] == ([] if names[second] in revoked else [names[second]])
+    errors = saved.get("package_errors", {})
+    assert ("未找到" in errors.get(lost, "")) == (environment == "same")
+    assert (lost in errors) == (environment == "same")
+    assert ("内容" in errors.get(other, "")) == (fault == "payload")
+    assert (future in errors) == (fault in ("future_floor", "combined"))
+    assert (sent in errors) == (environment == "invalid_active")
+    assert saved.get("version_conflicts", []) == ([other] if fault in ("conflict", "combined") else [])
+    assert saved.get("floor_review", {}).get("missing_floor", []) == ([other] if fault in ("missing", "combined") else [])
+    if environment in ("manager", "store", "trusted_store"):
+        code = "ADDON_MANAGER_BLOCKED" if environment == "manager" else "ADDON_STORE_BLOCKED"
+        assert saved["component_review"]["code"] == code
+    elif fault in ("conflict", "combined"):
+        code = "ADDON_VERSION_CONFLICT"
+    else:
+        code = "ADDON_PACKAGE_ERROR" if errors else "ADDON_FLOOR_MISSING"
+    assert diagnose_failure(message)["code"] == code
 
 
 def test_ownership_readback_revokes_disputed_pack(tmp_path, bundle, monkeypatch):

@@ -659,6 +659,10 @@ class _ProbeRefused(RuntimeError):
     """Local diagnostics only. Never persist remote stdout or stderr."""
 
 
+def _valid_mount_token(token: object) -> bool:
+    return isinstance(token, str) and re.fullmatch("[0-9a-f]{64}", token) is not None
+
+
 def _probe(ssh, packages: list[Package], full: bool, slot: str = "") -> dict:
     params = json.dumps(dict(names=[p.name for p in packages], full=full,
                              stage3=any(p.name in STAGE3 for p in packages), slot=slot,
@@ -676,7 +680,7 @@ def _probe(ssh, packages: list[Package], full: bool, slot: str = "") -> dict:
     except ValueError:
         raise _ProbeRefused("ADDON_PROBE_FAILED 商店探测结果不完整，请只读核查") from None
     token = result.get("mount") if isinstance(result, dict) else None
-    if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{64}", token):
+    if not _valid_mount_token(token):
         raise _ProbeRefused("ADDON_PROBE_FAILED 缺少有效的商店挂载证据")
     return result
 
@@ -722,7 +726,9 @@ class _PackageReviewRequired(RuntimeError):
                  absent: list[Package], info: dict, readback: bool):
         self.conflicts = conflicts
         self.errors = errors
-        self.unconfirmed = set(missing + conflicts) | set(errors) | {p.name for p in absent}
+        # An absent item alone cannot invalidate a previous confirmation.
+        # A trusted disappearance is recorded as a package error below.
+        self.unconfirmed = set(missing + conflicts) | set(errors)
         candidates, blocked = [], []
         for p in absent:
             if missing and any(dep in missing for dep in p.manifest["requires_addons"]):
@@ -765,7 +771,8 @@ def _valid_pack_record(record: object) -> bool:
                     for values in (record.get("requires"), record.get("paths"))))
 
 
-def _check_items(info: dict, packages: list[Package], *, readback: bool = False) -> list[Package]:
+def _check_items(info: dict, packages: list[Package], *, readback: bool = False,
+                 confirmed: set[str] | None = None) -> list[Package]:
     if info.get("key") != hashlib.sha256(_publisher()).hexdigest():
         raise RuntimeError("商店公钥与受信发布者不符")
     if not isinstance(info.get("items"), dict):
@@ -802,10 +809,14 @@ def _check_items(info: dict, packages: list[Package], *, readback: bool = False)
         floor = state.get("floor", "")
         if not isinstance(floor, str):
             errors[p.name] = "版本下限读回类型异常，请只读核对商店记录"
-            continue
-        if current is None:
-            if floor and floor != p.pin.version and not _older_floor(floor, p.pin.version):
-                errors[p.name] = "版本下限无效或不允许本次导入，拒绝降级"
+        elif current is None and floor and floor != p.pin.version and not _older_floor(floor, p.pin.version):
+            errors[p.name] = "版本下限无效或不允许本次导入，拒绝降级"
+        if current is None and readback and confirmed and p.name in confirmed:
+            reason = "本次读回未找到此前已确认的包，整批停止，请只读核对商店记录"
+            if p.name in errors:
+                reason += "。" + errors[p.name]
+            errors[p.name] = reason
+        if current is None or p.name in errors:
             continue
         # The store switches the pack before persisting addon_floors. A
         # different installed version or payload can also lack that record.
@@ -938,21 +949,23 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
             refusal = _component_refusal(error, snapshot, packages, report, readback)
             write_json(report_path, report)
             raise refusal from None
-        try:
-            absent = _check_items(snapshot, packages, readback=readback)
-            if readback:
-                active = [p.name for p in packages if snapshot["items"][p.name]["active"]]
-                if active != report["previously_active"]:
-                    raise RuntimeError("扩展启用状态在读回时有变，停止后续导入")
-                # Only revoke earlier confirmations. The current transfer and
-                # later selections stay pending until the whole readback agrees.
+        # The caller has checked root, boot, enabled digest and mount identity.
+        # Compare individual flags too, before allowing absence to imply loss.
+        # Component refusals never receive this set of prior confirmations.
+        confirmed = set()
+        if readback:
+            items = snapshot.get("items")
+            same_active = isinstance(items, dict) and all(
+                isinstance(items.get(p.name), dict)
+                and items[p.name].get("active") is (p.name in report["previously_active"])
+                for p in packages
+            )
+            if same_active and _valid_mount_token(snapshot.get("mount")):
                 confirmed = set(report["already_present"]) | set(report["imported"])
-                vanished = {p.name: "本次读回未找到此前已确认的包，整批停止，请只读核对商店记录"
-                            for p in absent if p.name in confirmed}
-                # The probe validates the mount token. Without this evidence
-                # the pending mismatch must stop without attributing a loss.
-                if vanished and snapshot.get("mount"):
-                    raise _PackageReviewRequired([], [], vanished, absent, snapshot, readback=True)
+        try:
+            absent = _check_items(snapshot, packages, readback=readback, confirmed=confirmed)
+            if readback and not same_active:
+                raise RuntimeError("扩展启用状态在读回时有变，停止后续导入")
             return absent
         except _PackageReviewRequired as error:
             _record_package_review(report, packages, error)
