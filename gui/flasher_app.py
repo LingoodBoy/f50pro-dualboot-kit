@@ -1014,7 +1014,7 @@ def _addon_approval(cfg: dict, parsed: dict) -> dict:
     note = "仅导入商店，不启用或注册菜单。运行时兼容性待核验。\n" + "、".join(expected) + "\n"
     for row in rows:
         if row.get("requirements"):
-            note += f"{row['id']} {row['requirements']}\n"
+            note += f"{row['id']} {row['version']} {row['requirements']}\n"
         if not row["legacy_store_supported"]:
             note += f"{row['id']} 超过旧商店解包上限\n"
     if any(row["stage"] == 3 for row in rows):

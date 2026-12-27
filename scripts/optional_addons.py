@@ -26,16 +26,17 @@ from common import PROFILES, has_link_or_reparse_in_ancestry, sha256_file, write
 MIB = 1 << 20
 KERNEL = "6.12.94-u30pro-p1"
 STAGE3 = ("dae-proxy", "vpn-mesh", "bt-extras", "usb-peripherals", "storage-pro", "hw-lab")
+OWNERSHIP_CHECKS = {"storage-pro": "nfs_exports_owned", "vpn-mesh": "plugin_link_owned"}
 BT = ("bt-extras", "bt-pan")
 OLD_BASE_IMAGE = "e16a720662e551192317d35edcf85889c086a20a64436b92e42d1f171b1bf846"
 KERNEL_ARCHIVE = "f50pro-kernel-6.12.94-u30pro-p1-btf-bt-independent.tar.gz"
 KERNEL_SHA = "5aa9d36ee4a498c0a78bb82352c9e5d2aca3433154fb4d9bcd462920f4e2759a"
 REQUIREMENTS = {
     "dae-proxy": "需匹配 BTF，实际 bpffs 挂载和 tc 分流未验收",
-    "vpn-mesh": "IPsec、Mesh、SCTP 及外部 bat0 归属未验收",
+    "vpn-mesh": "仅离线候选，IPsec 插件链接需核对归属。勿覆盖、停用或回退旧包。Mesh、SCTP 和外部 bat0 未验收",
     "bt-extras": "需 BlueZ、适配器和供电。仅 GATT 客户端，未提供配网服务或实际输入处理",
     "usb-peripherals": "需 Host 模式与外部供电。无输入处理，串口、打印和备用网络未验收",
-    "storage-pro": "文件系统、挂载、加密及共享服务需独立验收",
+    "storage-pro": "仅离线候选，NFS 导出文件需核对归属。暂停实机启用、停用、升级及回退，挂载和加密未验收",
     "hw-lab": "需 USB 控制器。未提供完整 ADB/MTP、A2DP 或硬件加速证明",
     "bluetooth": "需 BlueZ、D-Bus 和适配器。256 模块缺少板载射频驱动",
     "bt-pan": "需要蓝牙适配器与已配对的 PAN 对端",
@@ -56,8 +57,8 @@ class Pin(NamedTuple):
     sha256: str
 
 
-# Pinned subset of the modular docs/optional-addons.json (SHA-256
-# 4988d15b495f7daa9dd728ef8f91fe5926bd7c8f6f41763d48b834b18d8778e7).
+# Pinned subset of modular docs/optional-addons.json at 06ed0b0.
+CATALOG_SHA256 = "cdb8b0cdd516a1f8830dd036ef4af5eeacb43c1f83d40578931d1a41b42facb3"
 # Do not select a historical package if a current candidate is missing.
 CATALOG = {
     "task-scheduler": Pin("1.0.0-hardened", 21140, "8b4e0c4a19cf6f78e44be83bfb3ec3c718c7bf6245667a4ae6fe8b5111a8f451"),
@@ -70,10 +71,10 @@ CATALOG = {
     "frpc": Pin("1.0.0-hardened", 5701393, "1db2a7f2b976db74c9602a4d25117fa86ae44526899a278947e07d70211fd839"),
     "cloudflared": Pin("1.0.0-hardened", 9207820, "a3b3a2abd2ca5a6e5757653b8e9f58d261b7cea14a570f41676c085a7ffa04ae"),
     "dae-proxy": Pin("1.0.1-hardened", 12378803, "e9010bd8a42c1b4552320c752ca069b72372d526fcab5dc79954c0a0e30f876c"),
-    "vpn-mesh": Pin("1.0.1-hardened", 1091746, "cba6813e6abb98899d6bc07f839d95bd4e00633637398d87dbaa9c64b104cfb9"),
+    "vpn-mesh": Pin("1.0.2-hardened", 1092546, "52ed454439580f024586ddc2f5a0fb885c77769e3c270a0df53ff362118992f4"),
     "bt-extras": Pin("1.0.2-hardened", 16275, "862332706ddea7f1571f526e6fc8d567ca69af44f46eb5727913c38c8bc329ac"),
     "usb-peripherals": Pin("1.0.2-hardened", 668099, "f99abe9d19052b3c0e9ae0d0545c021f22ee1bdd28333d120604fb9b39073464"),
-    "storage-pro": Pin("1.0.1-hardened", 4095179, "93a5493536faeaa0af3e80ec8a8a5d19a736b85a3f36b32b64c527ae7dc6572f"),
+    "storage-pro": Pin("1.0.2-hardened", 4097043, "58371864548eb139ac787a8f0d421bd059ee7e5eae6807f78384974f1ea2f56e"),
     "hw-lab": Pin("1.0.1-hardened", 542216, "2623d9ceea7a78a12da50fc149c09a46b8d373909498908be56e57699db3ab50"),
     "bluetooth": Pin("1.0.2-hardened", 2665303, "9cb65a42ca3b97fbf4e3dd430a752d49078d300431cecdfa8ed8359225004bcc"),
 }
@@ -218,7 +219,7 @@ def check_archives(root: Path, names: list[str]) -> dict:
         pin = CATALOG[name]
         _signed_archive(root, name, pin)
         packages.append(dict(id=name, **pin._asdict()))
-    return dict(status="ARCHIVES_VERIFIED_ONLY", packages=packages, payload_checked=False,
+    return dict(status="ARCHIVES_VERIFIED_ONLY", catalog_sha256=CATALOG_SHA256, packages=packages, payload_checked=False,
                 inner_signature_checked=False, device_checked=False, install_approved=False,
                 notice="仅核对固定版本、长度、归档摘要和外签。未解包、未验证内签或载荷、未连接设备。")
 
@@ -295,8 +296,12 @@ def preview(packages: list[Package], profile: str, plan_sha: str = "") -> dict:
                     requires_modules=[268] if p.name in STAGE3 else
                     [256, 268] if p.name in (*BT, "bluetooth") else [248, 256, 268],
                     legacy_store_supported=p.unpacked <= 20 * MIB) for p in packages]
+    for entry in entries:
+        if entry["id"] in OWNERSHIP_CHECKS:
+            # A feature prerequisite, never evidence of current ownership.
+            entry["ownership_check"] = OWNERSHIP_CHECKS[entry["id"]]
     binding = json.dumps([profile, plan_sha, entries], sort_keys=True, separators=(",", ":")).encode()
-    return dict(packages=entries, addons_sha256=hashlib.sha256(binding).hexdigest(),
+    return dict(packages=entries, catalog_sha256=CATALOG_SHA256, addons_sha256=hashlib.sha256(binding).hexdigest(),
                 install_only=True, activation_requested=False, runtime_verified=False, network_downloads=[],
                 notice="仅导入商店，不注册界面或启动服务。硬件和驱动未验收，旧商店解包上限 20 MiB。"
                        "已存包缺版本下限会停止整批，请将未安装的新包单独选择并重新预览。")
@@ -662,12 +667,13 @@ def _older_floor(floor: str, version: str) -> bool:
     return old is not None and target is not None and old[:3] < target[:3]
 
 
-class _MissingAddonFloors(RuntimeError):
-    """An existing pack without a floor is ambiguous, even when active."""
+class _PackageReviewRequired(RuntimeError):
+    """Keep both ownership conflicts and independent missing-floor evidence."""
 
-    def __init__(self, missing: list[str], pending: list[Package], info: dict, readback: bool):
+    def __init__(self, missing: list[str], conflicts: list[str], pending: list[Package], info: dict, readback: bool):
+        self.conflicts = conflicts
         candidates, blocked = [], []
-        if not readback:
+        if not readback and not conflicts:
             for p in pending:
                 if any(dep in missing for dep in p.manifest["requires_addons"]):
                     blocked.append(p.name)
@@ -676,6 +682,13 @@ class _MissingAddonFloors(RuntimeError):
         self.review = dict(phase="readback" if readback else "preflight", missing_floor=missing,
                            active_without_floor=[name for name in missing if info["items"][name]["active"]],
                            new_batch_candidates=candidates, blocked_by_dependency=blocked)
+        if conflicts:
+            message = ("ADDON_VERSION_CONFLICT 已存包与候选版本不同，整批停止，不会覆盖 " + "、".join(conflicts)
+                       + "。保留现状，只读核对路径归属，勿启用、停用或回退旧包。")
+            if missing:
+                message += "另有已存包缺版本下限，涉及 " + "、".join(missing) + "。"
+            super().__init__(message)
+            return
         reason = ("本轮读回时缺少版本下限，已停止后续导入。" if readback else
                   "预检发现已存包缺少版本下限，可能是历史包或中断导入，整批未开始。")
         message = ("ADDON_FLOOR_MISSING " + reason + "受影响的包有 " + "、".join(missing)
@@ -693,6 +706,7 @@ def _check_items(info: dict, packages: list[Package], *, readback: bool = False)
         raise RuntimeError("商店公钥与受信发布者不符")
     pending = []
     missing = []
+    conflicts = []
     for p in packages:
         state = info["items"][p.name]
         if not isinstance(state, dict) or not isinstance(state.get("active"), bool) or "pack" not in state:
@@ -706,6 +720,10 @@ def _check_items(info: dict, packages: list[Package], *, readback: bool = False)
                 raise RuntimeError(f"{p.name} 版本下限无效或不允许本次导入，拒绝降级")
             pending.append(p)
             continue
+        if (p.name in OWNERSHIP_CHECKS and isinstance(current, dict)
+                and isinstance(current.get("version"), str) and current["version"] != p.pin.version):
+            conflicts.append(p.name)
+            continue
         if (not isinstance(current, dict) or current.get("version") != p.pin.version
                 or current.get("payload") != _payload_digest(p.manifest["files"])
                 or current.get("requires") != p.manifest["requires_addons"]
@@ -717,18 +735,23 @@ def _check_items(info: dict, packages: list[Package], *, readback: bool = False)
             missing.append(p.name)
         elif floor != p.pin.version:
             raise RuntimeError(f"{p.name} 版本下限与已存包不符，导入未确认。请只读核对商店记录")
-    if missing:
-        raise _MissingAddonFloors(missing, pending, info, readback)
+    if missing or conflicts:
+        raise _PackageReviewRequired(missing, conflicts, pending, info, readback)
     return pending
 
 
-def _record_floors(report: dict, packages: list[Package], review: dict) -> None:
-    # A previously verified pack may lose its floor during this batch.
-    report["floor_review"] = review
-    missing = review["missing_floor"]
+def _record_package_review(report: dict, packages: list[Package], error: _PackageReviewRequired) -> None:
+    if error.conflicts:
+        report["version_conflicts"] = error.conflicts
+    if error.review["missing_floor"]:
+        report["floor_review"] = dict(error.review)
+        if "component_review" in report:
+            report["floor_review"]["new_batch_candidates"] = []
+    # Revoke prior confirmation if any later readback contradicts it.
+    disputed = set(error.conflicts + error.review["missing_floor"])
     for key in ("imported", "already_present"):
-        report[key] = [name for name in report[key] if name not in missing]
-    report["pending"] = [p.name for p in packages if p.name in report["pending"] or p.name in missing]
+        report[key] = [name for name in report[key] if name not in disputed]
+    report["pending"] = [p.name for p in packages if p.name in report["pending"] or p.name in disputed]
 
 
 def _component_refusal(error: _ComponentRefusal, snapshot: dict, packages: list[Package],
@@ -738,11 +761,15 @@ def _component_refusal(error: _ComponentRefusal, snapshot: dict, packages: list[
     review = dict(error.review, phase="readback" if readback else "preflight")
     report.update(component_review=review, runtime_verified=False)
     try:
-        absent = _check_items(snapshot, packages)
-    except _MissingAddonFloors as floors:
-        _record_floors(report, packages, dict(floors.review, new_batch_candidates=[]))
-        review["package_evidence"] = "MISSING_FLOOR"
-        review["notice"] += "另有已存包缺版本下限，涉及 " + "、".join(floors.review["missing_floor"]) + "。"
+        absent = _check_items(snapshot, packages, readback=readback)
+    except _PackageReviewRequired as problem:
+        _record_package_review(report, packages, problem)
+        if problem.conflicts:
+            review["package_evidence"] = "VERSION_CONFLICT"
+            review["notice"] += str(problem)
+        else:
+            review["package_evidence"] = "MISSING_FLOOR"
+            review["notice"] += "另有已存包缺版本下限，涉及 " + "、".join(problem.review["missing_floor"]) + "。"
     except (RuntimeError, ValueError, KeyError, TypeError):
         review["package_evidence"] = "UNVERIFIED"
         review["notice"] += "包级证据也未通过，请另核对公钥、包清单、启用回执和版本下限。"
@@ -810,8 +837,8 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
             raise refusal from None
         try:
             return _check_items(snapshot, packages, readback=readback)
-        except _MissingAddonFloors as error:
-            _record_floors(report, packages, error.review)
+        except _PackageReviewRequired as error:
+            _record_package_review(report, packages, error)
             report["notice"] = str(error)
             write_json(report_path, report)
             raise

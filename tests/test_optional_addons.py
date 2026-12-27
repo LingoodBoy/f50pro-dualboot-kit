@@ -1031,3 +1031,190 @@ def test_component_probe_keeps_regular_file_and_executable_checks(fault):
     if fault in ("missing", "link", "no_exec"):
         target.read_bytes.assert_not_called()
     assert env["component"](target) == (digest if fault in ("normal", "no_exec") else None)
+
+
+OWNERSHIP_IDS = ("storage-pro", "vpn-mesh")
+OWNERSHIP_VERSION = "1.0.2-hardened"
+
+
+def test_ownership_catalog_and_empty_plan(monkeypatch, capsys):
+    monkeypatch.setattr(oa, "_archive", lambda *a: pytest.fail("archive read without selection"))
+    assert kit.main(["addons"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert not data["packages"] and not data["activation_requested"]
+    assert data["catalog_sha256"] == "cdb8b0cdd516a1f8830dd036ef4af5eeacb43c1f83d40578931d1a41b42facb3"
+    assert len(data["catalog"]) == 16
+    assert data["catalog"]["storage-pro"] == dict(version=OWNERSHIP_VERSION, size=4097043,
+        sha256="58371864548eb139ac787a8f0d421bd059ee7e5eae6807f78384974f1ea2f56e")
+    assert data["catalog"]["vpn-mesh"] == dict(version=OWNERSHIP_VERSION, size=1092546,
+        sha256="52ed454439580f024586ddc2f5a0fb885c77769e3c270a0df53ff362118992f4")
+
+
+@pytest.mark.parametrize("selection", [("storage-pro",), ("vpn-mesh",), OWNERSHIP_IDS,
+                                       ("vpn-mesh", "storage-pro", "vpn-mesh")])
+def test_ownership_preview_cli_gui_and_prior_approval(selection, tmp_path, bundle, monkeypatch, capsys):
+    from gui.flasher_app import _addon_approval, _addon_args
+
+    unique = list(dict.fromkeys(selection))
+    for name in unique:
+        bundle(name)
+    kernel = Mock()
+    monkeypatch.setattr(oa, "verify_kernel_reference", kernel)
+    monkeypatch.setattr(oa, "_probe", lambda *a: pytest.fail("device probe during preview"))
+    args = ["addons", "--profile", PROFILE, "--addon-dir", str(tmp_path)]
+    for name in selection:
+        args.extend(["--addon", name])
+    assert kit.main(args) == 0
+    data = json.loads(capsys.readouterr().out)
+    kernel.assert_called_once_with(tmp_path)
+    assert [p["id"] for p in data["packages"]] == unique
+    assert data["install_only"] and not data["activation_requested"] and not data["runtime_verified"]
+    cfg = dict(profile=PROFILE, addons=unique, addon_dir=str(tmp_path))
+    approval = _addon_approval(cfg, {"optional_addons": data})
+    assert _addon_args(cfg, approval)[-1] == data["addons_sha256"]
+    assert OWNERSHIP_VERSION in approval["addon_note"] and "归属" in approval["addon_note"]
+    for row in data["packages"]:
+        expected = "nfs_exports_owned" if row["id"] == "storage-pro" else "plugin_link_owned"
+        assert row["ownership_check"] == expected and row["version"] == OWNERSHIP_VERSION
+        assert row["requires_modules"] == [268] and row["requires_paths"] == ["/usr/bin/python3"]
+        assert row["requires"] == [] and row["legacy_store_supported"] is True
+    packs = [oa.load_package(tmp_path, name) for name in unique]
+    historical = [p._replace(pin=oa.Pin("1.0.1-hardened", 19, "a"*64)) for p in packs]
+    old = oa.preview(historical, PROFILE)["addons_sha256"]
+    opts = kit.build_parser().parse_args([*args, "--expected-addons-sha256", old])
+    with pytest.raises(ValueError, match="重新预览"):
+        oa.check_approval(opts, packs, "")
+
+
+@pytest.mark.parametrize("name", OWNERSHIP_IDS)
+@pytest.mark.parametrize("fault", ["missing", "old_only", "no_sig", "no_sha", "truncated", "replaced",
+                                   "outer", "inner", "version", "dependency", "payload"])
+def test_ownership_incomplete_or_substituted_archive(tmp_path, bundle, name, fault):
+    if fault == "old_only":
+        old = f"{name}-1.0.1-hardened"
+        (tmp_path / old).mkdir()
+        (tmp_path / old / f"f50pro-addon-{old}.tar.gz").write_bytes(INERT)
+    elif fault != "missing":
+        archive = bundle(name, fault=fault)
+        if fault in ("no_sig", "no_sha"):
+            Path(str(archive) + (".sig" if fault == "no_sig" else ".sha256")).unlink()
+        if fault in ("truncated", "replaced"):
+            data = archive.read_bytes()
+            body = data[:-1] if fault == "truncated" else data[:-1] + bytes([data[-1] ^ 1])
+            archive.write_bytes(body)
+            Path(str(archive) + ".sha256").write_text(hashlib.sha256(body).hexdigest())
+    with pytest.raises(ValueError):
+        oa.load_package(tmp_path, name)
+
+
+@pytest.mark.parametrize("version", ["1.0.0-hardened", "1.0.1-hardened", "1.0.3-hardened"])
+@pytest.mark.parametrize("active", [True, False])
+@pytest.mark.parametrize("known_manager", [True, False])
+def test_ownership_no_overwrite_or_implicit_upgrade(tmp_path, bundle, monkeypatch, version, active, known_manager):
+    from gui.diagnostics import diagnose_failure
+
+    packs = _packages(bundle, tmp_path, "task-scheduler", *OWNERSHIP_IDS)
+    info = _runtime(packs)
+    if not known_manager:
+        info["manager"] = OBSERVED_MANAGER
+    for p in packs[1:]:
+        info["items"][p.name].update(active=active, floor=version, pack=dict(_existing(p), version=version))
+    before = deepcopy(info)
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", lambda *a: pytest.fail("unexpected upload"))
+    path = tmp_path / "report.json"
+    for order in (packs, list(reversed(packs))):
+        with pytest.raises(RuntimeError, match="不会覆盖") as err:
+            oa.install(None, order, path, PROFILE, "1"*64, "a")
+        saved = json.loads(path.read_bytes())
+        assert set(saved["version_conflicts"]) == set(OWNERSHIP_IDS)
+        assert all(name in str(err.value) for name in OWNERSHIP_IDS)
+        assert saved["status"] == "INCOMPLETE" and not saved["imported"] and not saved["already_present"]
+        code = diagnose_failure(str(err.value))["code"]
+        assert code == ("ADDON_VERSION_CONFLICT" if known_manager else "ADDON_MANAGER_BLOCKED")
+        if not known_manager:
+            assert saved["component_review"]["code"] == "ADDON_MANAGER_BLOCKED"
+            assert saved["component_review"]["package_evidence"] == "VERSION_CONFLICT"
+        assert info == before
+
+
+@pytest.mark.parametrize("failure", ["before_second", "lost_ack", "missing_floor"])
+def test_ownership_batch_resume_and_repeat(tmp_path, bundle, monkeypatch, failure):
+    packs = _packages(bundle, tmp_path, *OWNERSHIP_IDS)
+    info = _runtime(packs)
+    calls = []
+
+    def put(ssh, p, initial):
+        calls.append(p.name)
+        if failure == "before_second" and len(calls) == 2:
+            raise TimeoutError("simulated interruption")
+        item = info["items"][p.name]
+        assert item["pack"] is None and not item["active"]
+        item.update(pack=_existing(p), floor=p.pin.version)
+        if len(calls) == 2:
+            if failure == "lost_ack":
+                raise TimeoutError("simulated lost acknowledgement")
+            if failure == "missing_floor":
+                item["floor"] = ""
+
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    path = tmp_path / "report.json"
+    args = (None, packs, path, PROFILE, "1"*64, "a")
+    with pytest.raises((TimeoutError, RuntimeError)):
+        oa.install(*args)
+    assert json.loads(path.read_bytes())["status"] == "INCOMPLETE"
+    if failure == "missing_floor":
+        with pytest.raises(RuntimeError, match="版本下限"):
+            oa.install(*args)
+        assert calls == list(OWNERSHIP_IDS) and json.loads(path.read_bytes())["status"] == "INCOMPLETE"
+        return
+    resumed = oa.install(*args)
+    assert resumed["imported"] == (["vpn-mesh"] if failure == "before_second" else [])
+    done = oa.install(*args)
+    assert done["status"] == "ADDONS_IMPORTED" and done["already_present"] == list(OWNERSHIP_IDS)
+    assert not done["imported"] and not done["activation_requested"] and not done["previously_active"]
+    assert calls == list(OWNERSHIP_IDS) + resumed["imported"]
+
+
+@pytest.mark.parametrize("blocked", [True, False])
+def test_ownership_mixed_version_conflicts_and_missing_floor(tmp_path, bundle, monkeypatch, blocked):
+    packs = _packages(bundle, tmp_path, "task-scheduler", "nas-share", *OWNERSHIP_IDS)
+    info = _runtime(packs)
+    if blocked:
+        info["manager"] = OBSERVED_MANAGER
+    info["items"]["nas-share"].update(pack=_existing(packs[1]), active=True)
+    for p in packs[2:]:
+        info["items"][p.name].update(pack=dict(_existing(p), version="1.0.1-hardened"), floor="1.0.1-hardened")
+    before = deepcopy(info)
+    monkeypatch.setattr(oa, "_probe", lambda *a: info)
+    monkeypatch.setattr(oa, "_transfer", lambda *a: pytest.fail("batch must stop before transfer"))
+    path = tmp_path / "report.json"
+    with pytest.raises(RuntimeError, match="版本下限"):
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    assert saved["version_conflicts"] == list(OWNERSHIP_IDS)
+    assert saved["floor_review"]["missing_floor"] == ["nas-share"]
+    assert saved["floor_review"]["new_batch_candidates"] == []
+    assert saved["status"] == "INCOMPLETE" and info == before
+
+
+def test_ownership_readback_revokes_disputed_pack(tmp_path, bundle, monkeypatch):
+    packs = _packages(bundle, tmp_path, *OWNERSHIP_IDS)
+    first, second = packs
+    info = _runtime(packs)
+    info["items"][first.name].update(pack=_existing(first), floor=first.pin.version)
+    path = tmp_path / "report.json"
+
+    def put(ssh, p, initial):
+        assert p is second
+        info["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
+        info["items"][first.name]["pack"]["version"] = "1.0.1-hardened"
+
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    with pytest.raises(RuntimeError, match="不会覆盖"):
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    assert saved["status"] == "INCOMPLETE" and saved["version_conflicts"] == [first.name]
+    assert saved["pending"] == list(OWNERSHIP_IDS) and saved["already_present"] == saved["imported"] == []

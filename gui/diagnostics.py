@@ -2114,6 +2114,19 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
                 "fix_label": "导出脱敏诊断报告",
             }
 
+    if "ADDON_VERSION_CONFLICT" in text:
+        return {
+            "code": "ADDON_VERSION_CONFLICT",
+            "title": "已存扩展与候选版本不同，已停止导入",
+            "cause": "刷机工具不会覆盖已有扩展。请查看 optional-addons.json 的 version_conflicts。",
+            "steps": [
+                "保留现状，只读核对 NFS 导出文件或 IPsec 插件链接归属。请勿启用、停用、升级或回退旧包。",
+                "同时核对 floor_review 中的缺失下限记录。不要为此重装或重刷。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
     if "ADDON_FLOOR_MISSING" in text:
         return {
             "code": "ADDON_FLOOR_MISSING",
