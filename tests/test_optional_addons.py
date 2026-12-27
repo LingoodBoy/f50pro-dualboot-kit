@@ -1034,7 +1034,7 @@ def test_component_probe_keeps_regular_file_and_executable_checks(fault):
 
 
 OWNERSHIP_IDS = ("storage-pro", "vpn-mesh")
-OWNERSHIP_VERSION = "1.0.2-hardened"
+OWNERSHIP_VERSION = "1.0.3-hardened"
 
 
 def test_ownership_catalog_and_empty_plan(monkeypatch, capsys):
@@ -1042,12 +1042,14 @@ def test_ownership_catalog_and_empty_plan(monkeypatch, capsys):
     assert kit.main(["addons"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert not data["packages"] and not data["activation_requested"]
-    assert data["catalog_sha256"] == "cdb8b0cdd516a1f8830dd036ef4af5eeacb43c1f83d40578931d1a41b42facb3"
+    assert data["catalog_sha256"] == "d6fe95f26d7ca4a7612227e1e1e744bb3fc51fb6186869f94663e3c8c0999b15"
     assert len(data["catalog"]) == 16
-    assert data["catalog"]["storage-pro"] == dict(version=OWNERSHIP_VERSION, size=4097043,
-        sha256="58371864548eb139ac787a8f0d421bd059ee7e5eae6807f78384974f1ea2f56e")
-    assert data["catalog"]["vpn-mesh"] == dict(version=OWNERSHIP_VERSION, size=1092546,
-        sha256="52ed454439580f024586ddc2f5a0fb885c77769e3c270a0df53ff362118992f4")
+    assert data["catalog"]["storage-pro"] == dict(version=OWNERSHIP_VERSION, size=4098039,
+        sha256="31a2aac03b19820c0358408d80ceaa9b5c056ba7a1d596b19265479b560e92bc")
+    assert data["catalog"]["vpn-mesh"] == dict(version=OWNERSHIP_VERSION, size=1092866,
+        sha256="b12f215688cd26cefc70af7a4945022fd5b093add27ae98ae5c0086e38484498")
+    for name in ("bt-extras", "usb-peripherals", "bluetooth"):
+        assert data["catalog"][name]["version"] == "1.0.2-hardened"
 
 
 @pytest.mark.parametrize("selection", [("storage-pro",), ("vpn-mesh",), OWNERSHIP_IDS,
@@ -1079,7 +1081,7 @@ def test_ownership_preview_cli_gui_and_prior_approval(selection, tmp_path, bundl
         assert row["requires_modules"] == [268] and row["requires_paths"] == ["/usr/bin/python3"]
         assert row["requires"] == [] and row["legacy_store_supported"] is True
     packs = [oa.load_package(tmp_path, name) for name in unique]
-    historical = [p._replace(pin=oa.Pin("1.0.1-hardened", 19, "a"*64)) for p in packs]
+    historical = [p._replace(pin=oa.Pin("1.0.2-hardened", 19, "a"*64)) for p in packs]
     old = oa.preview(historical, PROFILE)["addons_sha256"]
     opts = kit.build_parser().parse_args([*args, "--expected-addons-sha256", old])
     with pytest.raises(ValueError, match="重新预览"):
@@ -1091,7 +1093,7 @@ def test_ownership_preview_cli_gui_and_prior_approval(selection, tmp_path, bundl
                                    "outer", "inner", "version", "dependency", "payload"])
 def test_ownership_incomplete_or_substituted_archive(tmp_path, bundle, name, fault):
     if fault == "old_only":
-        old = f"{name}-1.0.1-hardened"
+        old = f"{name}-1.0.2-hardened"
         (tmp_path / old).mkdir()
         (tmp_path / old / f"f50pro-addon-{old}.tar.gz").write_bytes(INERT)
     elif fault != "missing":
@@ -1107,7 +1109,7 @@ def test_ownership_incomplete_or_substituted_archive(tmp_path, bundle, name, fau
         oa.load_package(tmp_path, name)
 
 
-@pytest.mark.parametrize("version", ["1.0.0-hardened", "1.0.1-hardened", "1.0.3-hardened"])
+@pytest.mark.parametrize("version", ["1.0.0-hardened", "1.0.1-hardened", "1.0.2-hardened", "1.0.4-hardened"])
 @pytest.mark.parametrize("active", [True, False])
 @pytest.mark.parametrize("known_manager", [True, False])
 def test_ownership_no_overwrite_or_implicit_upgrade(tmp_path, bundle, monkeypatch, version, active, known_manager):
@@ -1209,7 +1211,7 @@ def test_ownership_readback_revokes_disputed_pack(tmp_path, bundle, monkeypatch)
     def put(ssh, p, initial):
         assert p is second
         info["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
-        info["items"][first.name]["pack"]["version"] = "1.0.1-hardened"
+        info["items"][first.name]["pack"]["version"] = "1.0.2-hardened"
 
     monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
     monkeypatch.setattr(oa, "_transfer", put)
@@ -1218,3 +1220,65 @@ def test_ownership_readback_revokes_disputed_pack(tmp_path, bundle, monkeypatch)
     saved = json.loads(path.read_bytes())
     assert saved["status"] == "INCOMPLETE" and saved["version_conflicts"] == [first.name]
     assert saved["pending"] == list(OWNERSHIP_IDS) and saved["already_present"] == saved["imported"] == []
+
+
+@pytest.mark.parametrize("name", OWNERSHIP_IDS)
+def test_ownership_signed_102_cannot_replace_103(tmp_path, bundle, monkeypatch, name):
+    # The historical example has valid signatures from the very same test key.
+    # Give it its own catalog so the fixture cannot change the current pin.
+    current = bundle(name)
+    expected = oa.load_package(tmp_path, name)
+    with monkeypatch.context() as past:
+        past.setattr(oa, "CATALOG", dict(oa.CATALOG))
+        oa.CATALOG[name] = oa.CATALOG[name]._replace(version="1.0.2-hardened")
+        historic = bundle(name)
+        previous = oa.load_package(tmp_path, name)
+        assert previous.pin.version == "1.0.2-hardened"
+    assert expected.pin.version == OWNERSHIP_VERSION
+    assert oa.load_package(tmp_path, name) == expected
+    old_digest = oa.preview([previous], PROFILE)["addons_sha256"]
+    opts = kit.build_parser().parse_args(["addons", "--profile", PROFILE, "--expected-addons-sha256", old_digest])
+    with pytest.raises(ValueError, match="重新预览"):
+        oa.check_approval(opts, [expected], "")
+    for suffix in ("", ".sig", ".sha256"):
+        Path(str(current) + suffix).write_bytes(Path(str(historic) + suffix).read_bytes())
+    # Random test signatures affect gzip length. Oversized input stops in
+    # _read before _archive can compare the pinned length and digest.
+    assert current.read_bytes() == previous.archive
+    reason = "大小超限" if len(previous.archive) > expected.pin.size else "SHA-256"
+    with pytest.raises(ValueError, match=reason):
+        oa.check_archives(tmp_path, [name])
+    with pytest.raises(ValueError, match=reason):
+        oa.load_package(tmp_path, name)
+
+
+@pytest.mark.parametrize("order", [OWNERSHIP_IDS, OWNERSHIP_IDS[::-1]])
+@pytest.mark.parametrize("active", [False, True])
+def test_ownership_102_appears_during_interruption(tmp_path, bundle, monkeypatch, order, active):
+    packs = _packages(bundle, tmp_path, *order)
+    first, second = packs
+    info = _runtime(packs)
+    calls = []
+
+    def put(ssh, p, initial):
+        calls.append(p.name)
+        if p == second:
+            raise TimeoutError("simulated interruption before the second import")
+        info["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
+
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    path = tmp_path / "report.json"
+    args = (None, packs, path, PROFILE, "1"*64, "a")
+    with pytest.raises(TimeoutError):
+        oa.install(*args)
+    info["items"][second.name].update(pack=dict(_existing(second), version="1.0.2-hardened"),
+                                      floor="1.0.2-hardened", active=active)
+    before = deepcopy(info)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="不会覆盖"):
+            oa.install(*args)
+        saved = json.loads(path.read_bytes())
+        assert saved["status"] == "INCOMPLETE" and saved["version_conflicts"] == [second.name]
+        assert not saved["imported"] and not saved["already_present"]
+    assert calls == list(order) and info == before

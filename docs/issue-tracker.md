@@ -6,7 +6,7 @@
 
 | 编号 | 原因与整改 | 复核边界 |
 | --- | --- | --- |
-| KIT-ADDON-05 | 同步③ `06ed0b0` 的独立目录。仅 `storage-pro` 与 `vpn-mesh` 更新到 `1.0.2-hardened`，预览列出 NFS 文件和 IPsec 链接的归属要求。异版拒绝覆盖，保留管理器、挂载及下限保护。 | `tests/test_optional_addons.py -k ownership`。见[候选边界](optional-addons.md#storage-pro-与-vpn-mesh-的本地候选)。待②独立复核，未实机升级，旧包不得自动回退。 |
+| KIT-ADDON-05 | 工具 `7a80034` 接入的两份 1.0.2 已撤出候选。②复现 NFS 记账、再次启用和 VPN 同目标链接替换缺陷。现按③ `6972ee2` 将 `storage-pro` 和 `vpn-mesh` 固定到 `1.0.3-hardened`。其余 14 项不变。 | `tests/test_optional_addons.py -k ownership`。同一发布者的旧签名不能替代新包。续跑仍拒绝旧版覆盖，保留管理器、挂载和下限保护。见[候选边界](optional-addons.md#storage-pro-与-vpn-mesh-的本地候选)。待②复核本次工具接入，未实机升级。 |
 | KIT-ADDON-04 | ③复测挂载通过，商店已识别。管理器与 5 份备份清单一致，但同模块仓 `2ed5f74` 有 5 处实质差异，来源待证。拆分管理器、商店和包级诊断，与 KIT-ADDON-03 一起报告。组件未通过时停止整批，禁止建议另批。 | `tests/test_optional_addons.py -k component`。见[只读诊断](optional-addons.md#管理器和商店的只读诊断)。未增加受信摘要，未替换设备文件。 |
 | KIT-ADDON-03 | 合并③的 `kit-legacy.json` 和②复核。8 个已启用 Stage 2 旧包的 79 个文件与受信清单相符，但没有下限。沿用 `e9e66c2` 的失败保护，预检和逐包读回分别记录缺失项，混选整批停止，单列无冲突的新包候选。 | `tests/test_optional_addons.py -k floor`。匹配的 bluetooth 前置包另计，FRP 未核验。不推断安装成功，不代填、不重装、不清事务。见[只读核对与分批指引](optional-addons.md#已存包缺版本下限时怎么处理)。 |
 | KIT-ADDON-02 | 合并③实测与②复核。同盘的 `/openwrt` 与数据盘根目录会让 `ismount` 误拒。改为核对精确挂载、可见目录挂载 ID、设备号、运行根目录及读写状态。上传后和逐包读回均复查。 | `tests/test_addon_mount.py` 及读回用例。③已按 `32fab30` 复测通过挂载检查，完整运行时仍受 KIT-ADDON-04 拦截。 |

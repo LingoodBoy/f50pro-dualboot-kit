@@ -4,12 +4,13 @@
 
 ## 来源与选包
 
-v1.4.1 正式底包预置 14 个扩展，原模块化更新索引有 16 项。两者均不提供以下独立归档。工具保留原索引和参数，另在 `scripts/optional_addons.py` 中固定独立归档的 ID、版本、长度与 SHA-256。依据为③模块仓 `06ed0b0` 的 `docs/optional-addons.json`，与实现提交 `340b82f` 一致。预览和归档核对中的 `catalog_sha256` 为 `cdb8b0cdd516a1f8830dd036ef4af5eeacb43c1f83d40578931d1a41b42facb3`。旧目录仅供历史核查。工具不从外部目录加载信任规则。
+v1.4.1 正式底包预置 14 个扩展，原模块化更新索引有 16 项。两者均不提供以下独立归档。工具保留原索引和参数，另在 `scripts/optional_addons.py` 中固定独立归档的 ID、版本、长度与 SHA-256。依据为③模块仓 `6972ee2` 的 `docs/optional-addons.json`。预览和归档核对中的 `catalog_sha256` 为 `d6fe95f26d7ca4a7612227e1e1e744bb3fc51fb6186869f94663e3c8c0999b15`。旧目录仅供历史核查。工具不从外部目录加载信任规则。
 
 | 分组 | ID | 受信版本 |
 | --- | --- | --- |
 | Stage 3 本地候选 | dae-proxy、hw-lab | 1.0.1-hardened |
-| Stage 3 本地候选 | bt-extras、usb-peripherals、storage-pro、vpn-mesh | 1.0.2-hardened |
+| Stage 3 本地候选 | bt-extras、usb-peripherals | 1.0.2-hardened |
+| Stage 3 本地候选 | storage-pro、vpn-mesh | 1.0.3-hardened |
 | Stage 2 | task-scheduler、terminal-qos、bt-pan、nfc-writer、nas-share、net-toolkit、adguardhome、frpc、cloudflared | 1.0.0-hardened |
 | 前置 | bluetooth | 1.0.2-hardened |
 
@@ -23,8 +24,10 @@ v1.4.1 正式底包预置 14 个扩展，原模块化更新索引有 16 项。�
 
 | 归档相对路径（基于 exports） | 字节 | 文件 | SHA-256 |
 | --- | ---: | ---: | --- |
-| `storage-pro-1.0.2-hardened/f50pro-addon-storage-pro-1.0.2-hardened.tar.gz` | 4097043 | 39 | `58371864548eb139ac787a8f0d421bd059ee7e5eae6807f78384974f1ea2f56e` |
-| `vpn-mesh-1.0.2-hardened/f50pro-addon-vpn-mesh-1.0.2-hardened.tar.gz` | 1092546 | 46 | `52ed454439580f024586ddc2f5a0fb885c77769e3c270a0df53ff362118992f4` |
+| `storage-pro-1.0.3-hardened/f50pro-addon-storage-pro-1.0.3-hardened.tar.gz` | 4098039 | 39 | `31a2aac03b19820c0358408d80ceaa9b5c056ba7a1d596b19265479b560e92bc` |
+| `vpn-mesh-1.0.3-hardened/f50pro-addon-vpn-mesh-1.0.3-hardened.tar.gz` | 1092866 | 46 | `b12f215688cd26cefc70af7a4945022fd5b093add27ae98ae5c0086e38484498` |
+
+这两个包的 `1.0.2-hardened` 在 NFS 导出记账、再次启用以及 IPsec 同目标链接替换时仍有归属风险。该版及更早版本仅供历史诊断。即使旧签名有效，也不能代替当前归档、混入新批次或用作自动回退点。续跑若发现旧版包已出现，整批停止，保留原配置和启用状态。其他包仍按上表的独立版本核对。
 
 在工具仓目录离线预览两份候选。已批准旧包的摘要不能复用。
 
