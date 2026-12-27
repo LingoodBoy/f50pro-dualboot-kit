@@ -143,7 +143,7 @@ def _runtime(packages, count=268):
     image, btf, modules = oa.KERNEL_BUILDS[count]
     return dict(arch="aarch64", kernel=oa.KERNEL, release=True, count=count, btf=btf, modules=modules,
                 udc=True, image=image, store=list(oa.STORE_LIMITS)[-1], manager=sorted(oa.MANAGERS)[0], missing=[],
-                key=hashlib.sha256(oa._publisher()).hexdigest(), root="root", boot="boot", enabled="f"*64, mount="e"*64,
+                key=hashlib.sha256(oa._publisher()).hexdigest(), root="a"*64, boot="boot", enabled="f"*64, mount="e"*64,
                 items={p.name: dict(active=False, floor="", pack=None) for p in packages},
                 free=[100 * oa.MIB, 100 * oa.MIB])
 
@@ -300,6 +300,152 @@ def test_probe_read_only(monkeypatch, bundle, tmp_path):
     assert " enable " not in cmd and " apply " not in cmd and "subprocess" not in cmd
 
 
+@pytest.mark.parametrize("stage", [0, 1, 2])
+@pytest.mark.parametrize("fault", [
+    "boot", "empty_boot", "blank_boot", "root", "bad_root", "key", "bad_key", "enabled", "bad_enabled",
+    "items", "bad_items", "missing_item", "invalid_active", "no_pack", "manager", "store",
+])
+def test_floor_response_snapshot_required(tmp_path, monkeypatch, stage, fault):
+    _broken_snapshot(tmp_path, monkeypatch, stage, fault)
+
+
+@pytest.mark.parametrize("fault", [
+    "arch", "kernel", "count", "release", "modules", "udc", "btf", "image", "free", "missing",
+    "bad_arch", "bad_release", "bad_count", "bad_udc", "bad_modules", "bad_btf", "bad_image",
+    "short_free", "bool_free", "negative_free", "foreign_missing", "bad_missing", "nested_missing",
+])
+def test_floor_response_full_required(tmp_path, monkeypatch, fault):
+    _broken_snapshot(tmp_path, monkeypatch, 0, fault)
+
+
+def _broken_snapshot(tmp_path, monkeypatch, stage, fault):
+    packs, info = _dependency_snapshot()
+    packs = [packs[1], packs[0], packs[5], packs[2]]
+    names = [p.name for p in packs]
+    calls, reads = [], []
+    marker = "private-unexpected-path"
+    overrides = {
+        "empty_boot": ("boot", ""), "blank_boot": ("boot", "  "), "bad_items": ("items", []),
+        "bad_root": ("root", "short"), "bad_key": ("key", 1), "bad_enabled": ("enabled", False),
+        "bad_release": ("release", 1), "bad_count": ("count", 268.0), "bad_udc": ("udc", 1),
+        "bad_arch": ("arch", []), "bad_modules": ("modules", "short"), "bad_btf": ("btf", None),
+        "bad_image": ("image", False), "short_free": ("free", [0]), "negative_free": ("free", [0, -1]),
+        "bool_free": ("free", [True, 100]), "foreign_missing": ("missing", [marker]),
+        "bad_missing": ("missing", marker), "nested_missing": ("missing", [[marker]]),
+    }
+
+    def probe(ssh, cmd, **kwargs):
+        assert oa._PROBE in cmd
+        reads.append(len(calls))
+        snapshot = deepcopy(info)
+        if len(calls) == stage:
+            if fault in overrides:
+                name, value = overrides[fault]
+                snapshot[name] = value
+            elif fault == "missing_item":
+                del snapshot["items"][names[0]]
+            elif fault == "invalid_active":
+                snapshot["items"][names[0]]["active"] = 0
+            elif fault == "no_pack":
+                del snapshot["items"][names[0]]["pack"]
+            else:
+                del snapshot[fault]
+        return 0, json.dumps(snapshot), marker
+
+    def sent(ssh, p, initial):
+        calls.append(p.name)
+        info["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
+
+    monkeypatch.setattr(oa.po, "ssh_run", probe)
+    monkeypatch.setattr(oa, "_transfer", sent)
+    path = tmp_path / "report.json"
+    with pytest.raises(RuntimeError, match="ADDON_PROBE_FAILED") as exc:
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    report = json.loads(path.read_bytes())
+    assert report["failure_phase"] == ("readback" if stage else "preflight")
+    assert not report["runtime_verified"] and report["status"] == "INCOMPLETE"
+    assert report["notice"] == str(exc.value) and marker not in str(report)
+    assert marker not in "".join(traceback.format_exception(exc.type, exc.value, exc.tb))
+    assert report["already_present"] == ([names[0], names[3]] if stage else [])
+    assert report["imported"] == (names[1:2] if stage == 2 else [])
+    assert report["pending"] == (names[stage:3] if stage else names)
+    assert not set(report).intersection(("version_conflicts", "floor_review", "package_errors"))
+    assert calls == names[1:stage+1] and reads == list(range(stage+1))
+
+
+@pytest.mark.parametrize("case", ["full", "minimal", "missing", "changed", "component", "unavailable", "conflict"])
+def test_floor_response_complete_evidence(tmp_path, monkeypatch, case):
+    packs, info = _dependency_snapshot()
+    pending, existing = packs[:2]
+    pending.manifest["requires_paths"] = ["/usr/bin/fixture"]
+    calls = []
+
+    def run(ssh, cmd, **kwargs):
+        if oa._PROBE in cmd:
+            if not calls:
+                if case == "missing":
+                    info["missing"] = ["/usr/bin/fixture"]
+                return 0, json.dumps(info), ""
+            current = {k: info[k] for k in ("root", "key", "boot", "enabled", "mount", "items", "manager", "store")}
+            if case == "changed":
+                current["root"] = "b"*64
+            if case in ("component", "unavailable"):
+                current["manager"] = None if case == "unavailable" else "0"*64
+            if case in ("component", "unavailable", "conflict"):
+                current["items"][existing.name]["pack"]["version"] = "1.0.1"
+            return 0, json.dumps(current), ""
+        if "mktemp -d" in cmd:
+            return 0, "/tmp/f50pro-addon.1234567890", ""
+        if cmd.startswith("rm -f "):
+            return 0, "", ""
+        assert "apply --pack " in cmd
+        calls.append(pending.name)
+        info["items"][pending.name].update(pack=_existing(pending), floor=pending.pin.version)
+        receipt = dict(ok=1, id=pending.name, action="upgraded_pack", version=pending.pin.version, active_resynced=False)
+        if case != "minimal":
+            receipt.update(previous_version="", backup_id="", touched_luci=False, touched_rpcd=False,
+                           pending_finalize_intent="", pending_finalize_tx="", error="")
+        return 0, json.dumps(receipt), ""
+
+    monkeypatch.setattr(oa.po, "ssh_run", run)
+    monkeypatch.setattr(oa, "_upload_archive", lambda *args: None)
+    path = tmp_path / "report.json"
+    if case in ("full", "minimal"):
+        report = oa.install(None, packs[:2], path, PROFILE, "1"*64, "a")
+        assert report["status"] == "ADDONS_IMPORTED" and report["imported"] == [pending.name]
+    else:
+        expected = dict(missing="/usr/bin/fixture", changed="环境有变", conflict="ADDON_VERSION_CONFLICT",
+                        component="ADDON_MANAGER_BLOCKED", unavailable="ADDON_MANAGER_BLOCKED")
+        with pytest.raises(RuntimeError, match=expected[case]):
+            oa.install(None, packs[:2], path, PROFILE, "1"*64, "a")
+        report = json.loads(path.read_bytes())
+        assert "failure_phase" not in report and report["status"] == "INCOMPLETE"
+        if case in ("conflict", "component", "unavailable"):
+            assert report["version_conflicts"] == [existing.name] and report["pending"] == [pending.name, existing.name]
+    assert calls == ([] if case == "missing" else [pending.name])
+
+
+def test_floor_response_truncated_final_marker():
+    from gui.diagnostics import diagnose_failure
+
+    log = "ADDON_PROBE_FAILED [preflight]\nADDON_PROBE_FAILED [app"
+    cause = diagnose_failure(log)["cause"]
+    assert "可能已写入" in cause and "尚未开始" not in cause
+
+
+@pytest.mark.parametrize("first", ["preflight", "before_apply", "apply_unknown", "readback"])
+@pytest.mark.parametrize("last", ["preflight", "before_apply", "apply_unknown", "readback"])
+def test_floor_response_latest_stage_and_priority(first, last):
+    from gui.diagnostics import diagnose_failure
+
+    earlier, latest = (str(oa._ProbeRefused(stage, "fixture")) for stage in (first, last))
+    log = earlier + "\n" + latest
+    assert diagnose_failure(log)["cause"] == diagnose_failure(latest)["cause"]
+    for priority in ("ADDON_MANAGER_BLOCKED", "ADDON_STORE_BLOCKED", "ADDON_VERSION_CONFLICT"):
+        assert diagnose_failure(earlier + "\n" + priority + "\n" + latest)["code"] == priority
+    assert diagnose_failure(log, failure_report={"boots_half_written": True})["code"] == "FLASH_SAFE_STOP"
+
+
 @pytest.mark.parametrize("stage", ["preflight", "first", "second"])
 @pytest.mark.parametrize("fault", ["timeout", "eof", "noexit", "channel", "negative", "missing_rc", "truncated"])
 def test_floor_probe_transport_failures(tmp_path, monkeypatch, stage, fault):
@@ -313,6 +459,10 @@ def test_floor_probe_transport_failures(tmp_path, monkeypatch, stage, fault):
     ("apply", "noexit"), ("apply", "timeout"), ("apply", "eof"), ("apply", "channel"),
     ("apply", "failed"), ("apply", "truncated"), ("apply", "incomplete"), ("apply", "array"),
     ("apply", "resynced"), ("apply", "wrong_id"), ("apply", "negative"), ("apply", "missing_rc"),
+    ("apply", "bool_ok"), ("apply", "float_ok"), ("apply", "prev_list"), ("apply", "intent_dict"),
+    ("apply", "pending_tx"), ("apply", "pending_tx_false"), ("apply", "reported_error"),
+    ("apply", "null_error"), ("apply", "backup"), ("apply", "touched_luci"), ("apply", "touched_rpcd"),
+    ("apply", "rollback_incomplete"), ("apply", "duplicate_ok"),
 ])
 def test_floor_store_transport_failures(tmp_path, monkeypatch, position, mode, fault):
     _transport_failure(tmp_path, monkeypatch, position, mode, fault)
@@ -368,12 +518,19 @@ def _transport_failure(tmp_path, monkeypatch, position, mode, fault):
         info["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
         reply = dict(ok=1, id=p.name, version=p.pin.version, action="upgraded_pack", active_resynced=False)
         if len(uploads) == position and mode == "apply":
-            if fault == "resynced":
-                reply["active_resynced"] = True
-            elif fault == "wrong_id":
-                reply["id"] = marker
-            else:
+            mutations = {
+                "resynced": dict(active_resynced=True), "wrong_id": dict(id=marker),
+                "bool_ok": dict(ok=True), "float_ok": dict(ok=1.0), "prev_list": dict(previous_version=[]),
+                "intent_dict": dict(pending_finalize_intent={}), "pending_tx": dict(pending_finalize_tx=marker),
+                "pending_tx_false": dict(pending_finalize_tx=False), "reported_error": dict(error=marker),
+                "null_error": dict(error=None), "backup": dict(backup_id=marker), "touched_luci": dict(touched_luci=True),
+                "touched_rpcd": dict(touched_rpcd=0), "rollback_incomplete": dict(rollback_incomplete=True),
+            }
+            if fault == "duplicate_ok":
+                return 0, '{"ok":0,' + json.dumps(reply)[1:], marker
+            if fault not in mutations:
                 return fail(cmd)
+            reply.update(mutations[fault])
         return 0, json.dumps(reply), ""
 
     def put(*args, **kwargs):

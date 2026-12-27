@@ -21,6 +21,8 @@ STORE = DISK + "/addons"
 MARKER = "/etc/f50pro-rootfs-id"
 RID = "1"*16
 STATE_ROOT = STORE + "/state/rootfs/" + RID
+ARCHIVE = "/tmp/f50pro-addon.1234567890/pack.tar.gz"
+CHECKED = (ARCHIVE, oa.STORE, STORE + "/bin/f50pro-addon", STORE + "/state/enabled.list")
 
 
 class View:
@@ -39,6 +41,7 @@ class View:
         self.readonly = set()
         self.no_access = set()
         self.store_paths = {MARKER: stat.S_IFREG, STORE + "/state/rootfs": stat.S_IFDIR, STATE_ROOT: stat.S_IFDIR}
+        self.store_paths.update(dict.fromkeys(CHECKED, stat.S_IFREG))
         self.rid = RID
         self.intents = []
 
@@ -261,13 +264,23 @@ def test_incomplete_probe_output_is_not_package_evidence(monkeypatch):
     assert "sensitive" not in str(exc.value)
 
 
+@pytest.mark.parametrize("path", CHECKED)
+@pytest.mark.parametrize("fault", [stat.S_IFLNK, stat.S_IFDIR, stat.S_IFIFO, FileNotFoundError(), OSError("EIO"), PermissionError()])
+def test_before_apply_requires_regular_files(path, fault):
+    view = View()
+    args = [view.execute(oa._MOUNT_PROBE)[2], hashlib.sha256(RID.encode()).hexdigest(), "task-scheduler", ARCHIVE]
+    assert view.execute(oa._BEFORE_APPLY, args)[0] == 0
+    view.store_paths[path] = fault
+    assert view.execute(oa._BEFORE_APPLY, args)[0] == 43
+
+
 @pytest.mark.parametrize("fault", ["clean", "absent", "intent", "hidden", "denied", "io", "vanished",
                                    "link", "wrong_type", "marker_link", "marker_missing", "marker_denied",
                                    "changed_root", "invalid_root", "root_link", "parent_link", "root_missing"])
 def test_transaction_guard_after_upload(fault):
     view = View()
     token = view.execute(oa._MOUNT_PROBE)[2]
-    args = [token, hashlib.sha256(RID.encode()).hexdigest(), "task-scheduler"]
+    args = [token, hashlib.sha256(RID.encode()).hexdigest(), "task-scheduler", ARCHIVE]
     intents = STATE_ROOT + "/intents"
     if fault != "absent":
         view.store_paths[intents] = stat.S_IFDIR
@@ -309,9 +322,10 @@ def test_changed_mount_after_upload_stops_before_apply(monkeypatch):
             return 0, "", ""
         args = shlex.split(command)
         idx = args.index("-c")
-        source, guard_args = args[idx + 1], args[idx + 2:idx + 5]
-        assert args[idx + 5:idx + 11] == ["&&", "{", "/usr/bin/python3", "-B", oa.STORE, "apply"]
-        assert source == oa._BEFORE_APPLY and guard_args == [initial["mount"], initial["root"], name]
+        source, guard_args = args[idx + 1], args[idx + 2:idx + 6]
+        assert args[idx + 6:idx + 12] == ["&&", "{", "/usr/bin/python3", "-B", oa.STORE, "apply"]
+        assert source == oa._BEFORE_APPLY and guard_args == [initial["mount"], initial["root"], name, ARCHIVE]
+        assert args[args.index("--file") + 1] == ARCHIVE
         assert view.execute(source, guard_args)[0] == 0
         for path, kind in (("state/pack-switch.json", stat.S_IFREG), ("packs/" + name, stat.S_IFDIR)):
             key = STORE + "/" + path

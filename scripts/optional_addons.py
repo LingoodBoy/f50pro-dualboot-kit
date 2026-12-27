@@ -365,16 +365,17 @@ def _component_review(info: dict, initial: dict | None = None) -> dict:
     return dict(code=code, manager=manager, store=store, notice=notice)
 
 
+def _unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate fields")
+    return result
+
+
 def check_component_file(path: Path) -> dict:
     """Host only. Never use an evidence file as install input or approval."""
-    def unique(pairs):
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError("duplicate fields")
-        return result
-
     try:
-        data = json.loads(_read(path, 64 * 1024), object_pairs_hook=unique)
+        data = json.loads(_read(path, 64 * 1024), object_pairs_hook=_unique_object)
         if not isinstance(data, dict):
             raise ValueError("not an object")
     except (ValueError, OSError, RecursionError):
@@ -673,6 +674,9 @@ try:
     check(hashlib.sha256(root.name.encode()).hexdigest() == sys.argv[2])
     check_transactions(state, root)
     check(not present(base / 'packs' / sys.argv[3], stat.S_ISDIR))
+    for path in (Path(sys.argv[4]), Path('/usr/libexec/f50pro-addon-store.py'),
+                 base / 'bin/f50pro-addon', state / 'enabled.list'):
+        check(present(path, stat.S_ISREG))
 except (OSError, ValueError):
     raise SystemExit(43)
 """
@@ -706,23 +710,60 @@ def _remote_command(ssh, cmd: str, phase: str, timeout: float) -> tuple[int, str
 
 def _reply(text: str, phase: str):
     try:
-        return json.loads(text)
+        return json.loads(text, object_pairs_hook=_unique_object)
     except (ValueError, RecursionError):
         pass
     raise _ProbeRefused(phase, "商店响应不完整")
 
 
-def _valid_mount_token(token: object) -> bool:
+def _valid_digest(token: object) -> bool:
     return isinstance(token, str) and re.fullmatch("[0-9a-f]{64}", token) is not None
 
 
+def _required_paths(packages: list[Package]) -> list[str]:
+    return sorted({v for p in packages for v in p.manifest["requires_paths"]})
+
+
+def _valid_item_state(state: object) -> bool:
+    return isinstance(state, dict) and isinstance(state.get("active"), bool) and "pack" in state
+
+
+def _check_snapshot(info: dict, params: dict, phase: str) -> None:
+    # Validate the envelope before comparing snapshots or trusting absence.
+    # An explicit null component is a probe result. Leave its diagnosis, and
+    # pack contents and floor conflicts, to the existing domain checks.
+    boot = info.get("boot")
+    if (not isinstance(boot, str) or not boot.strip()
+            or not all(_valid_digest(info.get(k)) for k in ("root", "enabled", "key"))):
+        raise _ProbeRefused(phase, "启动标识、当前根、启用清单或公钥证据不完整")
+    for key in ("manager", "store"):
+        if key not in info or (info[key] is not None and not _valid_digest(info[key])):
+            raise _ProbeRefused(phase, "商店或管理器摘要记录不完整")
+    items = info.get("items")
+    if not isinstance(items, dict) or any(not _valid_item_state(items.get(n)) for n in params["names"]):
+        raise _ProbeRefused(phase, "选装包状态记录不完整")
+    if not params["full"]:
+        return
+    if (not all(isinstance(info.get(k), str) and info[k].strip() for k in ("arch", "kernel"))
+            or type(info.get("count")) is not int or info["count"] < 0
+            or not all(isinstance(info.get(k), bool) for k in ("release", "udc"))
+            or not _valid_digest(info.get("modules"))
+            or (info.get("btf") != "" and not _valid_digest(info.get("btf")))
+            or (params["stage3"] and not _valid_digest(info.get("image")))):
+        raise _ProbeRefused(phase, "系统或内核证据不完整")
+    free, missing = info.get("free"), info.get("missing")
+    if not isinstance(free, list) or len(free) != 2 or any(type(n) is not int or n < 0 for n in free):
+        raise _ProbeRefused(phase, "可用空间记录不完整")
+    if not isinstance(missing, list) or any(p not in params["paths"] for p in missing):
+        raise _ProbeRefused(phase, "前置程序记录与本次选装清单不符")
+
+
 def _probe(ssh, packages: list[Package], full: bool, slot: str = "") -> dict:
-    params = json.dumps(dict(names=[p.name for p in packages], full=full,
-                             stage3=any(p.name in STAGE3 for p in packages), slot=slot,
-                             paths=sorted({v for p in packages for v in p.manifest["requires_paths"]})))
+    params = dict(names=[p.name for p in packages], full=full, stage3=any(p.name in STAGE3 for p in packages),
+                  slot=slot, paths=_required_paths(packages))
     # Quoted stdin keeps the combined probe literal without expanding every
     # single quote in the SSH command, including for multi-package requests.
-    cmd = f"/usr/bin/python3 -I -B - {shlex.quote(params)} <<'PY'\n{_PROBE}\nPY"
+    cmd = f"/usr/bin/python3 -I -B - {shlex.quote(json.dumps(params))} <<'PY'\n{_PROBE}\nPY"
     phase = "preflight" if full else "readback"
     rc, text = _remote_command(ssh, cmd, phase, timeout=120)
     if rc == 42:
@@ -731,8 +772,9 @@ def _probe(ssh, packages: list[Package], full: bool, slot: str = "") -> dict:
         raise _ProbeRefused(phase, "未能核验当前槽内核、商店、公钥、启用记录或中断日志")
     result = _reply(text, phase)
     token = result.get("mount") if isinstance(result, dict) else None
-    if not _valid_mount_token(token):
+    if not _valid_digest(token):
         raise _ProbeRefused(phase, "缺少有效的商店挂载证据")
+    _check_snapshot(result, params, phase)
     return result
 
 
@@ -752,7 +794,8 @@ def _check_runtime(info: dict, packages: list[Package]) -> None:
     if any(p.name == "hw-lab" for p in packages) and info.get("udc") is not True:
         raise RuntimeError("hw-lab 缺少 USB 设备控制器接口")
     if info["missing"]:
-        raise RuntimeError("缺少扩展前置程序 " + ", ".join(info["missing"]))
+        expected = [p for p in _required_paths(packages) if p in info["missing"]]
+        raise RuntimeError("缺少扩展前置程序 " + ", ".join(expected))
 
 
 def _older_floor(floor: str, version: str) -> bool:
@@ -836,7 +879,7 @@ def _check_items(info: dict, packages: list[Package], *, readback: bool = False,
     # Only local descriptions, never device-supplied values, enter the report.
     for p in packages:
         state = info["items"].get(p.name)
-        if not isinstance(state, dict) or not isinstance(state.get("active"), bool) or "pack" not in state:
+        if not _valid_item_state(state):
             errors[p.name] = "商店读回记录不完整，请只读核对"
             continue
         current = state["pack"]
@@ -941,14 +984,14 @@ def _apply_command(p: Package, initial: dict, remote: str) -> str:
     base = "/mnt/mu300-disk/addons"
 
     def same(path: str, digest: str) -> str:
-        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        if not _valid_digest(digest):
             raise _ProbeRefused("before_apply", "无效的远程摘要")
         # Check the reader's exit status as well as the digest, without a pipe.
         return f'{{ sum=$(sha256sum {shlex.quote(path)}) || exit 41; }} && test "${{sum%% *}}" = {digest}'
 
     # Keep checks and apply in one remote invocation. Map *all* nonzero store
     # exits to 44, so a store error cannot masquerade as a failed guard.
-    args = shlex.join([initial["mount"], initial["root"], p.name])
+    args = shlex.join([initial["mount"], initial["root"], p.name, remote])
     return " && ".join([
         same(remote, p.pin.sha256), same(STORE, initial["store"]),
         same(base + "/bin/f50pro-addon", initial["manager"]),
@@ -973,14 +1016,19 @@ def _transfer(ssh, p: Package, initial: dict) -> None:
         if rc == 42:
             raise _ProbeRefused("before_apply", "商店挂载已变化或无法核实")
         if rc == 43:
-            raise _ProbeRefused("before_apply", "当前根目录、事务或同名包检查未通过")
+            raise _ProbeRefused("before_apply", "当前根目录、事务、同名包或文件类型检查未通过")
         if rc:
             raise _ProbeRefused("apply_unknown", "未取得商店成功回执")
         result = _reply(output, "apply_unknown")
-        if (not isinstance(result, dict) or result.get("ok") != 1 or result.get("id") != p.name
+        # Both supported stores forward the manager's integer status. A new,
+        # inactive import has no prior version, backup, transaction or error.
+        if (not isinstance(result, dict) or type(result.get("ok")) is not int or result["ok"] != 1
+                or result.get("id") != p.name
                 or result.get("version") != p.pin.version
                 or result.get("action") != "upgraded_pack" or result.get("active_resynced") is not False
-                or result.get("previous_version") or result.get("pending_finalize_intent")):
+                or any(result.get(k, "") != "" for k in ("previous_version", "backup_id", "pending_finalize_intent",
+                                                        "pending_finalize_tx", "error"))
+                or any(result.get(k, False) is not False for k in ("touched_luci", "touched_rpcd", "rollback_incomplete"))):
             raise _ProbeRefused("apply_unknown", f"{p.name} 商店未确认仅导入新包")
     finally:
         with contextlib.suppress(Exception):
@@ -1023,7 +1071,7 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
                 and items[p.name].get("active") is (p.name in report["previously_active"])
                 for p in packages
             )
-            if same_active and _valid_mount_token(snapshot.get("mount")):
+            if same_active and _valid_digest(snapshot.get("mount")):
                 confirmed = set(report["already_present"]) | set(report["imported"])
         try:
             absent = _check_items(snapshot, packages, readback=readback, confirmed=confirmed)

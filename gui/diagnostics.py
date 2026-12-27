@@ -2129,13 +2129,16 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
 
     if "ADDON_PROBE_FAILED" in text:
         phases = {
-            "preflight": "预检失败，本批尚未开始导入。",
+            "preflight": "最近一次预检失败，该次尚未开始导入。",
             "before_apply": "本包在调用商店前停止。已确认的包仍须按原报告核对。",
             "apply_unknown": "未取得可靠的商店回执，本包可能已写入。请勿重传。",
             "readback": "商店调用后的读回失败，本包可能已写入。请勿重传。",
         }
-        cause = next((msg for phase, msg in phases.items() if f"ADDON_PROBE_FAILED [{phase}]" in text),
-                     "运行环境或商店状态未能确认。")
+        # A worker can return joined output. A truncated final marker must
+        # never inherit an earlier assurance that no write was attempted.
+        latest = text.rpartition("ADDON_PROBE_FAILED")[2]
+        cause = next((msg for phase, msg in phases.items() if latest.startswith(f" [{phase}]")),
+                     "无法确认最后一次停止的阶段，本包可能已写入。请勿重传。")
         return {
             "code": "ADDON_PROBE_FAILED",
             "title": "扩展导入已停止，需只读核对",
