@@ -1,10 +1,14 @@
 """Offline coverage for opt-in signed modules; no SSH, network or device access."""
 from copy import deepcopy
+import ast
+import contextlib
+import errno
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import tarfile
 from unittest.mock import Mock
@@ -809,6 +813,216 @@ def _dependency_snapshot():
     return packs, info
 
 
+@pytest.fixture
+def probe_store(tmp_path):
+    # Execute only the remote helpers and store reads against a synthetic tree.
+    # Never evaluate the mount, boot or kernel paths on the test host.
+    source = oa._PROBE
+    functions = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef)]
+    checks = source.split("root = state / 'rootfs' / rid\n", 1)[1].split("check(os.access(", 1)[0]
+    checks += "floors = " + source.split("floors = ", 1)[1].split("out = dict(root=", 1)[0]
+    base, cfg = tmp_path / "store", tmp_path / "cfg"
+    state = base / "state"
+    root = state / "rootfs" / "test"
+    for directory in (root, cfg, base / "packs"):
+        directory.mkdir(parents=True)
+    env = dict(os=os, stat=stat, hashlib=hashlib, json=json, Path=Path,
+               base=base, state=state, root=root, cfg=cfg, active=set())
+    exec(compile(ast.Module(body=functions, type_ignores=[]), "<store-helpers>", "exec"), env)
+    env["checks"] = compile(checks, "<store-snapshot>", "exec")
+    return env
+
+
+@pytest.mark.parametrize("phase", [0, 1, 2], ids=["preflight", "first_readback", "second_readback"])
+@pytest.mark.parametrize("error", [errno.EIO, errno.EACCES, errno.ENOTDIR])
+@pytest.mark.parametrize("target", ["parent", "child", "floor", "receipt", "transaction", "intents"])
+def test_floor_probe_io_never_infers_absence(probe_store, monkeypatch, tmp_path, phase, error, target):
+    from gui.diagnostics import diagnose_failure
+
+    env = probe_store
+    packs, runtime = _dependency_snapshot()
+    names = [p.name for p in packs]
+    env["params"] = dict(names=names)
+    env["files_for"] = lambda p: runtime["items"][p.name]["pack"]
+    folders = env["base"] / "packs"
+    root = env["root"]
+    (root / "installed").mkdir()
+    (root / "intents").mkdir()
+    for p in packs[1:3]:
+        (folders / p.name).mkdir()
+    version = env["cfg"] / "version.json"
+    paths = dict(parent=folders / "bluetooth", child=folders / "bt-pan", floor=version,
+                 receipt=root / "installed/bt-pan.json", transaction=env["state"] / "pack-switch.json",
+                 intents=root / "intents")
+    calls, hits = [], []
+    method = "scandir" if target == "intents" else "lstat"
+    original = getattr(os, method)
+
+    def fault(path, *args, **kwargs):
+        if len(calls) == phase and Path(path) == paths[target] and not hits:
+            hits.append(target)
+            raise OSError(error, "private detail")
+        return original(path, *args, **kwargs)
+
+    def read(ssh, cmd, **kwargs):
+        assert oa._PROBE in cmd
+        floors = {n: item["floor"] for n, item in runtime["items"].items() if item["floor"]}
+        if len(calls) == phase:
+            if not phase and target in ("parent", "child"):
+                floors.pop("bluetooth")
+            if target == "child" and not (folders / "bt-pan").exists():
+                (folders / "bt-pan").mkdir()
+                runtime["items"]["bt-pan"]["pack"] = _existing(packs[3])
+            if target == "floor":
+                floors["nas-share"] = "9.0.0"
+            if target in ("receipt", "transaction"):
+                paths[target].write_text("{}")
+            if target == "intents":
+                (paths[target] / "case.json").write_text("{}")
+        version.write_text(json.dumps(dict(addon_floors=floors)))
+        with monkeypatch.context() as patch:
+            patch.setattr(os, method, fault)
+            try:
+                exec(env["checks"], env)
+            except OSError as exc:
+                assert exc.errno == error
+                return 1, "", str(exc)
+        return 0, json.dumps(dict(runtime, items=env["items"])), ""
+
+    def put(ssh, p, initial):
+        calls.append(p.name)
+        (folders / p.name).mkdir()
+        runtime["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
+
+    monkeypatch.setattr(oa.po, "ssh_run", read)
+    monkeypatch.setattr(oa, "_transfer", put)
+    report = tmp_path / "report.json"
+    with pytest.raises(RuntimeError, match="只读核查") as exc:
+        oa.install(None, packs, report, PROFILE, "1"*64, "a")
+    saved = json.loads(report.read_bytes())
+    assert hits == [target] and calls == ["task-scheduler", "bt-pan"][:phase]
+    assert saved["status"] == "INCOMPLETE" and not saved["runtime_verified"]
+    assert saved["notice"] == str(exc.value) and "new_batch_candidates" not in saved["notice"]
+    detail = diagnose_failure(saved["notice"])
+    assert detail["code"] == "ADDON_PROBE_FAILED" and detail["fix_action"] == "export_diag"
+    assert "驱动" not in str(detail)
+    assert saved["already_present"] == (["storage-pro", "bluetooth"] if phase else [])
+    assert saved["imported"] == (["task-scheduler"] if phase == 2 else [])
+    assert saved["pending"] == [n for n in names if n not in saved["already_present"] + saved["imported"]]
+    assert not {"floor_review", "package_errors", "version_conflicts"}.intersection(saved)
+    assert "private detail" not in str(exc.value) + str(saved)
+
+
+@pytest.mark.parametrize("fault", ["clean", "extra", "duplicate", "io", "denied", "vanished", "partial", "stat"])
+def test_floor_probe_io_manifest_enumeration(probe_store, monkeypatch, fault):
+    # A subtree omitted from a glob can hide an unlisted file even when the
+    # count of visible files agrees with the manifest.
+    pack = probe_store["base"] / "packs/bluetooth"
+    files = pack / "files"
+    nested = files / "nested"
+    nested.mkdir(parents=True)
+    item = files / "listed"
+    item.write_bytes(INERT)
+    spec = dict(path="/listed", mode=oct(stat.S_IMODE(item.stat().st_mode)), size=len(INERT),
+                sha256=hashlib.sha256(INERT).hexdigest())
+    manifest = dict(addon=pack.name, version="1.0.0", requires_model="f50pro", default_in_base=False,
+                    files=[spec, spec] if fault == "duplicate" else [spec])
+    (pack / "manifest.json").write_text(json.dumps(manifest))
+    if fault != "clean":
+        (nested / "extra").write_bytes(INERT)
+    scan, lstat = os.scandir, Path.lstat
+    hits = []
+
+    @contextlib.contextmanager
+    def interrupted():
+        def rows():
+            yield item
+            raise OSError(errno.EIO, "partial listing")
+        yield rows()
+
+    def listdir(directory):
+        if directory == files and fault == "partial":
+            hits.append(fault)
+            return interrupted()
+        if directory == nested and fault in ("io", "denied", "vanished"):
+            hits.append(fault)
+            raise OSError(dict(io=errno.EIO, denied=errno.EACCES, vanished=errno.ENOENT)[fault], "unreadable")
+        return scan(directory)
+
+    def metadata(path):
+        if path == nested and fault == "stat":
+            hits.append(fault)
+            raise PermissionError()
+        return lstat(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", listdir)
+        patch.setattr(Path, "lstat", metadata)
+        if fault == "clean":
+            assert probe_store["files_for"](pack)["version"] == manifest["version"]
+        elif fault in ("extra", "duplicate"):
+            with pytest.raises(ValueError):
+                probe_store["files_for"](pack)
+        else:
+            with pytest.raises(OSError):
+                probe_store["files_for"](pack)
+            assert hits == [fault]
+
+
+@pytest.mark.parametrize("error", [errno.EACCES, errno.EIO, errno.ENOTDIR])
+def test_floor_probe_io_archive_source_unknown_stops(tmp_path, monkeypatch, error):
+    target = tmp_path / "exports/sample"
+    original = Path.lstat
+
+    def fault(path):
+        if path == target:
+            raise OSError(error, "unavailable")
+        return original(path)
+
+    (tmp_path / "sample").write_bytes(INERT)
+    monkeypatch.setattr(Path, "lstat", fault)
+    monkeypatch.setattr(oa, "_read", lambda *a: pytest.fail("ambiguous fallback"))
+    with pytest.raises(ValueError, match="本地包来源") as exc:
+        oa._archive(tmp_path, "exports", "sample", "sample", "")
+    assert "unavailable" not in str(exc.value)
+
+
+@pytest.mark.parametrize("state", ["new", "legacy", "enabled", "transaction", "intent", "orphan", "wrong_type"])
+def test_floor_probe_io_real_absence_and_store_controls(probe_store, state):
+    env = probe_store
+    packs, runtime = _dependency_snapshot()
+    env["params"] = dict(names=["bluetooth", "bt-pan"])
+    env["files_for"] = lambda p: runtime["items"][p.name]["pack"]
+    root = env["root"]
+    if state in ("legacy", "enabled"):
+        (env["base"] / "packs/bluetooth").mkdir()
+    if state in ("orphan", "enabled"):
+        (root / "installed").mkdir()
+        (root / "installed/bluetooth.json").write_text("{}")
+    if state == "enabled":
+        env["active"].add("bluetooth")
+    if state == "transaction":
+        (env["state"] / "pack-switch.json").write_text("{}")
+    if state == "intent":
+        (root / "intents").mkdir()
+        (root / "intents/.pending.json").write_text("{}")
+    if state == "wrong_type":
+        (root / "intents").write_text("{}")
+    if state in ("transaction", "intent", "orphan", "wrong_type"):
+        with pytest.raises(ValueError):
+            exec(env["checks"], env)
+        return
+    exec(env["checks"], env)
+    runtime["items"] = env["items"]
+    if state == "new":
+        assert oa._check_items(runtime, packs[2:4]) == packs[2:4]
+    else:
+        with pytest.raises(oa._PackageReviewRequired) as exc:
+            oa._check_items(runtime, packs[2:4])
+        assert exc.value.review["missing_floor"] == ["bluetooth"]
+        assert exc.value.review["blocked_by_dependency"] == ["bt-pan"]
+
+
 @pytest.mark.parametrize("fault", ["payload", "version", "paths", "requires", "child_floor", "child_type",
                                    "both", "no_conflict"])
 @pytest.mark.parametrize("blocked", [False, True])
@@ -864,6 +1078,11 @@ def test_floor_dependency_facts_survive_independent_errors(tmp_path, monkeypatch
                     "ADDON_MANAGER_BLOCKED" if blocked else "ADDON_VERSION_CONFLICT")
             else:
                 assert "version_conflicts" not in saved
+                detail = diagnose_failure(saved["notice"])
+                assert detail["code"] == ("ADDON_MANAGER_BLOCKED" if blocked else "ADDON_PACKAGE_ERROR")
+                assert detail["fix_action"] == "export_diag"
+                assert "package_errors" in str(detail) and "floor_review" in str(detail)
+                assert "驱动" not in str(detail) and "单独选择" not in str(detail)
             review = saved["floor_review"]
             assert review["phase"] == ("readback" if readback and not retry else "preflight")
             assert review["missing_floor"] == ["bluetooth"]
@@ -1138,17 +1357,16 @@ def test_component_and_floor_change_together_revokes_prior_confirmation(tmp_path
 @pytest.mark.parametrize("fault", ["missing", "link", "no_exec", "read_error", "normal"])
 def test_component_probe_keeps_regular_file_and_executable_checks(fault):
     # Exercise the exact remote helpers without evaluating the device paths.
-    import ast
-
     functions = [node for node in ast.parse(oa._PROBE).body
                  if isinstance(node, ast.FunctionDef) and node.name in {"sha", "regular", "component"}]
     fake_os = Mock(X_OK=os.X_OK)
     fake_os.access.return_value = fault != "no_exec"
-    env = {"os": fake_os, "hashlib": hashlib}
+    env = {"os": fake_os, "hashlib": hashlib, "stat": stat}
     exec(compile(ast.Module(body=functions, type_ignores=[]), "<component-probe>", "exec"), env)
     target = Mock()
-    target.is_symlink.return_value = fault == "link"
-    target.is_file.return_value = fault != "missing"
+    target.lstat.return_value.st_mode = stat.S_IFLNK if fault == "link" else stat.S_IFREG
+    if fault == "missing":
+        target.lstat.side_effect = FileNotFoundError()
     target.read_bytes.return_value = INERT
     if fault == "read_error":
         target.read_bytes.side_effect = OSError("private detail")

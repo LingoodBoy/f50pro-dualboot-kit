@@ -2127,6 +2127,32 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "导出脱敏诊断报告",
         }
 
+    if "ADDON_PROBE_FAILED" in text:
+        return {
+            "code": "ADDON_PROBE_FAILED",
+            "title": "无法核实扩展运行环境或商店状态，已停止导入",
+            "cause": "本次核对未完成。报告只保留此前已确认的结果，不能据此判断某个包未安装或已消失。",
+            "steps": [
+                "按日志只读核对挂载、商店目录、事务记录、启用回执和版本下限。检查读取错误和权限。",
+                "请保留原包、配置与事务，暂停重试或分批导入。不要重刷。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    if "ADDON_PACKAGE_ERROR" in text:
+        return {
+            "code": "ADDON_PACKAGE_ERROR",
+            "title": "扩展包核对未通过，已停止导入",
+            "cause": "请查看 optional-addons.json 的 package_errors，按包名核对本次错误。待核列表不能作为重试清单。",
+            "steps": [
+                "只读核对包清单、内容、启用回执和 version.json 中的版本下限。若有 floor_review，一并核对缺记录的包及受阻依赖。",
+                "保留原包和配置。勿另选批次、补写下限、重装、清事务或重刷。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
     if "ADDON_FLOOR_MISSING" in text:
         return {
             "code": "ADDON_FLOOR_MISSING",

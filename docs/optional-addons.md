@@ -193,6 +193,12 @@ python scripts/kit.py addons --profile 2-dual-stock-openwrt --addon-dir .\export
 
 商店先切换包，再将版本下限写入 `/etc/f50pro-updater/version.json` 的 `addon_floors`。中断时即使文件完整，商店记录仍可能未写完。每次导入前、每包读回和续跑都重新核对整组选包。
 
+**遇到 `ADDON_PROBE_FAILED` 时暂停导入。** 探测未完成，或写入前无法确认挂载、事务和同名包状态。只读检查挂载、目录访问权限、包文件、`version.json`、启用回执、`pack-switch.json` 与 `intents` 目录。没有读取权限、存储报错、枚举中断或可疑链接均须停止。仅当可选路径明确不存在时，才按缺失处理。
+
+此时 `optional-addons.json` 保持 `INCOMPLETE`。先前已确认的包只代表上一次完整核对的结果。本轮传输后尚未核实的包仍在 `pending`，可能已经写入。不要据此认定未装、已消失或另选新批。请保留现场，不自动重传、不清事务。
+
+**遇到 `ADDON_PACKAGE_ERROR` 时按包名核对 `package_errors`。** 若另有 `floor_review`，一并查看缺下限的已存包和受阻依赖。两项同时出现时整批停止，无需做驱动体检。组件拦截和版本冲突仍优先显示。
+
 | 当前状态 | 处理 |
 | --- | --- |
 | 包不存在且未启用 | 首次安装允许没有下限记录、下限为空、与目标完全相同，或主次修订号严格低于目标的有效版本。其余情况停止。 |

@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import PurePosixPath
 import shlex
+import stat
 from types import SimpleNamespace
 
 import pytest
@@ -33,6 +34,7 @@ class View:
         self.missing = set()
         self.readonly = set()
         self.no_access = set()
+        self.store_paths = {}
 
     def execute(self, source, args=()):
         view = self
@@ -65,14 +67,21 @@ class View:
         def samefile(a, b):
             return Path(a).stat() == Path(b).stat()
 
+        def lstat(path):
+            result = view.store_paths.get(str(path), FileNotFoundError())
+            if isinstance(result, OSError):
+                raise result
+            return SimpleNamespace(st_mode=result)
+
         fake_os = SimpleNamespace(
+            lstat=lstat,
             open=open_dir, close=fds.pop, O_RDONLY=0, O_DIRECTORY=1, O_NOFOLLOW=2,
             major=lambda d: d[0], minor=lambda d: d[1], ST_RDONLY=1, W_OK=2, X_OK=1,
             path=SimpleNamespace(samefile=samefile, ismount=lambda p: False),
             access=lambda p, flags: str(p) not in view.no_access,
             statvfs=lambda p: SimpleNamespace(f_flag=int(str(p) in view.readonly)),
         )
-        libs = dict(os=fake_os, hashlib=hashlib, json=json, pathlib=SimpleNamespace(Path=Path),
+        libs = dict(os=fake_os, stat=stat, hashlib=hashlib, json=json, pathlib=SimpleNamespace(Path=Path),
                     sys=SimpleNamespace(argv=["-c", *args]))
         sandbox = {"__builtins__": {**vars(__import__("builtins")), "__import__": lambda name, *a: libs[name]}}
         out = io.StringIO()
@@ -227,6 +236,13 @@ def test_remote_mount_refusal(monkeypatch):
     assert "sensitive" not in str(exc.value)
 
 
+def test_incomplete_probe_output_is_not_package_evidence(monkeypatch):
+    monkeypatch.setattr(oa.po, "ssh_run", lambda *a, **kw: (0, "{sensitive", "sensitive"))
+    with pytest.raises(RuntimeError, match="ADDON_PROBE_FAILED") as exc:
+        oa._probe(None, [], False)
+    assert "sensitive" not in str(exc.value)
+
+
 def test_changed_mount_after_upload_stops_before_apply(monkeypatch):
     view = View()
     initial = dict(store="a"*64, manager="b"*64, enabled="c"*64, mount=view.execute(oa._MOUNT_PROBE)[2])
@@ -246,6 +262,14 @@ def test_changed_mount_after_upload_stops_before_apply(monkeypatch):
         assert args[idx + 3:idx + 8] == ["&&", "/usr/bin/python3", "-B", oa.STORE, "apply"]
         assert source.startswith(oa._MOUNT_PROBE) and token == initial["mount"]
         assert view.execute(source, [token])[0] == 0
+        for path, kind in (("state/pack-switch.json", stat.S_IFREG), ("packs/" + name, stat.S_IFDIR)):
+            key = STORE + "/" + path
+            for fault in (PermissionError(), OSError("I/O error"), NotADirectoryError(), stat.S_IFLNK):
+                view.store_paths[key] = fault
+                assert view.execute(source, [token])[0] == 43
+            view.store_paths[key] = kind
+            assert view.execute(source, [token])[0] == 43
+            view.store_paths.clear()
         view.rows[0] = view.rows[0].replace("45 24", "98 24")
         view.fdinfo[DISK] = "mnt_id:\t98"
         assert view.execute(source, [token])[0] == 42
