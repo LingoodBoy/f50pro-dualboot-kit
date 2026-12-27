@@ -304,7 +304,7 @@ def preview(packages: list[Package], profile: str, plan_sha: str = "") -> dict:
     return dict(packages=entries, catalog_sha256=CATALOG_SHA256, addons_sha256=hashlib.sha256(binding).hexdigest(),
                 install_only=True, activation_requested=False, runtime_verified=False, network_downloads=[],
                 notice="仅导入商店，不注册界面或启动服务。硬件和驱动未验收，旧商店解包上限 20 MiB。"
-                       "已存包缺版本下限会停止整批，请将未安装的新包单独选择并重新预览。")
+                       "已存包缺版本下限会停止整批。仅当报告列出 new_batch_candidates 时才可另选其中的新包。")
 
 
 def check_approval(args, packages: list[Package], plan_sha: str) -> None:
@@ -668,32 +668,36 @@ def _older_floor(floor: str, version: str) -> bool:
 
 
 class _PackageReviewRequired(RuntimeError):
-    """Keep both ownership conflicts and independent missing-floor evidence."""
+    """Report independent findings from a single snapshot before stopping the batch."""
 
-    def __init__(self, missing: list[str], conflicts: list[str], pending: list[Package], info: dict, readback: bool):
+    def __init__(self, missing: list[str], conflicts: list[str], errors: dict[str, str],
+                 pending: list[Package], info: dict, readback: bool):
         self.conflicts = conflicts
+        self.errors = errors
+        self.unconfirmed = set(missing + conflicts) | set(errors) | {p.name for p in pending}
         candidates, blocked = [], []
-        if not readback and not conflicts:
-            for p in pending:
-                if any(dep in missing for dep in p.manifest["requires_addons"]):
-                    blocked.append(p.name)
-                else:
-                    candidates.append(p.name)
+        for p in pending:
+            if missing and any(dep in missing for dep in p.manifest["requires_addons"]):
+                blocked.append(p.name)
+            elif not readback and not conflicts and not errors:
+                candidates.append(p.name)
         self.review = dict(phase="readback" if readback else "preflight", missing_floor=missing,
                            active_without_floor=[name for name in missing if info["items"][name]["active"]],
                            new_batch_candidates=candidates, blocked_by_dependency=blocked)
-        if conflicts:
-            message = ("ADDON_VERSION_CONFLICT 已存包与候选版本不同，整批停止，不会覆盖 " + "、".join(conflicts)
-                       + "。保留现状，只读核对路径归属，勿启用、停用或回退旧包。")
+        if conflicts or errors:
+            message = ""
+            if conflicts:
+                message = ("ADDON_VERSION_CONFLICT 已存包与候选版本不同，整批停止，不会覆盖 " + "、".join(conflicts)
+                           + "。保留现状，只读核对路径归属，勿启用、停用或回退旧包。")
+            message += "".join(f"{name} {reason}。" for name, reason in errors.items())
             if missing:
                 message += "缺少版本下限的已存包有 " + "、".join(missing) + "。"
-            super().__init__(message)
-            return
-        reason = ("本轮读回时缺少版本下限，已停止后续导入。" if readback else
-                  "预检发现已存包缺少版本下限，可能是历史包或中断导入，整批未开始。")
-        message = ("ADDON_FLOOR_MISSING " + reason + "受影响的包有 " + "、".join(missing)
-                   + "。请只读对照包清单、启用回执与 /etc/f50pro-updater/version.json 的 addon_floors。"
-                     "保留原包和配置，不补写、不重装、不清事务。")
+        else:
+            reason = ("本轮读回时缺少版本下限，已停止后续导入。" if readback else
+                      "预检发现已存包缺少版本下限，可能是历史包或中断导入，整批未开始。")
+            message = ("ADDON_FLOOR_MISSING " + reason + "受影响的包有 " + "、".join(missing)
+                       + "。请只读对照包清单、启用回执与 /etc/f50pro-updater/version.json 的 addon_floors。"
+                         "保留原包和配置，不补写、不重装、不清事务。")
         if blocked:
             message += "依赖缺记录的包也需暂停，包括 " + "、".join(blocked) + "。"
         if candidates:
@@ -702,57 +706,66 @@ class _PackageReviewRequired(RuntimeError):
 
 
 def _check_items(info: dict, packages: list[Package], *, readback: bool = False) -> list[Package]:
-    if info["key"] != hashlib.sha256(_publisher()).hexdigest():
+    if info.get("key") != hashlib.sha256(_publisher()).hexdigest():
         raise RuntimeError("商店公钥与受信发布者不符")
+    if not isinstance(info.get("items"), dict):
+        raise RuntimeError("商店读回记录不完整，请只读核对")
     pending = []
     missing = []
     conflicts = []
+    errors = {}
+    # Keep trusted findings from other items even when one record is invalid.
+    # Only local descriptions, never device-supplied values, enter the report.
     for p in packages:
-        state = info["items"][p.name]
+        state = info["items"].get(p.name)
         if not isinstance(state, dict) or not isinstance(state.get("active"), bool) or "pack" not in state:
-            raise RuntimeError(f"{p.name} 商店读回记录不完整，请只读核对")
+            errors[p.name] = "商店读回记录不完整，请只读核对"
+            continue
+        current = state["pack"]
+        conflict = (p.name in OWNERSHIP_CHECKS and isinstance(current, dict)
+                    and isinstance(current.get("version"), str) and current["version"] != p.pin.version)
+        if conflict:
+            conflicts.append(p.name)
         floor = state.get("floor", "")
         if not isinstance(floor, str):
-            raise RuntimeError(f"{p.name} 版本下限读回类型异常，请只读核对商店记录")
-        current = state["pack"]
+            errors[p.name] = "版本下限读回类型异常，请只读核对商店记录"
+            continue
         if current is None and state["active"] is False:
             if floor and floor != p.pin.version and not _older_floor(floor, p.pin.version):
-                raise RuntimeError(f"{p.name} 版本下限无效或不允许本次导入，拒绝降级")
-            pending.append(p)
+                errors[p.name] = "版本下限无效或不允许本次导入，拒绝降级"
+            else:
+                pending.append(p)
             continue
-        # An installed pack can have both a version conflict and no floor.
-        if not floor:
-            missing.append(p.name)
-        if (p.name in OWNERSHIP_CHECKS and isinstance(current, dict)
-                and isinstance(current.get("version"), str) and current["version"] != p.pin.version):
-            conflicts.append(p.name)
+        if not conflict and (not isinstance(current, dict) or current.get("version") != p.pin.version
+                             or current.get("payload") != _payload_digest(p.manifest["files"])
+                             or current.get("requires") != p.manifest["requires_addons"]
+                             or current.get("paths") != p.manifest["requires_paths"]):
+            errors[p.name] = "已有版本或内容不一致，不会覆盖，先在商店核对"
             continue
-        if (not isinstance(current, dict) or current.get("version") != p.pin.version
-                or current.get("payload") != _payload_digest(p.manifest["files"])
-                or current.get("requires") != p.manifest["requires_addons"]
-                or current.get("paths") != p.manifest["requires_paths"]):
-            raise RuntimeError(f"{p.name} 已有版本或内容不一致，不会覆盖，先在商店核对")
         # The store switches the pack before persisting addon_floors. Apply
         # the same completion rule on resume and on every batch readback.
-        if floor and floor != p.pin.version:
-            raise RuntimeError(f"{p.name} 版本下限与已存包不符，导入未确认。请只读核对商店记录")
-    if missing or conflicts:
-        raise _PackageReviewRequired(missing, conflicts, pending, info, readback)
+        if not floor:
+            missing.append(p.name)
+        elif not conflict and floor != p.pin.version:
+            errors[p.name] = "版本下限与已存包不符，导入未确认。请只读核对商店记录"
+    if missing or conflicts or errors:
+        raise _PackageReviewRequired(missing, conflicts, errors, pending, info, readback)
     return pending
 
 
 def _record_package_review(report: dict, packages: list[Package], error: _PackageReviewRequired) -> None:
     if error.conflicts:
         report["version_conflicts"] = error.conflicts
+    if error.errors:
+        report["package_errors"] = error.errors
     if error.review["missing_floor"]:
         report["floor_review"] = dict(error.review)
         if "component_review" in report:
             report["floor_review"]["new_batch_candidates"] = []
     # Revoke prior confirmation if any later readback contradicts it.
-    disputed = set(error.conflicts + error.review["missing_floor"])
     for key in ("imported", "already_present"):
-        report[key] = [name for name in report[key] if name not in disputed]
-    report["pending"] = [p.name for p in packages if p.name in report["pending"] or p.name in disputed]
+        report[key] = [name for name in report[key] if name not in error.unconfirmed]
+    report["pending"] = [p.name for p in packages if p.name in report["pending"] or p.name in error.unconfirmed]
 
 
 def _component_refusal(error: _ComponentRefusal, snapshot: dict, packages: list[Package],
@@ -765,8 +778,8 @@ def _component_refusal(error: _ComponentRefusal, snapshot: dict, packages: list[
         absent = _check_items(snapshot, packages, readback=readback)
     except _PackageReviewRequired as problem:
         _record_package_review(report, packages, problem)
-        if problem.conflicts:
-            review["package_evidence"] = "VERSION_CONFLICT"
+        if problem.conflicts or problem.errors:
+            review["package_evidence"] = "VERSION_CONFLICT" if problem.conflicts else "UNVERIFIED"
             review["notice"] += str(problem)
         else:
             review["package_evidence"] = "MISSING_FLOOR"

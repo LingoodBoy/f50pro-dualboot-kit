@@ -1245,6 +1245,160 @@ def test_ownership_same_package_version_conflict_and_missing_floor(
         assert review["new_batch_candidates"] == []
 
 
+@pytest.mark.parametrize("order,preexisting", [(OWNERSHIP_IDS, True), (OWNERSHIP_IDS[::-1], True),
+                                                (OWNERSHIP_IDS, False)])
+@pytest.mark.parametrize("fault", ["low", "high", "content"])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_ownership_intersection_readback_and_retry(tmp_path, bundle, monkeypatch, order, preexisting, fault, blocked):
+    from gui.diagnostics import diagnose_failure
+
+    names = ["nas-share", *order, "task-scheduler"]
+    packs = _packages(bundle, tmp_path, *names)
+    info = _runtime(packs)
+    items = info["items"]
+    for p in packs:
+        if p.name == "nas-share" or (preexisting and p.name == "storage-pro"):
+            items[p.name].update(pack=_existing(p), floor=p.pin.version)
+    calls = []
+
+    def put(ssh, p, initial):
+        assert items[p.name]["pack"] is None and p.name in OWNERSHIP_IDS
+        calls.append(p.name)
+        items[p.name].update(pack=_existing(p), floor=p.pin.version)
+        if p.name == "vpn-mesh":
+            items["storage-pro"]["pack"]["version"] = items["storage-pro"]["floor"] = "1.0.1-hardened"
+            if fault == "content":
+                items[p.name]["pack"]["payload"] = "private detail"
+            else:
+                items[p.name]["floor"] = "0.9.0-hardened" if fault == "low" else "9.0.0-hardened"
+            if blocked:
+                info["manager"] = OBSERVED_MANAGER
+
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    path = tmp_path / "report.json"
+    for retry in (False, True):
+        with pytest.raises(RuntimeError) as exc:
+            oa.install(None, packs, path, PROFILE, "1"*64, "a")
+        saved = json.loads(path.read_bytes())
+        assert saved["status"] == "INCOMPLETE" and saved["version_conflicts"] == ["storage-pro"]
+        assert saved["pending"] == (names if retry else names[1:])
+        assert saved["already_present"] == ([] if retry else ["nas-share"]) and not saved["imported"]
+        assert list(saved["package_errors"]) == ["vpn-mesh"] and "floor_review" not in saved
+        assert ("内容" if fault == "content" else "版本下限") in saved["package_errors"]["vpn-mesh"]
+        assert "private detail" not in path.read_text("utf8") and "单独选择" not in saved["notice"]
+        assert saved["notice"] == str(exc.value)
+        assert diagnose_failure(saved["notice"])["code"] == (
+            "ADDON_MANAGER_BLOCKED" if blocked else "ADDON_VERSION_CONFLICT")
+        if blocked:
+            assert saved["component_review"]["package_evidence"] == "VERSION_CONFLICT"
+        assert calls == (["vpn-mesh"] if preexisting else list(OWNERSHIP_IDS))
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+@pytest.mark.parametrize("readback", [False, True])
+def test_ownership_intersection_dependency_without_candidates(tmp_path, bundle, monkeypatch, blocked, readback):
+    from gui.diagnostics import diagnose_failure
+
+    names = ["bluetooth", "storage-pro", "vpn-mesh", "bt-pan", "bt-extras", "task-scheduler"]
+    packs = _packages(bundle, tmp_path, *names)
+    initial = _runtime(packs)
+    for p in packs[:2]:
+        initial["items"][p.name].update(pack=_existing(p), active=True, floor=p.pin.version)
+    observed = deepcopy(initial)
+    items = observed["items"]
+    items["bluetooth"]["floor"] = ""
+    items["storage-pro"]["pack"]["version"] = items["storage-pro"]["floor"] = "1.0.1-hardened"
+    if readback:
+        items["vpn-mesh"].update(pack=_existing(packs[2]), floor=packs[2].pin.version)
+    if blocked:
+        observed["manager"] = OBSERVED_MANAGER
+    calls = []
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(initial if readback and not calls else observed))
+    monkeypatch.setattr(oa, "_transfer", lambda ssh, p, info: calls.append(p.name))
+    path = tmp_path / "report.json"
+    with pytest.raises(RuntimeError) as exc:
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    assert saved["status"] == "INCOMPLETE" and saved["version_conflicts"] == ["storage-pro"]
+    assert not saved["already_present"] and not saved["imported"] and saved["pending"] == names
+    review = saved["floor_review"]
+    assert review["phase"] == ("readback" if readback else "preflight")
+    assert review["missing_floor"] == review["active_without_floor"] == ["bluetooth"]
+    assert review["blocked_by_dependency"] == ["bt-pan", "bt-extras"]
+    assert review["new_batch_candidates"] == [] and "单独选择" not in str(exc.value)
+    assert diagnose_failure(str(exc.value))["code"] == (
+        "ADDON_MANAGER_BLOCKED" if blocked else "ADDON_VERSION_CONFLICT")
+    assert calls == (["vpn-mesh"] if readback else [])
+
+
+@pytest.mark.parametrize("fault", ["floor_type", "content", "missing_record", "low"])
+@pytest.mark.parametrize("conflict", [False, True])
+def test_ownership_intersection_revokes_invalid_prior_pack(tmp_path, bundle, monkeypatch, fault, conflict):
+    names = ["vpn-mesh", "storage-pro", "bluetooth", "task-scheduler", "bt-pan", "nas-share"]
+    packs = _packages(bundle, tmp_path, *names)
+    info = _runtime(packs)
+    items = info["items"]
+    for p in packs[1:3]:
+        items[p.name].update(pack=_existing(p), floor=p.pin.version)
+    calls = []
+
+    def put(ssh, p, initial):
+        calls.append(p.name)
+        items[p.name].update(pack=_existing(p), floor=p.pin.version)
+        if p.name != "task-scheduler":
+            return
+        items["bluetooth"]["floor"] = ""
+        if conflict:
+            items["storage-pro"]["pack"]["version"] = "1.0.1-hardened"
+        if fault == "content":
+            items["vpn-mesh"]["pack"]["paths"] = ["private detail"]
+        elif fault == "missing_record":
+            del items["vpn-mesh"]
+        else:
+            items["vpn-mesh"]["floor"] = {"private detail": True} if fault == "floor_type" else "0.9.0"
+
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", put)
+    path = tmp_path / "report.json"
+    for retry in (False, True):
+        with pytest.raises(RuntimeError):
+            oa.install(None, packs, path, PROFILE, "1"*64, "a")
+        saved = json.loads(path.read_bytes())
+        assert saved["status"] == "INCOMPLETE" and not saved["imported"]
+        keep = [] if conflict or retry else ["storage-pro"]
+        assert saved["already_present"] == keep and saved["pending"] == [n for n in names if n not in keep]
+        assert saved.get("version_conflicts", []) == (["storage-pro"] if conflict else [])
+        assert list(saved["package_errors"]) == ["vpn-mesh"] and "private detail" not in path.read_text("utf8")
+        assert saved["floor_review"]["missing_floor"] == ["bluetooth"]
+        assert saved["floor_review"]["blocked_by_dependency"] == ["bt-pan"]
+        assert not saved["floor_review"]["new_batch_candidates"] and "单独选择" not in saved["notice"]
+        assert calls == ["vpn-mesh", "task-scheduler"]
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+@pytest.mark.parametrize("invalid", ["key", "items"])
+def test_ownership_untrusted_snapshot_has_no_package_findings(tmp_path, bundle, monkeypatch, invalid, blocked):
+    packs = _packages(bundle, tmp_path, "storage-pro", "bluetooth", "bt-pan")
+    info = _runtime(packs)
+    info["items"]["storage-pro"].update(pack=dict(_existing(packs[0]), version="1.0.1-hardened"))
+    info["items"]["bluetooth"].update(pack=_existing(packs[1]))
+    info[invalid] = "private detail"
+    if blocked:
+        info["manager"] = OBSERVED_MANAGER
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", lambda *a: pytest.fail("untrusted snapshot"))
+    path = tmp_path / "report.json"
+    with pytest.raises(RuntimeError):
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    assert saved["status"] == "INCOMPLETE" and saved["pending"] == [p.name for p in packs]
+    assert not {"version_conflicts", "package_errors", "floor_review"}.intersection(saved)
+    assert "private detail" not in path.read_text("utf8") and "单独选择" not in saved["notice"]
+    if blocked:
+        assert saved["component_review"]["package_evidence"] == "UNVERIFIED"
+
+
 def test_ownership_readback_revokes_disputed_pack(tmp_path, bundle, monkeypatch):
     packs = _packages(bundle, tmp_path, *OWNERSHIP_IDS)
     first, second = packs

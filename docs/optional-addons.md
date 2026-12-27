@@ -41,6 +41,8 @@ python -B scripts/kit.py addons --profile 2-dual-stock-openwrt --addon-dir ..\f5
 
 若同一异版包还缺少版本下限，预检和逐包读回都会将它同时列入 `version_conflicts` 和 `floor_review.missing_floor`。已启用的包还会列入 `floor_review.active_without_floor`。版本冲突仍是首要包级错误，整批停止，不建议另选批次。只读核对原包、启用回执和 `addon_floors`，保留现状。
 
+若同一次读回还发现其他包内容不符、下限不匹配或记录异常，请一并查看 `package_errors` 中的包名和原因。例如 `storage-pro` 变为异版而 `vpn-mesh` 的下限偏低时，报告会保留前者的版本冲突和后者的下限错误。工具撤销这些包在 `already_present` 或 `imported` 中的确认，按原选择顺序列回 `pending`。续跑会重新预检，不能根据旧报告推定成功。
+
 ## 主机回归与火绒告警整改
 
 此前临时验收脚本调用真实商店的 `apply_addon_archive`。该函数在调用管理器前就会写出载荷，模拟管理器仍会让 Windows 接触真实 Linux 客户端。停止此做法，不再重放历史暂存脚本。宿主不恢复隔离文件、不调整杀毒策略、不复制或改名隐藏程序。
@@ -216,6 +218,9 @@ python scripts/kit.py addons --profile 2-dual-stock-openwrt --addon-dir .\export
 ```powershell
 $report = Get-Content -LiteralPath .\optional-addons.json -Raw -Encoding UTF8 | ConvertFrom-Json
 $report.status
+$report.pending
+$report.version_conflicts
+$report.package_errors | ConvertTo-Json
 $report.floor_review | ConvertTo-Json -Depth 4
 ```
 
@@ -223,8 +228,8 @@ $report.floor_review | ConvertTo-Json -Depth 4
 | --- | --- |
 | `phase` | `preflight` 表示预检时包已存在，本批尚未导入。可能来自历史安装或上一次中断。`readback` 表示本轮导入后的读回发现缺记录，可能已写入部分包，立即停止。 |
 | `missing_floor`、`active_without_floor` | 前者列出已存且缺下限的包，后者为其中已启用的包。两者都要保留原状。 |
-| `blocked_by_dependency` | 缺下限的前置包会连带阻止依赖它的新包。例如 `bluetooth` 缺记录时，单选 `bt-pan` 或 `bt-extras` 仍会带上该前置包。 |
-| `new_batch_candidates` | 仅预检列出尚未安装、未启用且没有上述依赖冲突的新包。空列表表示无候选或仍需预检。候选仍需重新核验空间、内核及商店。 |
+| `blocked_by_dependency` | 缺下限的前置包会连带阻止依赖它的新包。例如 `bluetooth` 缺记录时，待装的 `bt-pan` 和 `bt-extras` 仍受阻。同时出现异版或管理器拦截时也保留这项归因。 |
+| `new_batch_candidates` | 仅预检列出尚未安装、未启用且没有上述依赖冲突的新包。存在组件拦截、版本冲突或其他包级错误时，以及读回阶段，均不列候选。候选仍需重新核验空间、内核及商店。 |
 
 `pending` 包含所有尚未确认完成的选择，不能照抄为重试包单。若没有 `floor_review`，按实际错误处理。下限类型异常、版本不符、内容冲突、事务未完成等仍然停止。
 

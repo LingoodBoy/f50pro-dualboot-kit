@@ -2121,7 +2121,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "cause": "刷机工具不会覆盖已有扩展。请查看 optional-addons.json 的 version_conflicts。",
             "steps": [
                 "保留现状，只读核对 NFS 导出文件或 IPsec 插件链接归属。请勿启用、停用、升级或回退旧包。",
-                "同时核对 floor_review 中的缺失下限记录。不要为此重装或重刷。",
+                "若报告含 package_errors 或 floor_review，请一并核对包级错误、缺失下限和受影响的依赖。勿重装或重刷。",
             ],
             "fix_action": "export_diag",
             "fix_label": "导出脱敏诊断报告",

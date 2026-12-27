@@ -2234,7 +2234,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                        command=toggle_addons).pack(anchor="w", pady=4)
             ttk.Label(panel, text="仅方案 2 / 3，收起保留勾选。导入后不启用。蓝牙自动补依赖，Stage 3 需 268 模块。",
                       style="Muted.TLabel").pack(anchor="w")
-            ttk.Label(panel, text="已存包缺版本下限会停止整批。请将未安装的新包单独勾选并重新预览。",
+            ttk.Label(panel, text="已存包缺版本下限会停止整批。仅当报告列出可另选的新包时才可分批。",
                       style="Muted.TLabel").pack(anchor="w")
             location = tk.Frame(panel, bg=PALETTE["card"])
             location.pack(fill="x", pady=4)
