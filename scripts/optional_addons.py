@@ -671,12 +671,12 @@ class _PackageReviewRequired(RuntimeError):
     """Report independent findings from a single snapshot before stopping the batch."""
 
     def __init__(self, missing: list[str], conflicts: list[str], errors: dict[str, str],
-                 pending: list[Package], info: dict, readback: bool):
+                 absent: list[Package], info: dict, readback: bool):
         self.conflicts = conflicts
         self.errors = errors
-        self.unconfirmed = set(missing + conflicts) | set(errors) | {p.name for p in pending}
+        self.unconfirmed = set(missing + conflicts) | set(errors) | {p.name for p in absent}
         candidates, blocked = [], []
-        for p in pending:
+        for p in absent:
             if missing and any(dep in missing for dep in p.manifest["requires_addons"]):
                 blocked.append(p.name)
             elif not readback and not conflicts and not errors:
@@ -705,12 +705,23 @@ class _PackageReviewRequired(RuntimeError):
         super().__init__(message)
 
 
+def _valid_pack_record(record: object) -> bool:
+    """Check the shape returned by files_for, independently of the selected version."""
+    if not isinstance(record, dict):
+        return False
+    version, payload = record.get("version"), record.get("payload")
+    return (isinstance(version, str) and bool(version.strip())
+            and isinstance(payload, str) and re.fullmatch(r"[0-9a-f]{64}", payload) is not None
+            and all(isinstance(values, list) and all(isinstance(v, str) and v.strip() for v in values)
+                    for values in (record.get("requires"), record.get("paths"))))
+
+
 def _check_items(info: dict, packages: list[Package], *, readback: bool = False) -> list[Package]:
     if info.get("key") != hashlib.sha256(_publisher()).hexdigest():
         raise RuntimeError("商店公钥与受信发布者不符")
     if not isinstance(info.get("items"), dict):
         raise RuntimeError("商店读回记录不完整，请只读核对")
-    pending = []
+    absent = []
     missing = []
     conflicts = []
     errors = {}
@@ -722,35 +733,46 @@ def _check_items(info: dict, packages: list[Package], *, readback: bool = False)
             errors[p.name] = "商店读回记录不完整，请只读核对"
             continue
         current = state["pack"]
-        conflict = (p.name in OWNERSHIP_CHECKS and isinstance(current, dict)
-                    and isinstance(current.get("version"), str) and current["version"] != p.pin.version)
+        # A readable version conflict still blocks the batch even when another
+        # field is malformed. Missing-floor evidence requires a complete record.
+        version = current.get("version") if isinstance(current, dict) else None
+        conflict = (p.name in OWNERSHIP_CHECKS and isinstance(version, str)
+                    and bool(version.strip()) and version != p.pin.version)
         if conflict:
             conflicts.append(p.name)
+        # Absence is evidence for dependency reporting even if this package's
+        # own floor prevents import. Never infer presence from a broken record.
+        if current is None:
+            if state["active"]:
+                errors[p.name] = "启用记录与商店包不一致，请只读核对"
+                continue
+            absent.append(p)
+        elif not _valid_pack_record(current):
+            errors[p.name] = "商店包内容记录不完整，请只读核对"
+            continue
         floor = state.get("floor", "")
         if not isinstance(floor, str):
             errors[p.name] = "版本下限读回类型异常，请只读核对商店记录"
             continue
-        if current is None and state["active"] is False:
+        if current is None:
             if floor and floor != p.pin.version and not _older_floor(floor, p.pin.version):
                 errors[p.name] = "版本下限无效或不允许本次导入，拒绝降级"
-            else:
-                pending.append(p)
             continue
-        if not conflict and (not isinstance(current, dict) or current.get("version") != p.pin.version
-                             or current.get("payload") != _payload_digest(p.manifest["files"])
-                             or current.get("requires") != p.manifest["requires_addons"]
-                             or current.get("paths") != p.manifest["requires_paths"]):
-            errors[p.name] = "已有版本或内容不一致，不会覆盖，先在商店核对"
-            continue
-        # The store switches the pack before persisting addon_floors. Apply
-        # the same completion rule on resume and on every batch readback.
+        # The store switches the pack before persisting addon_floors. A
+        # different installed version or payload can also lack that record.
         if not floor:
             missing.append(p.name)
-        elif not conflict and floor != p.pin.version:
+        if conflict:
+            continue
+        if (current["version"] != p.pin.version or current["payload"] != _payload_digest(p.manifest["files"])
+                or current["requires"] != p.manifest["requires_addons"]
+                or current["paths"] != p.manifest["requires_paths"]):
+            errors[p.name] = "已有版本或内容不一致，不会覆盖，先在商店核对"
+        elif floor and floor != p.pin.version:
             errors[p.name] = "版本下限与已存包不符，导入未确认。请只读核对商店记录"
     if missing or conflicts or errors:
-        raise _PackageReviewRequired(missing, conflicts, errors, pending, info, readback)
-    return pending
+        raise _PackageReviewRequired(missing, conflicts, errors, absent, info, readback)
+    return absent
 
 
 def _record_package_review(report: dict, packages: list[Package], error: _PackageReviewRequired) -> None:

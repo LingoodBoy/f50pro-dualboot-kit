@@ -798,6 +798,133 @@ def test_legacy_floor_dependency_does_not_become_a_retry_candidate(tmp_path, mon
     assert info == before
 
 
+def _dependency_snapshot():
+    names = ["task-scheduler", "storage-pro", "bluetooth", "bt-pan", "bt-extras", "nas-share"]
+    packs = [oa.Package(n, oa.CATALOG[n], INERT,
+                        dict(files=[], requires_paths=[], requires_addons=["bluetooth"] if n in oa.BT else []),
+                        len(INERT)) for n in names]
+    info = _runtime(packs)
+    for p in packs[1:3]:
+        info["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
+    return packs, info
+
+
+@pytest.mark.parametrize("fault", ["payload", "version", "paths", "requires", "child_floor", "child_type",
+                                   "both", "no_conflict"])
+@pytest.mark.parametrize("blocked", [False, True])
+@pytest.mark.parametrize("readback", [False, True])
+@pytest.mark.parametrize("active", [False, True])
+def test_floor_dependency_facts_survive_independent_errors(tmp_path, monkeypatch, fault, blocked, readback, active):
+    from gui.diagnostics import diagnose_failure
+
+    packs, initial = _dependency_snapshot()
+    initial["items"]["bluetooth"]["active"] = active
+    observed = deepcopy(initial)
+    items = observed["items"]
+    if blocked:
+        observed["manager"] = OBSERVED_MANAGER
+    if readback:
+        items["task-scheduler"].update(pack=_existing(packs[0]), floor=packs[0].pin.version)
+    if fault != "no_conflict":
+        items["storage-pro"]["pack"]["version"] = items["storage-pro"]["floor"] = "1.0.3-hardened"
+    parent = items["bluetooth"]
+    if active:
+        del parent["floor"]
+    else:
+        parent["floor"] = ""
+    errors = set()
+    if fault in ("payload", "version", "paths", "requires", "both", "no_conflict"):
+        key = fault if fault in ("version", "paths", "requires") else "payload"
+        parent["pack"][key] = dict(version="1.0.1-hardened", payload="f"*64, paths=["/old"],
+                                   requires=["legacy"])[key]
+        errors.add("bluetooth")
+    if fault in ("child_floor", "child_type", "both", "no_conflict"):
+        items["bt-pan"]["floor"] = ["private detail"] if fault == "child_type" else "9.0.0-hardened"
+        errors.add("bt-pan")
+    if fault == "both":
+        items["bt-extras"]["floor"] = "invalid"
+        errors.add("bt-extras")
+    before = deepcopy(observed)
+    calls = []
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(initial) if readback and not calls else observed)
+    monkeypatch.setattr(oa, "_transfer", lambda ssh, p, info: calls.append(p.name))
+    path = tmp_path / "report.json"
+    for order in (packs, [packs[0], *reversed(packs[1:])]):
+        calls.clear()
+        for retry in (False, True):
+            with pytest.raises(RuntimeError) as exc:
+                oa.install(None, order, path, PROFILE, "1"*64, "a")
+            saved = json.loads(path.read_bytes())
+            assert saved["status"] == "INCOMPLETE" and saved["notice"] == str(exc.value)
+            assert "单独选择" not in saved["notice"] and "private detail" not in path.read_text("utf8")
+            assert set(saved["package_errors"]) == errors
+            if fault != "no_conflict":
+                assert saved["version_conflicts"] == ["storage-pro"]
+                assert diagnose_failure(saved["notice"])["code"] == (
+                    "ADDON_MANAGER_BLOCKED" if blocked else "ADDON_VERSION_CONFLICT")
+            else:
+                assert "version_conflicts" not in saved
+            review = saved["floor_review"]
+            assert review["phase"] == ("readback" if readback and not retry else "preflight")
+            assert review["missing_floor"] == ["bluetooth"]
+            assert review["active_without_floor"] == (["bluetooth"] if active else [])
+            assert review["blocked_by_dependency"] == [p.name for p in order if p.name in oa.BT]
+            assert not review["new_batch_candidates"]
+            assert "bluetooth" in saved["pending"] and "bluetooth" not in saved["already_present"]
+            assert not saved["imported"] and observed == before
+            assert calls == (["task-scheduler"] if readback else [])
+
+
+@pytest.mark.parametrize("fault", ["absent", "active_without_pack", "missing_pack", "bad_active", "bad_pack",
+                                   "version", "payload", "requires", "paths", "missing_payload", "floor_type"])
+@pytest.mark.parametrize("name", ["bluetooth", "storage-pro"])
+def test_floor_dependency_facts_require_valid_installed_record(tmp_path, monkeypatch, fault, name):
+    packs, info = _dependency_snapshot()
+    state = info["items"][name]
+    state["floor"] = ""
+    state["pack"]["version"] = "1.0.1-hardened"
+    if fault in ("absent", "active_without_pack"):
+        state.update(pack=None, active=fault == "active_without_pack")
+    elif fault == "bad_active":
+        state["active"] = 0
+    elif fault == "missing_pack":
+        del state["pack"]
+    elif fault == "bad_pack":
+        state["pack"] = []
+    elif fault == "missing_payload":
+        del state["pack"]["payload"]
+    elif fault == "floor_type":
+        state["floor"] = False
+    else:
+        state["pack"][fault] = dict(version="", payload="not-a-digest", requires=[False], paths=None)[fault]
+    # A separate blocker prevents a genuinely absent package from being transferred.
+    info["items"]["nas-share"]["floor"] = "9.0.0"
+    monkeypatch.setattr(oa, "_probe", lambda *a: deepcopy(info))
+    monkeypatch.setattr(oa, "_transfer", lambda *a: pytest.fail("unconfirmed installation"))
+    path = tmp_path / "report.json"
+    with pytest.raises(RuntimeError):
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    assert saved["status"] == "INCOMPLETE" and "floor_review" not in saved
+    assert name in saved["pending"] and (name in saved["package_errors"]) == (fault != "absent")
+    if name == "storage-pro" and fault in ("payload", "paths", "requires", "missing_payload", "floor_type"):
+        assert saved["version_conflicts"] == [name] and saved["notice"].startswith("ADDON_VERSION_CONFLICT")
+
+
+@pytest.mark.parametrize("state", [None, {}, dict(active=True, pack=None), dict(active=0, pack=None),
+                                   dict(active=False, pack={}), dict(active=False, pack=[])])
+def test_floor_dependency_facts_require_confirmed_absence_for_child(state):
+    packs, info = _dependency_snapshot()
+    info["items"]["bluetooth"]["floor"] = ""
+    info["items"]["bt-pan"] = state
+    with pytest.raises(oa._PackageReviewRequired) as exc:
+        oa._check_items(info, packs)
+    assert "bt-pan" in exc.value.errors
+    assert exc.value.review["blocked_by_dependency"] == ["bt-extras"]
+    assert exc.value.review["missing_floor"] == ["bluetooth"]
+    assert not exc.value.review["new_batch_candidates"]
+
+
 @pytest.mark.parametrize("preexisting", [True, False])
 def test_legacy_floor_loss_during_readback_stops_batch(tmp_path, monkeypatch, bundle, preexisting):
     packs = _packages(bundle, tmp_path, "nas-share", "terminal-qos", "task-scheduler")

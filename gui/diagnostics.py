@@ -2107,7 +2107,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
                 "title": target + "未通过摘要核对，扩展导入已停止",
                 "cause": "完整运行环境未确认。包内容匹配、历史备份相同或另选新包都不能解除此次拦截。",
                 "steps": [
-                    "查看 optional-addons.json 的 component_review，分别核对管理器和商店，另查 floor_review。",
+                    "查看 optional-addons.json 的 component_review，分别核对管理器和商店。若有 package_errors 或 floor_review，请一并核对。",
                     "用 check-addon-components 离线比对已有证据。保留原文件和配置，交维护人员核实签名来源，不替换、不重刷。",
                 ],
                 "fix_action": "export_diag",
