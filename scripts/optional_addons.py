@@ -57,8 +57,8 @@ class Pin(NamedTuple):
     sha256: str
 
 
-# Pinned subset of modular docs/optional-addons.json at 6972ee2.
-CATALOG_SHA256 = "d6fe95f26d7ca4a7612227e1e1e744bb3fc51fb6186869f94663e3c8c0999b15"
+# Pinned subset of modular docs/optional-addons.json at b58da90.
+CATALOG_SHA256 = "20056fcb553cb670256a147fb009fa81a68437f722f1a924a4f0b8cae66f9bf4"
 # Do not select a historical package if a current candidate is missing.
 CATALOG = {
     "task-scheduler": Pin("1.0.0-hardened", 21140, "8b4e0c4a19cf6f78e44be83bfb3ec3c718c7bf6245667a4ae6fe8b5111a8f451"),
@@ -74,7 +74,7 @@ CATALOG = {
     "vpn-mesh": Pin("1.0.3-hardened", 1092866, "b12f215688cd26cefc70af7a4945022fd5b093add27ae98ae5c0086e38484498"),
     "bt-extras": Pin("1.0.2-hardened", 16275, "862332706ddea7f1571f526e6fc8d567ca69af44f46eb5727913c38c8bc329ac"),
     "usb-peripherals": Pin("1.0.2-hardened", 668099, "f99abe9d19052b3c0e9ae0d0545c021f22ee1bdd28333d120604fb9b39073464"),
-    "storage-pro": Pin("1.0.3-hardened", 4098039, "31a2aac03b19820c0358408d80ceaa9b5c056ba7a1d596b19265479b560e92bc"),
+    "storage-pro": Pin("1.0.4-hardened", 4098651, "dde8d8a2b4ef8f42dd2841e46c1ce3b734d7f3ca130023098ff99bcec3e362ab"),
     "hw-lab": Pin("1.0.1-hardened", 542216, "2623d9ceea7a78a12da50fc149c09a46b8d373909498908be56e57699db3ab50"),
     "bluetooth": Pin("1.0.2-hardened", 2665303, "9cb65a42ca3b97fbf4e3dd430a752d49078d300431cecdfa8ed8359225004bcc"),
 }
