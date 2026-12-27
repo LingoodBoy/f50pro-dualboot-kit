@@ -686,7 +686,7 @@ class _PackageReviewRequired(RuntimeError):
             message = ("ADDON_VERSION_CONFLICT 已存包与候选版本不同，整批停止，不会覆盖 " + "、".join(conflicts)
                        + "。保留现状，只读核对路径归属，勿启用、停用或回退旧包。")
             if missing:
-                message += "另有已存包缺版本下限，涉及 " + "、".join(missing) + "。"
+                message += "缺少版本下限的已存包有 " + "、".join(missing) + "。"
             super().__init__(message)
             return
         reason = ("本轮读回时缺少版本下限，已停止后续导入。" if readback else
@@ -720,6 +720,9 @@ def _check_items(info: dict, packages: list[Package], *, readback: bool = False)
                 raise RuntimeError(f"{p.name} 版本下限无效或不允许本次导入，拒绝降级")
             pending.append(p)
             continue
+        # An installed pack can have both a version conflict and no floor.
+        if not floor:
+            missing.append(p.name)
         if (p.name in OWNERSHIP_CHECKS and isinstance(current, dict)
                 and isinstance(current.get("version"), str) and current["version"] != p.pin.version):
             conflicts.append(p.name)
@@ -731,9 +734,7 @@ def _check_items(info: dict, packages: list[Package], *, readback: bool = False)
             raise RuntimeError(f"{p.name} 已有版本或内容不一致，不会覆盖，先在商店核对")
         # The store switches the pack before persisting addon_floors. Apply
         # the same completion rule on resume and on every batch readback.
-        if not floor:
-            missing.append(p.name)
-        elif floor != p.pin.version:
+        if floor and floor != p.pin.version:
             raise RuntimeError(f"{p.name} 版本下限与已存包不符，导入未确认。请只读核对商店记录")
     if missing or conflicts:
         raise _PackageReviewRequired(missing, conflicts, pending, info, readback)

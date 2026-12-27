@@ -6,6 +6,7 @@
 
 | 编号 | 原因与整改 | 复核边界 |
 | --- | --- | --- |
+| KIT-ADDON-06 | ②在 `7a80034` 复现，`639f7f5` 仍漏报。异版分支提前跳过同包的缺下限检查。现在预检和逐包读回同时记录 `storage-pro` 或 `vpn-mesh` 的两项问题，冲突优先，整批停止。 | `tests/test_optional_addons.py -k same_package`。覆盖下限空串和缺字段、启用与未启用、撤销确认和续跑。无分批建议，不改候选包、签名或受信条件。见[只读核对](optional-addons.md#storage-pro-与-vpn-mesh-的本地候选)。 |
 | KIT-ADDON-05 | 工具 `7a80034` 接入的两份 1.0.2 已撤出候选。②复现 NFS 记账、再次启用和 VPN 同目标链接替换缺陷。现按③ `6972ee2` 将 `storage-pro` 和 `vpn-mesh` 固定到 `1.0.3-hardened`。其余 14 项不变。 | `tests/test_optional_addons.py -k ownership`。同一发布者的旧签名不能替代新包。续跑仍拒绝旧版覆盖，保留管理器、挂载和下限保护。见[候选边界](optional-addons.md#storage-pro-与-vpn-mesh-的本地候选)。待②复核本次工具接入，未实机升级。 |
 | KIT-ADDON-04 | ③复测挂载通过，商店已识别。管理器与 5 份备份清单一致，但同模块仓 `2ed5f74` 有 5 处实质差异，来源待证。拆分管理器、商店和包级诊断，与 KIT-ADDON-03 一起报告。组件未通过时停止整批，禁止建议另批。 | `tests/test_optional_addons.py -k component`。见[只读诊断](optional-addons.md#管理器和商店的只读诊断)。未增加受信摘要，未替换设备文件。 |
 | KIT-ADDON-03 | 合并③的 `kit-legacy.json` 和②复核。8 个已启用 Stage 2 旧包的 79 个文件与受信清单相符，但没有下限。沿用 `e9e66c2` 的失败保护，预检和逐包读回分别记录缺失项，混选整批停止，单列无冲突的新包候选。 | `tests/test_optional_addons.py -k floor`。匹配的 bluetooth 前置包另计，FRP 未核验。不推断安装成功，不代填、不重装、不清事务。见[只读核对与分批指引](optional-addons.md#已存包缺版本下限时怎么处理)。 |

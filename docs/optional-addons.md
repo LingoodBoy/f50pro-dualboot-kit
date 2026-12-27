@@ -39,6 +39,8 @@ python -B scripts/kit.py addons --profile 2-dual-stock-openwrt --addon-dir ..\f5
 
 原设备的两个包均为 `1.0.1-hardened`。选中异版时整批停止，`version_conflicts` 列出包名，状态为 `INCOMPLETE`。即使已启用、配置为空或存在历史回执也不会覆盖。管理器未识别时仍优先报告组件拦截，`package_evidence` 可同时显示 `VERSION_CONFLICT`，另查 `floor_review`。不以改选其他包绕过阻断。
 
+若同一异版包还缺少版本下限，预检和逐包读回都会将它同时列入 `version_conflicts` 和 `floor_review.missing_floor`。已启用的包还会列入 `floor_review.active_without_floor`。版本冲突仍是首要包级错误，整批停止，不建议另选批次。只读核对原包、启用回执和 `addon_floors`，保留现状。
+
 ## 主机回归与火绒告警整改
 
 此前临时验收脚本调用真实商店的 `apply_addon_archive`。该函数在调用管理器前就会写出载荷，模拟管理器仍会让 Windows 接触真实 Linux 客户端。停止此做法，不再重放历史暂存脚本。宿主不恢复隔离文件、不调整杀毒策略、不复制或改名隐藏程序。

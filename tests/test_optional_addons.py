@@ -1130,6 +1130,7 @@ def test_ownership_no_overwrite_or_implicit_upgrade(tmp_path, bundle, monkeypatc
             oa.install(None, order, path, PROFILE, "1"*64, "a")
         saved = json.loads(path.read_bytes())
         assert set(saved["version_conflicts"]) == set(OWNERSHIP_IDS)
+        assert "floor_review" not in saved
         assert all(name in str(err.value) for name in OWNERSHIP_IDS)
         assert saved["status"] == "INCOMPLETE" and not saved["imported"] and not saved["already_present"]
         code = diagnose_failure(str(err.value))["code"]
@@ -1199,6 +1200,49 @@ def test_ownership_mixed_version_conflicts_and_missing_floor(tmp_path, bundle, m
     assert saved["floor_review"]["missing_floor"] == ["nas-share"]
     assert saved["floor_review"]["new_batch_candidates"] == []
     assert saved["status"] == "INCOMPLETE" and info == before
+
+
+@pytest.mark.parametrize("name", OWNERSHIP_IDS)
+@pytest.mark.parametrize("active", [True, False])
+@pytest.mark.parametrize("readback", [True, False])
+@pytest.mark.parametrize("omit_floor", [False, True])
+def test_ownership_same_package_version_conflict_and_missing_floor(
+        tmp_path, monkeypatch, name, active, readback, omit_floor):
+    from gui.diagnostics import diagnose_failure
+
+    names = [name, "task-scheduler", "nas-share"]
+    packs = [oa.Package(n, oa.CATALOG[n], INERT, dict(files=[], requires_paths=[], requires_addons=[]),
+                        len(INERT)) for n in names]
+    initial = _runtime(packs)
+    initial["items"][name].update(active=active, pack=_existing(packs[0]), floor=packs[0].pin.version)
+    observed = deepcopy(initial)
+    item = observed["items"][name]
+    item["pack"]["version"] = "1.0.1-hardened"
+    if omit_floor:
+        del item["floor"]
+    else:
+        item["floor"] = ""
+    if readback:
+        observed["items"][names[1]].update(pack=_existing(packs[1]), floor=packs[1].pin.version)
+    before = deepcopy(observed)
+    transfers = []
+    monkeypatch.setattr(oa, "_probe", lambda *a: initial if readback and not transfers else observed)
+    monkeypatch.setattr(oa, "_transfer", lambda ssh, p, info: transfers.append(p.name))
+    path = tmp_path / "report.json"
+    for attempt in range(2):
+        with pytest.raises(oa._PackageReviewRequired) as error:
+            oa.install(None, packs, path, PROFILE, "1"*64, "a")
+        saved = json.loads(path.read_bytes())
+        assert saved["status"] == "INCOMPLETE" and saved["version_conflicts"] == [name]
+        assert saved["notice"] == str(error.value) and "单独选择" not in saved["notice"]
+        assert diagnose_failure(saved["notice"])["code"] == "ADDON_VERSION_CONFLICT"
+        assert saved["already_present"] == saved["imported"] == [] and saved["pending"] == names
+        assert transfers == (["task-scheduler"] if readback else []) and observed == before
+        review = saved["floor_review"]
+        assert review["phase"] == ("readback" if readback and not attempt else "preflight")
+        assert review["missing_floor"] == [name]
+        assert review["active_without_floor"] == ([name] if active else [])
+        assert review["new_batch_candidates"] == []
 
 
 def test_ownership_readback_revokes_disputed_pack(tmp_path, bundle, monkeypatch):
