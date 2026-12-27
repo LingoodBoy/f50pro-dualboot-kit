@@ -523,7 +523,10 @@ def mount_check_script() -> str:
 # Only ENOENT proves absence. Predicates such as lexists and glob can hide
 # lookup or enumeration errors. Use the same rule just before store apply.
 _STORE_PATHS = r"""
-import stat
+import re, stat
+def check(test):
+    if not test:
+        raise ValueError('unverified store')
 def present(p, kind):
     try:
         mode = os.lstat(p).st_mode
@@ -532,13 +535,29 @@ def present(p, kind):
     if not kind(mode):
         raise ValueError('unexpected store path type')
     return True
+def entries(directory):
+    with os.scandir(directory) as scan:
+        return [directory / entry.name for entry in scan]
+def current_root(state):
+    marker = Path('/etc/f50pro-rootfs-id')
+    check(present(marker, stat.S_ISREG))
+    rid = marker.read_bytes().decode().strip()
+    check(re.fullmatch('[0-9a-f]{16,64}', rid))
+    root = state / 'rootfs' / rid
+    check(present(root.parent, stat.S_ISDIR) and present(root, stat.S_ISDIR))
+    return root
+def check_transactions(state, root):
+    check(not present(state / 'pack-switch.json', stat.S_ISREG))
+    intents = root / 'intents'
+    if present(intents, stat.S_ISDIR):
+        check(not any(p.name.endswith('.json') for p in entries(intents)))
 """
 
 
 # Query files directly. Even 'list' on the manager can replay a journal.
 # Return only non-sensitive compatibility evidence, never raw config or credentials.
 _PROBE = _MOUNT_PROBE + _STORE_PATHS + r"""
-import base64, re
+import base64
 params = json.loads(sys.argv[1])
 base = Path('/mnt/mu300-disk/addons')
 state = base / 'state'
@@ -558,12 +577,6 @@ def component(p, executable=False):
         return None
 def load(p):
     return json.loads(regular(p))
-def check(test):
-    if not test:
-        raise ValueError('unverified store')
-def entries(directory):
-    with os.scandir(directory) as scan:
-        return [directory / entry.name for entry in scan]
 def payload_paths(directory):
     for child in entries(directory):
         mode = child.lstat().st_mode
@@ -593,14 +606,9 @@ def files_for(p):
     check(not remaining)
     return dict(version=doc['version'], payload=sha(json.dumps(sorted(rows), separators=(',', ':')).encode()),
                 requires=doc.get('requires_addons', []), paths=doc.get('requires_paths', []))
-rid = regular(Path('/etc/f50pro-rootfs-id')).decode().strip()
-check(re.fullmatch('[0-9a-f]{16,64}', rid))
-root = state / 'rootfs' / rid
+root = current_root(state)
 check(all(stat.S_ISDIR(p.lstat().st_mode) and p.resolve(strict=True) == p for p in (base, state, base/'packs', root)))
-check(not present(state / 'pack-switch.json', stat.S_ISREG))
-intents = root / 'intents'
-if present(intents, stat.S_ISDIR):
-    check(not any(p.name.endswith('.json') for p in entries(intents)))
+check_transactions(state, root)
 check(os.access('/usr/bin/usign', os.X_OK))
 key = base64.b64decode(regular(cfg/'pubkey.usign').splitlines()[1], validate=True)
 enabled = regular(state/'enabled.list')
@@ -616,7 +624,7 @@ for name in params['names']:
     receipt = has_receipts and present(installed / (name + '.json'), stat.S_ISREG)
     check((name in active) == receipt and (found or not receipt))
     items[name] = dict(active=name in active, floor=floors.get(name, ''), pack=files_for(p) if found else None)
-out = dict(root=sha(rid.encode()), enabled=sha(enabled), items=items, key=sha(key), mount=mount_token,
+out = dict(root=sha(root.name.encode()), enabled=sha(enabled), items=items, key=sha(key), mount=mount_token,
            manager=component(base/'bin/f50pro-addon', executable=True),
            store=component(Path('/usr/libexec/f50pro-addon-store.py')),
            boot=regular(Path('/proc/sys/kernel/random/boot_id')).decode().strip())
@@ -655,8 +663,53 @@ print(json.dumps(out))
 """
 
 
+_BEFORE_APPLY = _MOUNT_PROBE + _STORE_PATHS + r"""
+if mount_token != sys.argv[1]:
+    raise SystemExit(42)
+base = Path('/mnt/mu300-disk/addons')
+state = base / 'state'
+try:
+    root = current_root(state)
+    check(hashlib.sha256(root.name.encode()).hexdigest() == sys.argv[2])
+    check_transactions(state, root)
+    check(not present(base / 'packs' / sys.argv[3], stat.S_ISDIR))
+except (OSError, ValueError):
+    raise SystemExit(43)
+"""
+
+
 class _ProbeRefused(RuntimeError):
     """Local diagnostics only. Never persist remote stdout or stderr."""
+
+    def __init__(self, phase: str, reason: str):
+        self.phase = phase
+        status = {
+            "preflight": "预检未完成，本批尚未开始导入。",
+            "before_apply": "本包尚未调用商店，先前的包仍需按报告核对。",
+            "apply_unknown": "商店调用结果不明，本包可能已写入。",
+            "readback": "商店调用后读回失败，本包可能已写入。",
+        }[phase]
+        super().__init__(f"ADDON_PROBE_FAILED [{phase}] {status}{reason}。请保留现场，只读核查，勿重传。")
+
+
+def _remote_command(ssh, cmd: str, phase: str, timeout: float) -> tuple[int, str]:
+    # ssh_run may include the whole command and both streams in an exception,
+    # even with check=False. Translate outside the handler to drop its context.
+    try:
+        rc, output, _ = po.ssh_run(ssh, cmd, timeout=timeout, check=False)
+        if type(rc) is int and rc >= 0 and isinstance(output, str):
+            return rc, output
+    except Exception:
+        pass
+    raise _ProbeRefused(phase, "未取得有效的远端执行状态")
+
+
+def _reply(text: str, phase: str):
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        pass
+    raise _ProbeRefused(phase, "商店响应不完整")
 
 
 def _valid_mount_token(token: object) -> bool:
@@ -670,18 +723,16 @@ def _probe(ssh, packages: list[Package], full: bool, slot: str = "") -> dict:
     # Quoted stdin keeps the combined probe literal without expanding every
     # single quote in the SSH command, including for multi-package requests.
     cmd = f"/usr/bin/python3 -I -B - {shlex.quote(params)} <<'PY'\n{_PROBE}\nPY"
-    rc, text, _ = po.ssh_run(ssh, cmd, timeout=120, check=False)
+    phase = "preflight" if full else "readback"
+    rc, text = _remote_command(ssh, cmd, phase, timeout=120)
     if rc == 42:
-        raise _ProbeRefused("ADDON_PROBE_FAILED 无法确认 /mnt/mu300-disk 与当前 OpenWrt 的读写挂载，请用 print-addon-mount-check 只读核对")
+        raise _ProbeRefused(phase, "无法确认 /mnt/mu300-disk 与当前 OpenWrt 的读写挂载，请用 print-addon-mount-check 只读核对")
     if rc:
-        raise _ProbeRefused("ADDON_PROBE_FAILED 未能核验当前槽内核、商店、公钥、启用记录或中断日志，请先只读核查")
-    try:
-        result = json.loads(text)
-    except ValueError:
-        raise _ProbeRefused("ADDON_PROBE_FAILED 商店探测结果不完整，请只读核查") from None
+        raise _ProbeRefused(phase, "未能核验当前槽内核、商店、公钥、启用记录或中断日志")
+    result = _reply(text, phase)
     token = result.get("mount") if isinstance(result, dict) else None
     if not _valid_mount_token(token):
-        raise _ProbeRefused("ADDON_PROBE_FAILED 缺少有效的商店挂载证据")
+        raise _ProbeRefused(phase, "缺少有效的商店挂载证据")
     return result
 
 
@@ -876,49 +927,61 @@ def _component_refusal(error: _ComponentRefusal, snapshot: dict, packages: list[
     return _ComponentRefusal(review)
 
 
-def _transfer(ssh, p: Package, initial: dict) -> None:
-    _, raw, _ = po.ssh_run(ssh, "umask 077; mktemp -d /tmp/f50pro-addon.XXXXXXXXXX")
-    folder = raw.strip()
-    if not re.fullmatch(r"/tmp/f50pro-addon\.[A-Za-z0-9]{6,10}", folder):
-        raise RuntimeError("无法建立扩展临时目录")
-    remote = folder + "/pack.tar.gz"
-    base = "/mnt/mu300-disk/addons"
+def _upload_archive(ssh, archive: bytes, remote: str) -> None:
     try:
         with contextlib.closing(po.open_remote_fs(ssh)) as fs:
-            po.sftp_put_bytes(fs, p.archive, remote, mode=0o600)
-        # An enabled pack would be resynced by upgrade-pack. Refuse a change
-        # during upload, including a package installed by another session.
-        def same(path: str, digest: str) -> str:
-            if not re.fullmatch("[0-9a-f]{64}", digest):
-                raise ValueError("无效的远程摘要")
-            return f'test "$(sha256sum {path} | cut -d" " -f1)" = {digest}'
+            po.sftp_put_bytes(fs, archive, remote, mode=0o600)
+        return
+    except Exception:
+        pass
+    raise _ProbeRefused("before_apply", "扩展暂存失败")
 
-        mount_guard = _MOUNT_PROBE + "if mount_token != sys.argv[1]: raise SystemExit(42)\n"
-        guard = mount_guard + _STORE_PATHS + f"""
-try:
-    if (present(Path('{base}/state/pack-switch.json'), stat.S_ISREG)
-            or present(Path('{base}/packs') / {p.name!r}, stat.S_ISDIR)):
-        raise SystemExit(43)
-except (OSError, ValueError):
-    raise SystemExit(43)
-"""
-        cmd = " && ".join([
-            same(remote, p.pin.sha256), same(STORE, initial["store"]),
-            same(base + "/bin/f50pro-addon", initial["manager"]),
-            same(base + "/state/enabled.list", initial["enabled"]),
-            f"/usr/bin/python3 -I -B -c {shlex.quote(guard)} {shlex.quote(initial['mount'])}",
-            f"/usr/bin/python3 -B {STORE} apply --pack {p.name} --file {remote}",
-        ])
-        rc, output, _ = po.ssh_run(ssh, cmd, timeout=240, check=False)
+
+def _apply_command(p: Package, initial: dict, remote: str) -> str:
+    base = "/mnt/mu300-disk/addons"
+
+    def same(path: str, digest: str) -> str:
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise _ProbeRefused("before_apply", "无效的远程摘要")
+        # Check the reader's exit status as well as the digest, without a pipe.
+        return f'{{ sum=$(sha256sum {shlex.quote(path)}) || exit 41; }} && test "${{sum%% *}}" = {digest}'
+
+    # Keep checks and apply in one remote invocation. Map *all* nonzero store
+    # exits to 44, so a store error cannot masquerade as a failed guard.
+    args = shlex.join([initial["mount"], initial["root"], p.name])
+    return " && ".join([
+        same(remote, p.pin.sha256), same(STORE, initial["store"]),
+        same(base + "/bin/f50pro-addon", initial["manager"]),
+        same(base + "/state/enabled.list", initial["enabled"]),
+        f"/usr/bin/python3 -I -B -c {shlex.quote(_BEFORE_APPLY)} {args}",
+        f"{{ /usr/bin/python3 -B {STORE} apply --pack {shlex.quote(p.name)} --file {shlex.quote(remote)} || exit 44; }}",
+    ])
+
+
+def _transfer(ssh, p: Package, initial: dict) -> None:
+    rc, raw = _remote_command(ssh, "umask 077; mktemp -d /tmp/f50pro-addon.XXXXXXXXXX", "before_apply", 60)
+    folder = raw.strip()
+    if rc or not re.fullmatch(r"/tmp/f50pro-addon\.[A-Za-z0-9]{6,10}", folder):
+        raise _ProbeRefused("before_apply", "无法建立扩展临时目录")
+    remote = folder + "/pack.tar.gz"
+    try:
+        cmd = _apply_command(p, initial, remote)
+        _upload_archive(ssh, p.archive, remote)
+        rc, output = _remote_command(ssh, cmd, "apply_unknown", timeout=240)
+        if rc in (1, 41):
+            raise _ProbeRefused("before_apply", "上传后摘要或写入前检查未通过")
         if rc == 42:
-            raise _ProbeRefused("ADDON_PROBE_FAILED 商店挂载已变化或无法核实，停止导入，请只读核对")
+            raise _ProbeRefused("before_apply", "商店挂载已变化或无法核实")
         if rc == 43:
-            raise _ProbeRefused("ADDON_PROBE_FAILED 无法确认没有切换事务及同名包，停止导入，请只读核查")
-        result = json.loads(output) if not rc else {}
-        if (result.get("ok") != 1 or result.get("id") != p.name or result.get("version") != p.pin.version
+            raise _ProbeRefused("before_apply", "当前根目录、事务或同名包检查未通过")
+        if rc:
+            raise _ProbeRefused("apply_unknown", "未取得商店成功回执")
+        result = _reply(output, "apply_unknown")
+        if (not isinstance(result, dict) or result.get("ok") != 1 or result.get("id") != p.name
+                or result.get("version") != p.pin.version
                 or result.get("action") != "upgraded_pack" or result.get("active_resynced") is not False
                 or result.get("previous_version") or result.get("pending_finalize_intent")):
-            raise RuntimeError(f"{p.name} 商店未确认仅导入新包，请核对后续跑")
+            raise _ProbeRefused("apply_unknown", f"{p.name} 商店未确认仅导入新包")
     finally:
         with contextlib.suppress(Exception):
             po.ssh_run(ssh, f"rm -f {remote} {folder}/.pack.tar.gz.tmp; rmdir {folder}", check=False)
@@ -935,7 +998,7 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
             yield
         except _ProbeRefused as error:
             # An unreadable store cannot contradict the last complete snapshot.
-            report.update(runtime_verified=False, notice=str(error))
+            report.update(runtime_verified=False, failure_phase=error.phase, notice=str(error))
             write_json(report_path, report)
             raise
 

@@ -74,32 +74,76 @@ python -B scripts/kit.py print-addon-mount-check
 
 选装检查与此脚本使用同一段逻辑。同一文件系统内的挂载可能使 `ismount` 返回假。检查读取当前进程的 `/proc/self/mountinfo`，要求 `/mnt/mu300-disk` 和 `/` 分别精确挂载同一 ext4 的 `/` 和 `/openwrt`。目录的挂载 ID 须与 `/proc/self/fdinfo` 相符，设备号须与实际目录相符，盘内 `openwrt` 须与当前根目录是同一目录。拒绝可疑链接、商店下的嵌套挂载、缺失或歧义记录、只读选项、只读文件系统或写入和目录访问权限不足。预检、导入前和读回还会比较本次会话的挂载身份。
 
-通过仅表示这些只读证据符合预期，实际写入能力、内核和商店仍需分别核验。继续在设备现有 OpenWrt 会话只读查看架构、发行版本、模块、商店与接口。下面的脚本不安装程序，不写文件，不收集设备标识、地址、凭据或完整配置。缺少 Python 或读取失败就记录缺口。
+通过仅表示这些只读证据符合预期，实际写入能力、内核和商店仍需分别核验。继续在设备现有 OpenWrt 会话只读查看架构、发行版本、模块、商店与接口。下面的脚本不安装程序，不写文件。仅在本机核对当前根编号，不输出设备标识、地址、凭据或完整配置。缺少 Python、脚本中断、输出不完整或出现 `pending True` 均须停止。此处保守检查所有根目录的事务，`pending False` 只表示本次未发现待处理事务。
 
 ```sh
 python3 -I -B - <<'PY'
-import hashlib, os
+import hashlib, os, re, stat
 from pathlib import Path
 
+def present(p, kind):
+    try:
+        mode = os.lstat(p).st_mode
+    except FileNotFoundError:
+        return False
+    if not kind(mode):
+        raise ValueError("unexpected path type")
+    return True
+
+def entries(directory):
+    if not present(directory, stat.S_ISDIR):
+        raise ValueError("required directory missing")
+    with os.scandir(directory) as scan:
+        return [directory / entry.name for entry in scan]
+
+def pending(state):
+    if not present(state, stat.S_ISDIR):
+        raise ValueError("state missing")
+    if present(state / "pack-switch.json", stat.S_ISREG):
+        return True
+    roots = entries(state / "rootfs")
+    if not roots:
+        raise ValueError("no root records")
+    for root in roots:
+        if not present(root, stat.S_ISDIR):
+            raise ValueError("root record missing")
+        intents = root / "intents"
+        if present(intents, stat.S_ISDIR):
+            if any(p.name.endswith(".json") for p in entries(intents)):
+                return True
+    return False
+
 def digest(p):
+    if not present(p, stat.S_ISREG):
+        raise ValueError("required file missing")
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
-u = os.uname()
-print("architecture", u.machine, "kernel", u.release)
-for s in Path("/etc/openwrt_release").read_text().splitlines():
-    if s.startswith(("DISTRIB_RELEASE=", "DISTRIB_TARGET=")):
-        print(s)
-modules = sorted((Path("/lib/modules") / u.release).glob("*.ko"))
-rows = "".join(f"{p.name} {digest(p)}\n" for p in modules)
-print("modules", len(modules), hashlib.sha256(rows.encode()).hexdigest())
-base = Path("/mnt/mu300-disk/addons")
-state = base / "state"
-for p in (Path("/sys/kernel/btf/vmlinux"), Path("/usr/libexec/f50pro-addon-store.py"),
-          base / "bin/f50pro-addon", state / "enabled.list"):
-    print(p.name, digest(p) if p.is_file() else "missing")
-udc = Path("/sys/class/udc")
-print("UDC", udc.is_dir() and any(udc.iterdir()))
-print("pending", os.path.lexists(state / "pack-switch.json") or any(state.glob("rootfs/*/intents/*.json")))
+try:
+    u = os.uname()
+    print("architecture", u.machine, "kernel", u.release)
+    for s in Path("/etc/openwrt_release").read_text().splitlines():
+        if s.startswith(("DISTRIB_RELEASE=", "DISTRIB_TARGET=")):
+            print(s)
+    modules = sorted(p for p in entries(Path("/lib/modules") / u.release) if p.name.endswith(".ko"))
+    rows = "".join(f"{p.name} {digest(p)}\n" for p in modules)
+    print("modules", len(modules), hashlib.sha256(rows.encode()).hexdigest())
+    base = Path("/mnt/mu300-disk/addons")
+    state = base / "state"
+    for p in (Path("/usr/libexec/f50pro-addon-store.py"), base / "bin/f50pro-addon", state / "enabled.list"):
+        print(p.name, digest(p))
+    btf = Path("/sys/kernel/btf/vmlinux")
+    print(btf.name, digest(btf) if present(btf, stat.S_ISREG) else "missing")
+    udc = Path("/sys/class/udc")
+    print("UDC", present(udc, stat.S_ISDIR) and bool(entries(udc)))
+    marker = Path("/etc/f50pro-rootfs-id")
+    if not present(marker, stat.S_ISREG):
+        raise ValueError("root marker missing")
+    rid = marker.read_bytes().decode().strip()
+    if not re.fullmatch("[0-9a-f]{16,64}", rid) or not present(state / "rootfs" / rid, stat.S_ISDIR):
+        raise ValueError("current root unavailable")
+    print("pending", pending(state))
+except (OSError, ValueError):
+    raise SystemExit("只读核对未完成，请保留现场并停止。") from None
 PY
 ```
 
@@ -121,13 +165,13 @@ python -B scripts/kit.py check-addon-components --evidence .\runtime-candidate-f
 
 ```sh
 /usr/bin/python3 -I -B - <<'PY'
-import hashlib, json, os
+import hashlib, json, os, stat
 from pathlib import Path
 
 def digest(path, executable=False):
     p = Path(path)
     try:
-        if not p.is_file() or p.resolve() != p or (executable and not os.access(p, os.X_OK)):
+        if not stat.S_ISREG(p.lstat().st_mode) or p.resolve(strict=True) != p or (executable and not os.access(p, os.X_OK)):
             return None
         return hashlib.sha256(p.read_bytes()).hexdigest()
     except (OSError, RuntimeError):
@@ -193,7 +237,16 @@ python scripts/kit.py addons --profile 2-dual-stock-openwrt --addon-dir .\export
 
 商店先切换包，再将版本下限写入 `/etc/f50pro-updater/version.json` 的 `addon_floors`。中断时即使文件完整，商店记录仍可能未写完。每次导入前、每包读回和续跑都重新核对整组选包。
 
-**遇到 `ADDON_PROBE_FAILED` 时暂停导入。** 探测未完成，或写入前无法确认挂载、事务和同名包状态。只读检查挂载、目录访问权限、包文件、`version.json`、启用回执、`pack-switch.json` 与 `intents` 目录。没有读取权限、存储报错、枚举中断或可疑链接均须停止。仅当可选路径明确不存在时，才按缺失处理。
+**遇到 `ADDON_PROBE_FAILED` 时暂停导入。** 报告中的 `failure_phase` 标明停止位置。出现超时、无退出码或回执损坏时，请勿重传或清事务。
+
+| `failure_phase` | 当前包的状态 |
+| --- | --- |
+| `preflight` | 预检未完成，本批尚未开始导入。 |
+| `before_apply` | 暂存或写入前检查失败，当前包尚未调用商店。先前的包仍按原报告核对。 |
+| `apply_unknown` | 导入请求已发起，未取得可靠回执，当前包可能已写入。不要根据通信错误推断商店一定执行或一定没有执行。 |
+| `readback` | 商店已返回成功回执，但读回未完成，当前包可能已写入。 |
+
+只读检查挂载、目录访问权限、包文件、`version.json`、启用回执、`pack-switch.json` 与当前根的 `intents` 目录。上传后、调用商店前会再核对四份摘要、挂载、当前根、事务和同名包。检查与写入之间仍有并发变化的可能，请勿同时操作商店。没有读取权限、存储报错、枚举中断或可疑链接均须停止。仅当可选路径明确不存在时，才按缺失处理。
 
 此时 `optional-addons.json` 保持 `INCOMPLETE`。先前已确认的包只代表上一次完整核对的结果。本轮传输后尚未核实的包仍在 `pending`，可能已经写入。不要据此认定未装、已消失或另选新批。请保留现场，不自动重传、不清事务。
 

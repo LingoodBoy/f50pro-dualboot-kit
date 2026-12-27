@@ -8,9 +8,12 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import tarfile
+import traceback
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -295,6 +298,183 @@ def test_probe_read_only(monkeypatch, bundle, tmp_path):
     assert "python3 -I -B - " in cmd and "pack-switch.json" in cmd and "frpc" in cmd
     assert cmd.endswith(f"<<'PY'\n{oa._PROBE}\nPY")
     assert " enable " not in cmd and " apply " not in cmd and "subprocess" not in cmd
+
+
+@pytest.mark.parametrize("stage", ["preflight", "first", "second"])
+@pytest.mark.parametrize("fault", ["timeout", "eof", "noexit", "channel", "negative", "missing_rc", "truncated"])
+def test_floor_probe_transport_failures(tmp_path, monkeypatch, stage, fault):
+    _transport_failure(tmp_path, monkeypatch, ["preflight", "first", "second"].index(stage), "probe", fault)
+
+
+@pytest.mark.parametrize("position", [1, 2])
+@pytest.mark.parametrize("mode,fault", [
+    ("prepare", "noexit"), ("prepare", "failed"), ("upload", "channel"), ("upload", "eof"),
+    ("guard", "digest"), ("guard", "reader"), ("guard", "mount"), ("guard", "transaction"),
+    ("apply", "noexit"), ("apply", "timeout"), ("apply", "eof"), ("apply", "channel"),
+    ("apply", "failed"), ("apply", "truncated"), ("apply", "incomplete"), ("apply", "array"),
+    ("apply", "resynced"), ("apply", "wrong_id"), ("apply", "negative"), ("apply", "missing_rc"),
+])
+def test_floor_store_transport_failures(tmp_path, monkeypatch, position, mode, fault):
+    _transport_failure(tmp_path, monkeypatch, position, mode, fault)
+
+
+def _transport_failure(tmp_path, monkeypatch, position, mode, fault):
+    from gui.diagnostics import diagnose_failure
+
+    packs, info = _dependency_snapshot()
+    # One existing package, two transfer positions and a later selection.
+    packs = [packs[2], packs[0], packs[5], packs[3]]
+    names = [p.name for p in packs]
+    probes, uploads, attempts, cleanups = [], [], [], []
+    marker = "synthetic-private-response"
+    original = oa.po.ssh_run
+
+    class NoExit:
+        def exec_command(self, cmd, timeout):
+            stdout = io.BytesIO((marker + "-stdout").encode())
+            stdout.channel = Mock()
+            stdout.channel.recv_exit_status.return_value = -1
+            return None, stdout, io.BytesIO((marker + "-stderr").encode())
+
+    def fail(cmd):
+        if fault in ("timeout", "eof", "channel"):
+            raise {"timeout": TimeoutError, "eof": EOFError, "channel": RuntimeError}[fault](marker + cmd)
+        if fault == "noexit":
+            return original(NoExit(), cmd, check=False)
+        if fault in ("truncated", "array", "incomplete"):
+            return 0, {"truncated": "{", "array": "[]", "incomplete": '{"ok":1}'}[fault], marker
+        code = dict(negative=-1, missing_rc=None, digest=1, reader=41, mount=42, transaction=43, failed=44)[fault]
+        return code, marker, marker
+
+    def run(ssh, cmd, **kwargs):
+        assert ssh is None
+        if oa._PROBE in cmd:
+            probes.append(len(attempts))
+            if mode == "probe" and len(attempts) == position:
+                return fail(cmd)
+            return 0, json.dumps(info), ""
+        if "mktemp -d" in cmd:
+            if mode == "prepare" and len(uploads) + 1 == position:
+                return fail(cmd)
+            return 0, "/tmp/f50pro-addon.1234567890", ""
+        if cmd.startswith("rm -f "):
+            cleanups.append(True)
+            return 0, "", ""
+        assert "apply --pack " in cmd
+        p = packs[len(uploads)]
+        if len(uploads) == position and mode == "guard":
+            return fail(cmd)
+        attempts.append(p.name)
+        info["items"][p.name].update(pack=_existing(p), floor=p.pin.version)
+        reply = dict(ok=1, id=p.name, version=p.pin.version, action="upgraded_pack", active_resynced=False)
+        if len(uploads) == position and mode == "apply":
+            if fault == "resynced":
+                reply["active_resynced"] = True
+            elif fault == "wrong_id":
+                reply["id"] = marker
+            else:
+                return fail(cmd)
+        return 0, json.dumps(reply), ""
+
+    def put(*args, **kwargs):
+        uploads.append(True)
+        if len(uploads) == position and mode == "upload":
+            fail("upload")
+
+    monkeypatch.setattr(oa.po, "ssh_run", run)
+    monkeypatch.setattr(oa.po, "open_remote_fs", lambda ssh: io.BytesIO())
+    monkeypatch.setattr(oa.po, "sftp_put_bytes", put)
+    path = tmp_path / "report.json"
+    with pytest.raises(RuntimeError, match="ADDON_PROBE_FAILED") as exc:
+        oa.install(None, packs, path, PROFILE, "1"*64, "a")
+    saved = json.loads(path.read_bytes())
+    detail = diagnose_failure(str(exc.value))
+    rendered = "".join(traceback.format_exception(exc.type, exc.value, exc.tb))
+    assert marker not in rendered + str(saved) + str(detail)
+    assert exc.value.__context__ is None
+    assert "sha256sum" not in rendered and oa._PROBE not in rendered
+    assert saved["notice"] == str(exc.value) and "续跑" not in saved["notice"]
+    assert detail["code"] == "ADDON_PROBE_FAILED" and detail["fix_action"] == "export_diag"
+    assert "驱动" not in str(detail) and not saved["runtime_verified"]
+    assert saved["status"] == "INCOMPLETE" and not saved["activation_requested"]
+    phase = ("preflight" if position == 0 else "readback" if mode == "probe" else
+             "apply_unknown" if mode == "apply" else "before_apply")
+    assert saved["failure_phase"] == phase
+    assert ("可能已写入" in str(detail)) == (phase in ("apply_unknown", "readback"))
+    assert saved["already_present"] + saved["imported"] == names[:position]
+    assert saved["pending"] == names[position:] and "package_errors" not in saved and "floor_review" not in saved
+    assert probes == list(range(position + int(mode == "probe")))
+    assert len(uploads) == len(cleanups) == position - int(mode == "prepare")
+    assert attempts == names[1:position + int(mode in ("apply", "probe"))]
+
+
+@pytest.mark.parametrize("fault", ["clean", "optional_missing", "switch", "intent", "other_root", "switch_io",
+                                   "switch_denied", "intents_io", "intents_denied", "rootfs_denied", "marker",
+                                   "modules", "udc", "btf", "manager", "enabled", "no_current"])
+def test_floor_probe_read_only_guide(tmp_path, fault):
+    # Exercise the exact documented checks with every absolute path mapped to
+    # an inert fixture. No shell or device commands are executed.
+    doc = (Path(oa.__file__).resolve().parents[1] / "docs/optional-addons.md").read_text("utf8")
+    source = doc.split("import hashlib, os, re, stat\nfrom pathlib import Path\n", 1)[1].split("\nPY\n", 1)[0]
+    assert "import " not in source and "glob(" not in source and "lexists" not in source
+
+    def path(name):
+        assert name.startswith("/") and ".." not in name
+        return tmp_path / name[1:]
+
+    def write(p, data=INERT):
+        p.parent.mkdir(exist_ok=True, parents=True)
+        p.write_bytes(data)
+
+    state = path("/mnt/mu300-disk/addons/state")
+    marker = path("/etc/f50pro-rootfs-id")
+    rid = "1"*16
+    current = state / "rootfs" / rid
+    intents = current / "intents"
+    switch = state / "pack-switch.json"
+    modules = path("/lib/modules/test")
+    btf, udc = path("/sys/kernel/btf/vmlinux"), path("/sys/class/udc")
+    manager, enabled = state.parent / "bin/f50pro-addon", state / "enabled.list"
+    write(marker, rid.encode())
+    write(path("/etc/openwrt_release"), b"DISTRIB_RELEASE='25.12.6'")
+    for p in (modules / "fixture.ko", manager, enabled, path("/usr/libexec/f50pro-addon-store.py")):
+        write(p)
+    if fault != "no_current":
+        current.mkdir(parents=True)
+    if fault != "optional_missing":
+        write(btf)
+        write(udc / "controller")
+    if fault.startswith("switch"):
+        write(switch)
+    if fault.startswith("intent"):
+        write(intents / ".test.json")
+    if fault in ("other_root", "no_current"):
+        write(current.parent / ("2"*16) / "intents/other.json")
+    targets = dict(switch_io=switch, switch_denied=switch, intents_io=intents, intents_denied=intents,
+                   rootfs_denied=current.parent, marker=marker, modules=modules, udc=udc, btf=btf,
+                   manager=manager, enabled=enabled)
+    hits, output = [], []
+
+    def checked(fn, p):
+        assert tmp_path in p.parents
+        if p == targets.get(fault) and not hits:
+            if (fn == os.scandir) == (p in (intents, modules, udc, current.parent)):
+                hits.append(p)
+                raise OSError(errno.EACCES if fault.endswith("denied") else errno.EIO, "private detail")
+        return fn(p)
+
+    api = SimpleNamespace(lstat=lambda p: checked(os.lstat, p), scandir=lambda p: checked(os.scandir, p),
+                          uname=lambda: SimpleNamespace(machine="fixture", release="test"))
+    env = dict(os=api, Path=path, hashlib=hashlib, re=re, stat=stat, print=lambda *args: output.append(args))
+    if fault in targets or fault == "no_current":
+        with pytest.raises(SystemExit, match="停止"):
+            exec(source, env)
+        assert not any(args[0] == "pending" for args in output)
+        assert len(hits) == int(fault in targets)
+    else:
+        exec(source, env)
+        assert output[-1] == ("pending", fault in ("switch", "intent", "other_root"))
+    assert rid not in str(output) and "private detail" not in str(output)
 
 
 def test_gui_binds_dependency_and_digest(bundle, tmp_path):
@@ -819,7 +999,7 @@ def probe_store(tmp_path):
     # Never evaluate the mount, boot or kernel paths on the test host.
     source = oa._PROBE
     functions = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef)]
-    checks = source.split("root = state / 'rootfs' / rid\n", 1)[1].split("check(os.access(", 1)[0]
+    checks = source.split("root = current_root(state)\n", 1)[1].split("check(os.access(", 1)[0]
     checks += "floors = " + source.split("floors = ", 1)[1].split("out = dict(root=", 1)[0]
     base, cfg = tmp_path / "store", tmp_path / "cfg"
     state = base / "state"

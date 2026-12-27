@@ -6,7 +6,8 @@
 
 | 编号 | 原因与整改 | 复核边界 |
 | --- | --- | --- |
-| KIT-ADDON-11 | ②复现商店查询和目录枚举吞掉读取错误。在 `cac30e4` 的 12 次故障注入中，11 次错误返回快照。现仅明确缺失时按可选路径不存在处理。预检、写入前检查和读回失败即停，不推断缺包、依赖或消失。无版本冲突的包级错误和缺下限并存时，GUI 引导只读核对。 | `tests/test_optional_addons.py -k floor_probe_io` 和 `tests/test_addon_mount.py`。覆盖两轮读回、合法缺失、事务、回执、枚举中断和上传后的最后检查。见[探测失败处理](optional-addons.md#商店版本下限与续跑)。待②复核。 |
+| KIT-ADDON-11 追加 | ②在 `1fbaa1b` 和 `81644a8` 复现 SSH 异常泄露模拟输出、上传后检查与回执错误归因不明、未决事务检查过晚及只读示例漏报。现仅输出本地诊断，按 `failure_phase` 区分预检、调用前、调用结果不明与读回。上传后核对摘要、挂载、当前根和事务。 | `tests/test_optional_addons.py -k "transport_failures or probe_read_only_guide"` 及 `tests/test_addon_mount.py`。覆盖两次传输、无退出码、摘要读取失败、商店回执损坏、上传期间新增事务与目录错误。见[停止位置](optional-addons.md#商店版本下限与续跑)。待②复核。 |
+| KIT-ADDON-11 | ②复现商店查询和目录枚举吞掉读取错误。在 `cac30e4` 的 12 次故障注入中，11 次错误返回快照。现仅明确缺失时按可选路径不存在处理。预检、写入前检查和读回失败即停，不推断缺包、依赖或消失。无版本冲突的包级错误和缺下限并存时，GUI 引导只读核对。 | `tests/test_optional_addons.py -k floor_probe_io` 和 `tests/test_addon_mount.py`。覆盖两轮读回、合法缺失、事务、回执、枚举中断和上传后的最后检查。见[探测失败处理](optional-addons.md#商店版本下限与续跑)。②独立复核原 1,862 项通过，追加问题单列。 |
 | KIT-ADDON-10 追加 | ②的五包交叉复现显示，另一包异常时，可信读回中 20 组漏报消失原因，组件变化时 60 组误撤销历史确认。现仅在同环境、组件一致、挂载证据有效且逐包启用状态相符时，才把已确认包的缺席记为消失。独立包级错误、缺下限和冲突仍分别处理。 | `tests/test_optional_addons.py -k ownership_vanished_mixed`。覆盖另一包也已确认、受信商店切换、不同来源和错误叠加。缺少挂载证据及启用位矛盾另作人工对照。待②复核。 |
 | KIT-ADDON-10 | ②在 `1b69a56` 和 `11ee37a` 复现，`2f0f69c` 仍有 8 组失效确认。现对相同环境下的可信读回撤销消失包的确认，按原选择顺序列回待核，保留有效确认，不自动重传。 | `tests/test_optional_addons.py -k ownership_vanished`。覆盖已存和本轮导入、多个包消失、下限保留或缺失、环境和信任条件变化。见[读回与续跑](optional-addons.md#商店版本下限与续跑)。②已核对原 8 组及五包 256 组，追加项单列。 |
 | KIT-ADDON-09 | 按③ `b58da90` 和交接 `eeb3e67` 仅更新 `storage-pro` 至 `1.0.4-hardened`，涉及 NFS 未决操作和文件替换归属。`vpn-mesh` 保持 `1.0.3-hardened`，其余 14 项不变。 | `tests/test_optional_addons.py -k ownership`。逐包核对版本、历史替代、选择摘要、双向续跑及 KIT-ADDON-06 至 08 的混合错误。见[当前候选边界](optional-addons.md#storage-pro-与-vpn-mesh-的本地候选)。②已通过 `11ee37a` 选包更新的离线复核，未实机。 |

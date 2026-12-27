@@ -2128,12 +2128,20 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
         }
 
     if "ADDON_PROBE_FAILED" in text:
+        phases = {
+            "preflight": "预检失败，本批尚未开始导入。",
+            "before_apply": "本包在调用商店前停止。已确认的包仍须按原报告核对。",
+            "apply_unknown": "未取得可靠的商店回执，本包可能已写入。请勿重传。",
+            "readback": "商店调用后的读回失败，本包可能已写入。请勿重传。",
+        }
+        cause = next((msg for phase, msg in phases.items() if f"ADDON_PROBE_FAILED [{phase}]" in text),
+                     "运行环境或商店状态未能确认。")
         return {
             "code": "ADDON_PROBE_FAILED",
-            "title": "无法核实扩展运行环境或商店状态，已停止导入",
-            "cause": "本次核对未完成。报告只保留此前已确认的结果，不能据此判断某个包未安装或已消失。",
+            "title": "扩展导入已停止，需只读核对",
+            "cause": cause + "报告只保留此前已确认的结果，不能据此判断某个包未安装或已消失。",
             "steps": [
-                "按日志只读核对挂载、商店目录、事务记录、启用回执和版本下限。检查读取错误和权限。",
+                "查看 optional-addons.json 的 failure_phase。只读核对挂载、商店目录、事务、启用回执和版本下限。",
                 "请保留原包、配置与事务，暂停重试或分批导入。不要重刷。",
             ],
             "fix_action": "export_diag",

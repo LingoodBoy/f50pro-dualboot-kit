@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import PurePosixPath
+import re
 import shlex
 import stat
 from types import SimpleNamespace
@@ -17,6 +18,9 @@ import optional_addons as oa
 DISK = "/mnt/mu300-disk"
 ROOT = DISK + "/openwrt"
 STORE = DISK + "/addons"
+MARKER = "/etc/f50pro-rootfs-id"
+RID = "1"*16
+STATE_ROOT = STORE + "/state/rootfs/" + RID
 
 
 class View:
@@ -34,7 +38,9 @@ class View:
         self.missing = set()
         self.readonly = set()
         self.no_access = set()
-        self.store_paths = {}
+        self.store_paths = {MARKER: stat.S_IFREG, STORE + "/state/rootfs": stat.S_IFDIR, STATE_ROOT: stat.S_IFDIR}
+        self.rid = RID
+        self.intents = []
 
     def execute(self, source, args=()):
         view = self
@@ -46,6 +52,12 @@ class View:
             return 4
 
         class Path(PurePosixPath):
+            def read_bytes(self):
+                assert str(self) == MARKER
+                if isinstance(view.rid, OSError):
+                    raise view.rid
+                return view.rid.encode()
+
             def read_text(self, **kw):
                 if str(self) in view.missing:
                     raise OSError("sensitive detail")
@@ -73,15 +85,21 @@ class View:
                 raise result
             return SimpleNamespace(st_mode=result)
 
+        def scandir(path):
+            assert str(path) == STATE_ROOT + "/intents"
+            if isinstance(view.intents, OSError):
+                raise view.intents
+            return contextlib.nullcontext(iter(SimpleNamespace(name=n) for n in view.intents))
+
         fake_os = SimpleNamespace(
-            lstat=lstat,
+            lstat=lstat, scandir=scandir,
             open=open_dir, close=fds.pop, O_RDONLY=0, O_DIRECTORY=1, O_NOFOLLOW=2,
             major=lambda d: d[0], minor=lambda d: d[1], ST_RDONLY=1, W_OK=2, X_OK=1,
             path=SimpleNamespace(samefile=samefile, ismount=lambda p: False),
             access=lambda p, flags: str(p) not in view.no_access,
             statvfs=lambda p: SimpleNamespace(f_flag=int(str(p) in view.readonly)),
         )
-        libs = dict(os=fake_os, stat=stat, hashlib=hashlib, json=json, pathlib=SimpleNamespace(Path=Path),
+        libs = dict(os=fake_os, re=re, stat=stat, hashlib=hashlib, json=json, pathlib=SimpleNamespace(Path=Path),
                     sys=SimpleNamespace(argv=["-c", *args]))
         sandbox = {"__builtins__": {**vars(__import__("builtins")), "__import__": lambda name, *a: libs[name]}}
         out = io.StringIO()
@@ -243,9 +261,42 @@ def test_incomplete_probe_output_is_not_package_evidence(monkeypatch):
     assert "sensitive" not in str(exc.value)
 
 
+@pytest.mark.parametrize("fault", ["clean", "absent", "intent", "hidden", "denied", "io", "vanished",
+                                   "link", "wrong_type", "marker_link", "marker_missing", "marker_denied",
+                                   "changed_root", "invalid_root", "root_link", "parent_link", "root_missing"])
+def test_transaction_guard_after_upload(fault):
+    view = View()
+    token = view.execute(oa._MOUNT_PROBE)[2]
+    args = [token, hashlib.sha256(RID.encode()).hexdigest(), "task-scheduler"]
+    intents = STATE_ROOT + "/intents"
+    if fault != "absent":
+        view.store_paths[intents] = stat.S_IFDIR
+    view.intents = {
+        "intent": ["new.json"], "hidden": [".pending.json"], "denied": PermissionError(),
+        "io": OSError("synthetic failure"), "vanished": FileNotFoundError(),
+    }.get(fault, ["note"])
+    if fault in ("link", "wrong_type"):
+        view.store_paths[intents] = stat.S_IFLNK if fault == "link" else stat.S_IFREG
+    if fault in ("marker_link", "marker_missing"):
+        view.store_paths[MARKER] = stat.S_IFLNK if fault == "marker_link" else FileNotFoundError()
+    if fault == "marker_denied":
+        view.rid = PermissionError()
+    if fault in ("changed_root", "invalid_root"):
+        view.rid = "2"*16 if fault == "changed_root" else "../outside"
+        view.store_paths[STORE + "/state/rootfs/" + view.rid] = stat.S_IFDIR
+    if fault in ("root_link", "root_missing"):
+        view.store_paths[STATE_ROOT] = stat.S_IFLNK if fault == "root_link" else FileNotFoundError()
+    if fault == "parent_link":
+        view.store_paths[STORE + "/state/rootfs"] = stat.S_IFLNK
+    rc, output, _ = view.execute(oa._BEFORE_APPLY, args)
+    assert rc == (0 if fault in ("clean", "absent") else 43)
+    assert not output
+
+
 def test_changed_mount_after_upload_stops_before_apply(monkeypatch):
     view = View()
     initial = dict(store="a"*64, manager="b"*64, enabled="c"*64, mount=view.execute(oa._MOUNT_PROBE)[2])
+    initial["root"] = hashlib.sha256(RID.encode()).hexdigest()
     name = "task-scheduler"
     pack = oa.Package(name, oa.CATALOG[name], b"sample", {}, 6)
     calls = []
@@ -258,21 +309,21 @@ def test_changed_mount_after_upload_stops_before_apply(monkeypatch):
             return 0, "", ""
         args = shlex.split(command)
         idx = args.index("-c")
-        source, token = args[idx + 1:idx + 3]
-        assert args[idx + 3:idx + 8] == ["&&", "/usr/bin/python3", "-B", oa.STORE, "apply"]
-        assert source.startswith(oa._MOUNT_PROBE) and token == initial["mount"]
-        assert view.execute(source, [token])[0] == 0
+        source, guard_args = args[idx + 1], args[idx + 2:idx + 5]
+        assert args[idx + 5:idx + 11] == ["&&", "{", "/usr/bin/python3", "-B", oa.STORE, "apply"]
+        assert source == oa._BEFORE_APPLY and guard_args == [initial["mount"], initial["root"], name]
+        assert view.execute(source, guard_args)[0] == 0
         for path, kind in (("state/pack-switch.json", stat.S_IFREG), ("packs/" + name, stat.S_IFDIR)):
             key = STORE + "/" + path
             for fault in (PermissionError(), OSError("I/O error"), NotADirectoryError(), stat.S_IFLNK):
                 view.store_paths[key] = fault
-                assert view.execute(source, [token])[0] == 43
+                assert view.execute(source, guard_args)[0] == 43
             view.store_paths[key] = kind
-            assert view.execute(source, [token])[0] == 43
-            view.store_paths.clear()
+            assert view.execute(source, guard_args)[0] == 43
+            del view.store_paths[key]
         view.rows[0] = view.rows[0].replace("45 24", "98 24")
         view.fdinfo[DISK] = "mnt_id:\t98"
-        assert view.execute(source, [token])[0] == 42
+        assert view.execute(source, guard_args)[0] == 42
         return 42, "", ""
 
     monkeypatch.setattr(oa.po, "ssh_run", ssh_run)
