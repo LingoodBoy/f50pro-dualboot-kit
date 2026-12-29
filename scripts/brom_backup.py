@@ -1609,6 +1609,9 @@ class _DownloadGate:
         next_probe = start
         self.reboot_info = None
         manual_prompted = False
+        # A direct 4D00 boot can last only ~2 s, most of it spent starting
+        # the Windows tool. Poll faster only during the actual reboot gap.
+        gap_poll = 0.005 if detect_host_platform() == "win64" else 0.05
         print("等待原 USB 端口进入下载模式，请勿拔插或接入其他设备。", file=sys.stderr, flush=True)
         while True:
             device = self._current()
@@ -1647,7 +1650,7 @@ class _DownloadGate:
                     **self.trigger_args, timeout_budget=min(wait_sec, reboot_timeout) - (now - start))
                 next_probe = time.monotonic() + 1.5
                 continue
-            time.sleep(0.05)
+            time.sleep(gap_poll if device is None else 0.05)
 
     def check_before_launch(self) -> None:
         # Even boot_diag -> dl_diag is unexpected until the native process starts.
@@ -2462,14 +2465,11 @@ class SpdSession:
         self._backup_only = spd_dump is None
         self._webui_host = webui_host
         self._exclusive_log = log_path if log_mode == "x" else None
-        if self._backup_only:
-            self.download_gate.wait(self.launch_meta.get("mode", "direct"), wait_sec, reboot_timeout)
+        # Prepare the log before requesting a reboot. Once the download port
+        # appears, only the final port/instance checks should precede spawn.
         self.log = _open_tool_log(log_path or (self.work_dir / log_name), log_mode)
         try:
-            if self._backup_only:
-                self.download_gate.check_before_launch()
-            else:
-                self.download_gate.wait(self.launch_meta.get("mode", "direct"), wait_sec, reboot_timeout)
+            self.download_gate.wait(self.launch_meta.get("mode", "direct"), wait_sec, reboot_timeout)
             self.proc = spawn(
                 cmd,
                 cwd=run_cwd,

@@ -925,3 +925,63 @@ def test_backup_refuses_download_mode_change_while_opening_log(monkeypatch, tmp_
     monkeypatch.setattr(bb, "_open_tool_log", switched)
     with pytest.raises(bb.UnsupportedDeviceModel):
         bb.run_brom_backup(tmp_path / "backup", authorize_device_reboot=True, wait_sec=2)
+
+
+@pytest.mark.parametrize("backup", [True, False])
+def test_short_direct_download_window_after_openwrt_reboot(monkeypatch, tmp_path, backup):
+    """Windows can expose 4D00 for only 2110 ms, including native startup."""
+    from types import SimpleNamespace
+
+    os_device = ("port", 0x1D6B, 0x0104, "online")
+    download = ("port", 0x1782, 0x4D00, "download")
+    clock = 0.0
+    arrivals = []
+    launches = []
+
+    def advance(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def snapshot():
+        if not arrivals:
+            return [os_device]
+        return [download] if 0 <= clock - arrivals[0] < 2.110 else []
+
+    def reboot(**kwargs):
+        arrivals.append(clock + 0.101)
+        return {"method": "openwrt_ssh_reboot"}
+
+    def spawn(*args, **kwargs):
+        assert snapshot() == [download]
+        launches.append(clock)
+        advance(2.070)
+        return SimpleNamespace(stdout=io.StringIO("save dir is test\n"), stdin=None, poll=lambda: 0)
+
+    monkeypatch.setattr(bb, "time", SimpleNamespace(monotonic=lambda: clock, sleep=advance))
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "win64")
+    monkeypatch.setattr(bb, "_usb_port_snapshot", snapshot)
+    monkeypatch.setattr(bb, "trigger_online_reboot_once", reboot)
+    monkeypatch.setattr(bb, "build_spd_invocation", lambda *a, **kw: (["fake"], {"mode": "direct"}))
+    monkeypatch.setattr(bb.subprocess, "Popen", spawn)
+    session, event = bb.open_sprd4_session(None if backup else tmp_path / "fake", tmp_path / "work")
+    try:
+        assert event == {"method": "openwrt_ssh_reboot"}
+        assert len(arrivals) == len(launches) == 1
+        assert snapshot() == [download]
+    finally:
+        session.close(reboot=False)
+
+
+def test_backup_log_must_be_writable_before_requesting_reboot(monkeypatch, tmp_path):
+    online = ("port", 0x1D6B, 0x0104, "os")
+    reboots = []
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: [] if reboots else [online])
+    monkeypatch.setattr(bb, "trigger_online_reboot_once", lambda **kw: reboots.append(True))
+    monkeypatch.setattr(bb, "build_spd_invocation", lambda *a, **kw: (["fake"], {"mode": "direct"}))
+    monkeypatch.setattr(bb.subprocess, "Popen", _no_spawn)
+    log = tmp_path / "existing.log"
+    log.write_bytes(b"previous diagnostics")
+    with pytest.raises(FileExistsError):
+        bb.open_sprd4_session(None, tmp_path, log_path=log)
+    assert not reboots
+    assert log.read_bytes() == b"previous diagnostics"
