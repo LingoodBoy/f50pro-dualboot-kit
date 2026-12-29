@@ -414,6 +414,7 @@ def test_window_gets_explicit_consent_for_supplement_only(monkeypatch, tmp_path,
         monkeypatch.setattr(messagebox, "askyesno", lambda title, msg, **kw: prompts.append(msg) or approve)
         app.profile_var.set(PROFILE_3)
         app._approved_plan = {
+            "android_usb_mode": "rndis,adb",
             "profile": PROFILE_3, "session_dir": str(Path(app.session_dir_var.get())), "openclash": bool(app.openclash_var.get()),
             "kit_root": str(app.active_kit_root), "unit_identity_sha256": "b" * 64, "plan_sha256": "a" * 64, "write_mb": 1,
             "resume_only": True, "resume_init_boot_sha256": "c" * 64,
@@ -428,4 +429,5 @@ def test_window_gets_explicit_consent_for_supplement_only(monkeypatch, tmp_path,
     if approve:
         args = started[0]
         assert "--resume" in args and args[args.index("--expected-resume-init-boot-sha256") + 1] == "c" * 64
+        assert args[args.index("--usb-mode") + 1] == "rndis,adb"
         assert "--wifi-ssid" not in args

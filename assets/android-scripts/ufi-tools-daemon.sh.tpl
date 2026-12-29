@@ -7,19 +7,25 @@ echo "=== UFI-TOOLS daemon start $(date) ==="
 rm -f /cache/.f50pro-switch-linux
 
 # Optional 45s USB isolation guard when configured for USB-only ADB (charging,adb)
-if [ "$(getprop persist.sys.usb.config)" = "charging,adb" ]; then
+usb_isolated() {
+  [ ! -d /dev/.f50pro-usb-net-switch ] &&
+  [ "$(getprop persist.sys.usb.config)" = "charging,adb" ] &&
+    [ "$(cat /data/adb/f50pro-usb-net.conf 2>/dev/null)" != "on" ]
+}
+if usb_isolated; then
   (
     u=0
-    while [ "$u" -lt 45 ]; do
+    while [ "$u" -lt 45 ] && usb_isolated; do
       st="$(getprop sys.usb.state)"
       cfg="$(getprop sys.usb.config)"
       if [ "$st" != "charging,adb" ] || [ "$cfg" != "charging,adb" ]; then
         echo "[$(date +%T)] guard restore charging,adb (was state=$st config=$cfg)" >>/cache/ufi-tools-usb-guard.log 2>&1
         setprop persist.adb.tcp.port -1
         setprop service.adb.tcp.port -1
-        setprop persist.sys.usb.config charging,adb
+        usb_isolated || break
         setprop sys.usb.config none
         sleep 1
+        usb_isolated || break
         setprop sys.usb.config charging,adb
         start adbd
       fi
@@ -178,13 +184,15 @@ elif [ -x "$FILES_DIR/ttyd" ] && [ "$TTYD_RUNNING" != "1" ]; then
 fi
 
 sleep 5
-if [ "$(getprop persist.sys.usb.config)" = "charging,adb" ] && [ "$(getprop sys.usb.state)" != "charging,adb" ]; then
+if usb_isolated && [ "$(getprop sys.usb.state)" != "charging,adb" ]; then
   setprop persist.adb.tcp.port -1
   setprop service.adb.tcp.port -1
   setprop sys.usb.config none
   sleep 1
-  setprop sys.usb.config charging,adb
-  start adbd
+  if usb_isolated; then
+    setprop sys.usb.config charging,adb
+    start adbd
+  fi
 fi
 
 echo "--- status $(date) ---"

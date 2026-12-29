@@ -533,6 +533,7 @@ def test_the_window_offers_to_continue_after_the_partitions_are_written(
         monkeypatch.setattr(messagebox, "askyesnocancel", lambda *_a, **_k: answer)
         app.profile_var.set(PROFILE_3)
         app._approved_plan = {
+            "android_usb_mode": "rndis,adb",
             "profile": PROFILE_3, "session_dir": str(Path(app.session_dir_var.get())), "openclash": bool(app.openclash_var.get()),
             "kit_root": str(app.active_kit_root), "unit_identity_sha256": "b" * 64, "plan_sha256": "a" * 64, "write_mb": 1,
         }  # fmt: skip
@@ -543,6 +544,7 @@ def test_the_window_offers_to_continue_after_the_partitions_are_written(
     boxes = _gui(monkeypatch, tmp_path, hook)
     assert [("--resume" in args) for args in started] == ([] if sent is None else [sent])
     assert ("正式刷机最终审批确认" in boxes) is (sent is False)
+    assert all(args[args.index("--usb-mode") + 1] == "rndis,adb" for args in started)
 
 
 # ---------------------------------------------------------------- commands

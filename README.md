@@ -53,7 +53,7 @@ See [docs/P0_REMEDIATION_REPORT_v1.1.1-rc.1.md](docs/P0_REMEDIATION_REPORT_v1.1.
 | :--- | :--- | :--- | :--- |
 | **`1-android-ufi`** | Rooted (`Magisk 28103`) + **UFI-TOOLS** (`:2333`, `ttyd` `:1146`) | Untouched | Single-slot root + advanced management console |
 | **`2-dual-stock-openwrt`** | **100% Untouched Stock Android** | OpenWrt `25.12.6` (`Linux 6.12.94`, `2 GiB` rootfs on `fulldumpdb`, 6 core addons pre-enabled, LED fix, concurrent AP+STA Wi-Fi Repeater UI w/ 25s fail-safe AP fallback, `rndis+acm`, optional OpenClash) | Zero risk to stock Android; 5s physical key switches `OpenWrt -> Android`; supports non-fresh & random A/B slots |
-| **`3-dual-full`** | Rooted (`Magisk 28103`) + **UFI-TOOLS** + USB `charging,adb` isolation | Full OpenWrt `25.12.6` (`2 GiB`, 6 core addons pre-enabled, Wi-Fi LED fix, concurrent AP+STA Wi-Fi Repeater UI w/ 25s fail-safe AP fallback, `rndis+acm`, optional OpenClash) | **Bidirectional 5s physical button switching (`OpenWrt <-> Android`)** + Windows host RNDIS gateway isolation + non-fresh & random A/B slot auto-detection |
+| **`3-dual-full`** | Rooted (`Magisk 28103`) + **UFI-TOOLS** + [selectable USB RNDIS or `charging,adb`](docs/beginner-guide.md) | Full OpenWrt `25.12.6` (`2 GiB`, 6 core addons pre-enabled, Wi-Fi LED fix, concurrent AP+STA Wi-Fi Repeater UI w/ 25s fail-safe AP fallback, `rndis+acm`, optional OpenClash) | **Bidirectional 5s physical button switching (`OpenWrt <-> Android`)** + Windows host RNDIS gateway isolation + non-fresh & random A/B slot auto-detection |
 
 See [docs/profiles.md](docs/profiles.md) for full details and flag customization.
 

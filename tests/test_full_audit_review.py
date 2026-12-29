@@ -215,6 +215,7 @@ def test_the_set_up_can_go_on_right_after_it_failed(monkeypatch: pytest.MonkeyPa
         monkeypatch.setattr(app, "_take_model_confirmation", lambda: False)
         app.profile_var.set(PROFILE_1)
         app._approved_plan = {
+            "android_usb_mode": "rndis,serial_smd,diag,adb",
             "profile": PROFILE_1, "session_dir": str(Path(app.session_dir_var.get())), "openclash": bool(app.openclash_var.get()),
             "kit_root": str(app.active_kit_root), "unit_identity_sha256": "b" * 64, "plan_sha256": "a" * 64, "write_mb": 1,
         }  # fmt: skip
@@ -228,6 +229,7 @@ def test_the_set_up_can_go_on_right_after_it_failed(monkeypatch: pytest.MonkeyPa
 
     _gui(monkeypatch, tmp_path, hook)
     assert ["--resume" in args for args in started] == [False, True]
+    assert all(args[args.index("--usb-mode") + 1] == "rndis,serial_smd,diag,adb" for args in started)
     assert len(asked) == 1 and "开机进入安卓" in asked[0] and "OpenWrt" not in asked[0]
 
 

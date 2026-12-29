@@ -349,6 +349,7 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
         "profile": plan["profile"],
         "android_slot": android_slot,
         "openwrt_slot": openwrt_slot,
+        "android_usb_mode": (a_stage or plan.get("magisk_runtime") or {}).get("usb_mode"),
         "initramfs_retargeted_for_slot_a": bool(plan.get("initramfs_retargeted_for_slot_a", False)),
         "l_agdsp_zeroed_for_openwrt": bool(plan.get("l_agdsp_zeroed_for_openwrt", False)),
         "slot_layout_verification_note": plan.get("slot_layout_verification_note"),
@@ -1198,6 +1199,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_fetch.add_argument("--local-release-dir", type=Path)
     p_fetch.add_argument("--offline-only", action="store_true")
 
+    p_usb = sub.add_parser("android-usb", help="Read or set USB networking on a provisioned F50 Pro Android slot")
+    p_usb.add_argument("action", choices=("status", "on", "off"))
+    p_usb.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
+    p_usb.add_argument("--execute", action="store_true", help="Confirm saving a new Android USB setting")
+
     p_bak = sub.add_parser("backup", help="Perform read-only full BROM dump and verify SHA-256 + XML")
     p_bak.add_argument("--output-dir", type=Path, required=True)
     p_bak.add_argument("--verify-only", action="store_true")
@@ -1743,6 +1749,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         if packages:
             out["optional_addons"] = _install_addons(args, packages, path, digest)
+    elif cmd == "android-usb":
+        from android_usb import configure
+
+        out = configure(args.action, args.tools_dir, execute=args.execute)
     elif cmd == "provision-android":
         exp_pa_sha = normalize_sha256(getattr(args, "expected_plan_sha256", None))
         if not exp_pa_sha:

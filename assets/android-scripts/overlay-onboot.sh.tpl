@@ -49,6 +49,13 @@ setprop service.adb.tcp.port -1
 setprop service.adb.root 1
 
 TARGET_USB="__USB_MODE__"
+# Only accept the two network preferences, never arbitrary USB functions.
+if [ -f /data/adb/f50pro-usb-net.conf ]; then
+    case "$(cat /data/adb/f50pro-usb-net.conf)" in
+        on) TARGET_USB=rndis,adb ;;
+        off) TARGET_USB=charging,adb ;;
+    esac
+fi
 setprop persist.sys.usb.config "$TARGET_USB"
 setprop sys.usb.config none
 i=0
@@ -58,7 +65,24 @@ while [ "$(getprop sys.usb.state)" != "none" ] && [ "$i" -lt 10 ]; do
 done
 setprop sys.usb.config "$TARGET_USB"
 start adbd
+# Keep a recovery transport if this Android build rejects the RNDIS composition.
+if [ "$TARGET_USB" = rndis,adb ]; then
+    i=0
+    while [ "$(getprop sys.usb.state)" != "$TARGET_USB" ] && [ "$i" -lt 12 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    if [ "$(getprop sys.usb.state)" != "$TARGET_USB" ]; then
+        TARGET_USB=charging,adb
+        setprop persist.sys.usb.config "$TARGET_USB"
+        setprop sys.usb.config none
+        sleep 1
+        setprop sys.usb.config "$TARGET_USB"
+        start adbd
+    fi
+fi
 touch /dev/.f50pro-usb-root-ready
+touch /dev/.f50pro-usb-net-aware
 echo "usb_adb_requested=1 mode=$TARGET_USB auth=1"
 
 (

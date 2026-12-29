@@ -221,7 +221,7 @@ def _format_super_slot_note(super_slots: dict[str, Any] | None, android_slot: st
 # Tab ④ fault repair center: (scenario key, user-facing symptom label). Order = display order.
 FAULT_SCENARIOS: tuple[tuple[str, str], ...] = (
     ("usb_bootloop", "1. 疯狂跳 USB 连接 / 无限重启进不去系统（启动槽位急救 · 不重刷数据）"),
-    ("usb_net", "2. 插上设备电脑断网 / 打不开 192.168.77.1（USB 网卡与防断网隔离修复）"),
+    ("usb_net", "2. 安卓 USB 网卡开关 / 电脑断网 / 打不开 192.168.77.1"),
     ("brom_driver", "3. BROM 等不到设备 / 设备管理器显示串口或感叹号（展锐 WinUSB 驱动修复）"),
     ("interrupted_lock", "4. 刷到一半断电或断线 / 提示“存在未完成写入锁”（中断核查与安全解锁）"),
     ("controlled_rollback", "5. 保留了原厂备份，做最严格校验回退（受控切回原厂安卓）"),
@@ -1176,6 +1176,21 @@ _GUI_DISABLED_ADDONS: dict[str, str] = {
 }
 
 
+def _android_usb_mode(profile: str, enabled: bool) -> str | None:
+    if profile == "2-dual-stock-openwrt":
+        return None
+    if not enabled:
+        return "charging,adb"
+    return "rndis,serial_smd,diag,adb" if profile == "1-android-ufi" else "rndis,adb"
+
+
+def _android_usb_args(cfg: dict, approved: dict | None = None) -> list[str]:
+    mode = cfg["android_usb_mode"]
+    if approved is not None and approved.get("android_usb_mode") != mode:
+        raise ValueError("安卓 USB 网卡设置已更改，请重新预览")
+    return ["--usb-mode", mode] if mode else []
+
+
 def _addon_args(cfg: dict, approved: dict | None = None) -> list[str]:
     names = cfg.get("addons") or []
     if approved is not None and (approved.get("addons", []) != names
@@ -1239,6 +1254,7 @@ _WORKER_KIT_SCRIPT_MODULES = frozenset(
         "inspect_backup",
         "optional_addons",
         "kit",
+        "android_usb",
         "provision_android",
         "provision_openwrt",
         "rescue_tools",
@@ -1940,6 +1956,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self.custom_mirror_var = tk.StringVar(value="")
             self.auto_check_updates_var = tk.BooleanVar(value=bool(prefs.get("auto_check_updates", True)))
             self.profile_var = tk.StringVar(value="3-dual-full")
+            self.android_usb_var = tk.BooleanVar(value=True)
+            self.android_usb_var.trace_add("write", lambda *_: self._invalidate_approved_plan())
             self.openclash_var = tk.BooleanVar(value=True)
             self.addon_dir_var = tk.StringVar(value="")
             self.addon_vars = {name: tk.BooleanVar(value=False) for ids in _OPTIONAL_ADDONS.values() for name in ids}
@@ -2024,6 +2042,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 "mirror_prefix": mirror_prefix,
                 "offline": offline,
                 "profile": self.profile_var.get(),
+                "android_usb_mode": _android_usb_mode(self.profile_var.get(), self.android_usb_var.get()),
                 "openclash": bool(self.openclash_var.get()),
                 "addons": [name for name, var in self.addon_vars.items() if var.get()],
                 "addon_dir": self.addon_dir_var.get().strip() if any(v.get() for v in self.addon_vars.values()) else "",
@@ -2413,6 +2432,22 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 rb.pack(anchor="w", pady=(2, 0))
                 ttk.Label(c1.inner, text="    " + desc, style="Muted.TLabel").pack(anchor="w", pady=(0, 4))
 
+            self.android_usb_check = ttk.Checkbutton(
+                c1.inner, variable=self.android_usb_var, style="Card.TCheckbutton",
+                text="开启安卓 USB 网卡（RNDIS）",
+            )
+            self.android_usb_check.pack(anchor="w", pady=(4, 0))
+            usb_hint = ttk.Label(c1.inner, style="Muted.TLabel")
+            usb_hint.pack(anchor="w")
+
+            def refresh_usb_option(*_args: object) -> None:
+                stock = self.profile_var.get() == "2-dual-stock-openwrt"
+                self.android_usb_check.state(["disabled"] if stock else ["!disabled"])
+                usb_hint.configure(text="方案 2 保留原厂安卓的 USB 设置。" if stock else
+                                   "开启后电脑可能使用蜂窝流量。关闭仅保留充电和 ADB。「④ 故障修复」中已保存的选择优先。")
+
+            self.profile_var.trace_add("write", refresh_usb_option)
+            refresh_usb_option()
             ttk.Checkbutton(
                 c1.inner,
                 text="同时安装干净离线 OpenClash（仅含空模板，不含任何个人节点与订阅，方案 2 / 3 生效）",
@@ -2712,6 +2747,19 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
 
             # 2. Host lost network / cannot open 192.168.77.1
             f2 = self.fault_frames["usb_net"]
+            self._fault_desc(
+                f2,
+                "安卓 USB 网卡（RNDIS）　仅限方案 1、3。先切回安卓，再用数据线连接已获 ADB 授权的电脑。"
+                "方案 2 保留原厂设置。切换时 USB 会短暂断开。",
+            )
+            controls = tk.Frame(f2, bg=PALETTE["card"])
+            controls.pack(fill="x")
+            self.android_usb_buttons = {}
+            for action, label in (("status", "读取状态"), ("on", "开启安卓 USB 网卡"), ("off", "关闭并保留 ADB")):
+                btn = ttk.Button(controls, text=label, state=degraded_state,
+                                 command=lambda value=action: self._action_android_usb(value))
+                btn.pack(side="left", padx=(0, 8))
+                self.android_usb_buttons[action] = btn
             self._fault_desc(
                 f2,
                 "适用：插上 F50 Pro 后电脑整体断网，或浏览器打不开 192.168.77.1 / 原厂后台。\n"
@@ -4449,6 +4497,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 ]
                 if cfg["openclash"] and prof in ("2-dual-stock-openwrt", "3-dual-full"):
                     args.append("--openclash")
+                args.extend(_android_usb_args(cfg))
                 args.extend(_addon_args(cfg))
                 self.log_from_worker("正在执行 100% 离线干跑预览（不接触设备、不联网）...", "INFO")
                 rc, out = self._run_subprocess_streaming(
@@ -4491,7 +4540,12 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     t_mb = round(int(a_stage.get(f"{t_part}_bytes") or a_stage.get("trustos_a_bytes") or 0) / (1024 * 1024), 2)
                     i_mb = round(int(a_stage.get(f"{i_part}_bytes") or a_stage.get("init_boot_a_bytes") or 0) / (1024 * 1024), 2)
                     a_stage_txt = f"\n• 方案 3 二阶段安卓 _{android_slot} 写入（OpenWrt 启动后经读回核验写入）：{t_part} ({t_mb} MiB)、{i_part} ({i_mb} MiB)"
+                usb = cfg["android_usb_mode"]
+                if usb != bld.get("android_usb_mode"):
+                    raise RuntimeError("安卓 USB 模式与计划不一致，请按已有计划选择网卡开关后重新预览。")
                 slot_note = _format_slot_preview_note(prof, android_slot, openwrt_slot, fl)
+                usb_note = "保留原厂设置" if not usb else ("开启（RNDIS，电脑可能使用蜂窝流量）" if "rndis" in usb else "关闭（仅充电和 ADB）")
+                slot_note += f"\n• 安卓 USB 网卡默认值　{usb_note}"
                 slot_note += _format_super_slot_note(ins.get("super_slots"), android_slot)
                 board_note = str(bld.get("board_id") or "离线阶段未读取（OpenWrt 连机后实时核验：实机已验证 B28=6 / B15=1；B16 (部分已知 board_id=1) 及其他变体请以连机核验为准）")
                 write_mb = round(int(bld.get("total_brom_write_bytes") or 0) / (1024 * 1024), 2)
@@ -4504,6 +4558,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     raise RuntimeError("旧计划预览缺少新版安卓镜像摘要，无法授权。")
                 approved = {
                     **_addon_approval(cfg, parsed),
+                    "android_usb_mode": usb,
                     "profile": prof,
                     "session_dir": str(cfg["session_dir"]),
                     "openclash": cfg["openclash"],
@@ -4617,6 +4672,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
         def _matches_selection(self, plan: dict[str, Any]) -> bool:
             return (
                 plan.get("profile") == self.profile_var.get()
+                and plan.get("android_usb_mode") == _android_usb_mode(self.profile_var.get(), self.android_usb_var.get())
                 and plan.get("session_dir") == str(Path(self.session_dir_var.get()))
                 and plan.get("openclash") == bool(self.openclash_var.get())
                 and plan.get("addons", []) == [n for n, v in self.addon_vars.items() if v.get()]
@@ -4721,6 +4777,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                         args.extend(["--expected-resume-init-boot-sha256", resume_sha])
                 if cfg["offline"]:
                     args.append("--offline-only")
+                args.extend(_android_usb_args(cfg, ap))
                 args.extend(_addon_args(cfg, ap))
                 secrets_payload: dict[str, str] = {}
                 if cfg["webui_pw"] != "":
@@ -4865,6 +4922,44 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 self.log_from_worker("[OK] 只读巡检 PASS：当前系统和宿主机路由检查通过。", "OK")
 
             self._launch_bg_task("正在执行刷后只读体检 (probe)...", task)
+
+        def _action_android_usb(self, action: str) -> None:
+            if not self._trusted_runtime_available:
+                messagebox.showerror("受限只读模式", "受保护运行目录校验未通过，已禁用 ADB 操作。")
+                return
+            title = {"status": "读取安卓 USB 状态", "on": "开启安卓 USB 网卡", "off": "关闭安卓 USB 网卡"}[action]
+            if action != "status" and not messagebox.askyesno(
+                title,
+                "将通过 ADB 在安卓端保存设置和开机脚本，无需重刷。USB 会短暂重连。\n"
+                "开启网卡可能使电脑使用蜂窝流量。需要限制为管理用途时，请另选「防断网隔离」。\n"
+                "请确保只连接一台 F50 Pro。是否继续？",
+            ):
+                return
+
+            def task(cfg: dict[str, Any]) -> str:
+                check = verify_win64_adb_integrity(
+                    cfg["tools_dir"], manifest_path=cfg["kit_root"] / "assets" / "release-manifest.json",
+                    cache_dir=cfg["cache_dir"],
+                )
+                if not check.get("ok"):
+                    raise RuntimeError(check.get("error") or "ADB 校验失败，请先完成环境体检。")
+                args = ["android-usb", action, "--tools-dir", str(cfg["tools_dir"])]
+                if action != "status":
+                    args.append("--execute")
+                rc, output = self._run_subprocess_streaming(
+                    build_worker_command("--run-kit", cfg["kit_root"], args), cfg=cfg, timeout_sec=100.0
+                )
+                result = extract_last_json_object(output) or {}
+                if rc or not isinstance(result.get("enabled"), bool):
+                    raise RuntimeError("未能核验安卓 USB 网卡状态。请检查设备模式和 ADB 授权。\n" + output[-600:])
+                state = "已开启" if result["enabled"] else "已关闭"
+                if result["busy"] or result["config"] != result["state"] or result["persist"] != result["state"]:
+                    state = "切换中或配置未生效"
+                saved = {"on": "开启", "off": "关闭", "default": "跟随刷机方案"}[result["saved"]]
+                self._post_ui("call", self._trigger_radar_now)
+                return f"安卓 USB 网卡{state}\n当前模式　{result['state']}\n开机选择　{saved}"
+
+            self._launch_bg_task(title, task, on_success=lambda msg: messagebox.showinfo(title, msg))
 
         def _action_repair_usb_net(self) -> None:
             if not self._trusted_runtime_available:
@@ -5021,13 +5116,13 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     lock.release()
                 finally:
                     lock.close()
-                self.log_from_worker("[OK] 已完成身份、写前槽位与读回校验并发送重启指令，请等待安卓启动。方案 3 可能只显示 ADB。", "OK")
+                self.log_from_worker("[OK] 已完成身份、写前槽位与读回校验并发送重启指令，请等待安卓启动。安卓 USB 网卡关闭时只显示 ADB。", "OK")
                 self._post_ui(
                     "call",
                     lambda: messagebox.showinfo(
                         "受控回退指令已发送",
                         "已通过全部身份、写前状态与读回校验，并已确认发送重启指令（reset_sent=true）。\n"
-                        "请等待安卓启动。方案 3 默认仅提供 USB ADB，可能看不到原厂网卡，请连接设备 Wi-Fi 查看管理后台。",
+                        "请等待安卓启动。若网卡关闭，可连接设备 Wi-Fi 访问后台，或到「④ 故障修复」开启安卓 USB 网卡。",
                     ),
                 )
 
