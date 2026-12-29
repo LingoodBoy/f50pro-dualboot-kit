@@ -46,6 +46,7 @@ from common import (
     OPENWRT_BOOT_FLAG_STATE,
     VENDOR_BOOT_MAGIC,
     AuthContext,
+    _normalize_volatile_masks,
     build_android_trial_bcab_with_openwrt_fallback,
     build_backup_identity_record,
     heartbeat_scope,
@@ -412,10 +413,19 @@ def _read_head(sess: Any, part: str, want: int, capacity: int) -> bytes:
     return bytes(data)
 
 
-def _read_unit_identity(sess: Any, table: dict[str, int], masks: dict[str, Any] | None = None) -> dict[str, Any]:
+def _read_unit_identity(
+    sess: Any,
+    table: dict[str, int],
+    masks: dict[str, Any] | None = None,
+    *,
+    secondary_masks: dict[str, Any] | None = None,
+    secondary_out: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """One-way digests of the per-unit partitions, so a preview made on one device cannot authorise another.
 
     ``masks`` are the volatile ztecfg value slots found by the preview; the execution hashes with the same ones.
+    When ``secondary_masks`` and ``secondary_out`` are supplied, the same live bytes are hashed a second time under
+    the backup's masks without re-reading the partition.
     """
     out: dict[str, Any] = {}
     for part in IDENTITY_PARTITIONS:
@@ -429,11 +439,21 @@ def _read_unit_identity(sess: Any, table: dict[str, int], masks: dict[str, Any] 
             part, raw, volatile_mask=(masks or {}).get(part), auto_detect=masks is None
         )
         out[part] = {"size_bytes": size, "sha256": digest, **({"volatile_mask": mask} if mask is not None else {})}
+        if secondary_masks is not None and secondary_out is not None:
+            sec_digest, sec_mask = hash_identity_partition_bytes(
+                part, raw, volatile_mask=secondary_masks.get(part), auto_detect=False
+            )
+            secondary_out[part] = {
+                "size_bytes": size,
+                "sha256": sec_digest,
+                **({"volatile_mask": sec_mask} if sec_mask is not None else {}),
+            }
     return out
 
 
 def _classify_with_session(
     sess: Any, work_dir: Path, *, identity_masks: dict[str, Any] | None = None,
+    backup_identity_masks: dict[str, Any] | None = None,
     expected_table: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     """Run the zero-write head inspection inside an already-open session. Returns (report, raw_misc_head)."""
@@ -459,7 +479,14 @@ def _classify_with_session(
         super_head = _read_head(sess, "super", SUPER_HEAD_BYTES, int(table.get("super") or 0))
         _write_bytes_checked(super_head_path, super_head)
         super_slots = inspect_super_slots(super_head_path, partition_bytes=int(table.get("super") or 0))
-        unit_identity = _read_unit_identity(sess, table, identity_masks)
+        backup_unit_identity: dict[str, Any] | None = {} if backup_identity_masks is not None else None
+        unit_identity = _read_unit_identity(
+            sess,
+            table,
+            identity_masks,
+            secondary_masks=backup_identity_masks,
+            secondary_out=backup_unit_identity,
+        )
     finally:
         _cleanup_head_files(work_dir)
 
@@ -491,6 +518,7 @@ def _classify_with_session(
         "f50pro_compatible": True,
         "head_bytes_read": sum(len(v) for v in heads.values()) + len(super_head),
         "unit_identity": unit_identity,
+        **({"backup_unit_identity": backup_unit_identity} if backup_unit_identity is not None else {}),
         "misc": misc_info,
         "misc_capacity": misc_cap,
         "super_slots": super_slots,
@@ -604,18 +632,41 @@ def classify_live_slots(
 # ----------------------------------------------------------------------------------------------------------------------
 # BCAB selection
 # ----------------------------------------------------------------------------------------------------------------------
+def _valid_live_bcab(raw: bytes | None) -> bytes | None:
+    """Return ``raw`` when it is a 32-byte CRC- and structurally-valid BCAB, else None."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) != 32:
+        return None
+    try:
+        parse_boot_control(b"\x00" * MISC_BC_OFFSET + bytes(raw))
+    except ValueError:
+        return None
+    return bytes(raw)
+
+
+def _misc_info_valid_bcab(misc_info: dict[str, Any] | None) -> bytes | None:
+    if not isinstance(misc_info, dict) or misc_info.get("bcab_valid") is not True:
+        return None
+    try:
+        return _valid_live_bcab(bytes.fromhex(str(misc_info.get("preimage_bcab_hex") or "")))
+    except ValueError:
+        return None
+
+
 def compute_rescue_bcab(
     target_slot: str,
     slots_info: dict[str, Any],
     *,
     mode: str = "auto",
+    current_bcab: bytes | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Build the 32-byte rescue BCAB for a classified bootable target slot.
 
     - Android target: permanent (``auto``/``permanent``) or, with ``trial``, a 3-try hardware trial that falls back to
-      a bootable OpenWrt opposite slot.
+      a bootable OpenWrt opposite slot. Always emits canonical blocks so device-side return timers and 5s switch
+      hash tables continue to match.
     - OpenWrt target: permanent (opposite slot marked unbootable) unless the opposite slot is a verified bootable
-      Android, in which case ``auto``/``trial`` arms a 6-try OpenWrt boot with the Android slot as fallback.
+      Android, in which case ``auto``/``trial`` arms a 6-try OpenWrt boot with the Android slot as fallback. When
+      ``current_bcab`` is a valid live misc+2048 block, non-slot control/reserved bytes are preserved.
     """
     if target_slot not in ("a", "b"):
         raise ValueError(f"Invalid rescue target slot {target_slot!r}; expected 'a' or 'b'")
@@ -670,6 +721,16 @@ def compute_rescue_bcab(
             bcab = build_slot_bcab_block(target_slot, trial=True, tries=6)
             eff_mode = "openwrt_with_android_fallback"
             desc = f"切换到 _{target_slot} 的 OpenWrt（试启动 6 次），对面 _{opp_slot} 的有效原厂安卓作为兜底。"
+        valid_cur = _valid_live_bcab(current_bcab)
+        if valid_cur is not None:
+            block = bytearray(bcab)
+            block[9:12] = valid_cur[9:12]
+            block[13] = valid_cur[13]
+            block[15] = valid_cur[15]
+            block[16:28] = valid_cur[16:28]
+            block[13 if target_slot == "a" else 15] &= ~1
+            struct.pack_into("<I", block, 28, zlib.crc32(block[:28]) & 0xFFFFFFFF)
+            bcab = bytes(block)
     else:
         raise ValueError(f"Rescue refused: unsupported target os {target_os!r} on slot _{target_slot}")
 
@@ -678,7 +739,7 @@ def compute_rescue_bcab(
         # the damage flag across a reboot and any subsequent rescue preview.
         block = bytearray(bcab)
         block[13 if opp_slot == "a" else 15] |= 1
-        struct.pack_into("<I", block, 28, zlib.crc32(block[:28]))
+        struct.pack_into("<I", block, 28, zlib.crc32(block[:28]) & 0xFFFFFFFF)
         bcab = bytes(block)
 
     return bcab, {
@@ -718,7 +779,9 @@ def _resolve_target_slot(target: str, slots_info: dict[str, Any]) -> str:
     return slot
 
 
-def _build_targets(slots_info: dict[str, Any], mode: str, *, newest_slot: str = "") -> list[dict[str, Any]]:
+def _build_targets(
+    slots_info: dict[str, Any], mode: str, *, newest_slot: str = "", current_bcab: bytes | None = None
+) -> list[dict[str, Any]]:
     """List every distinct bootable rescue option (OpenWrt slots first, recommended option first).
 
     ``newest_slot``: after an OTA both Android slots describe the same area of ``super``, and only the slot the unit
@@ -734,7 +797,7 @@ def _build_targets(slots_info: dict[str, Any], mode: str, *, newest_slot: str = 
     for slot in order:
         for m in modes:
             try:
-                bcab, meta = compute_rescue_bcab(slot, slots_info, mode=m)
+                bcab, meta = compute_rescue_bcab(slot, slots_info, mode=m, current_bcab=current_bcab)
             except ValueError:
                 continue
             if meta["bcab_sha256"] in seen:
@@ -971,7 +1034,7 @@ def _rescue_preview_phase(
     reset_sent = bool(live.get("reset_sent"))
     slots_info = live["slots"]
     newest = str(live["misc"].get("active_suffix") or "").lstrip("_") if live["super_slots"].get("slots_overlap") else ""
-    targets = _build_targets(slots_info, mode, newest_slot=newest)
+    targets = _build_targets(slots_info, mode, newest_slot=newest, current_bcab=_misc_info_valid_bcab(live["misc"]))
     selected: dict[str, Any] | None = None
     if target != "auto":
         sel_slot = _resolve_target_slot(target, slots_info)
@@ -1025,9 +1088,41 @@ def _rescue_preview_phase(
     }
 
 
+def _preview_identity_compatible_with_backup(
+    backup_parts: dict[str, Any], preview_identity: dict[str, Any]
+) -> bool:
+    """Reject offline only provable mismatches (partition set, sizes, persist, or same-mask ztecfg digest).
+
+    When the live device appended a volatile ztecfg key after backup, preview and backup masks differ; the live
+    execute phase hashes the single read of ztecfg under both masks and requires both to pass.
+    """
+    if not isinstance(preview_identity, dict) or set(backup_parts.keys()) != set(preview_identity.keys()):
+        return False
+    for part, b_rec in backup_parts.items():
+        p_rec = preview_identity.get(part)
+        if not isinstance(p_rec, dict) or b_rec.get("size_bytes") != p_rec.get("size_bytes"):
+            return False
+        if part != "ztecfg":
+            if b_rec != p_rec:
+                return False
+            continue
+        p_sha = p_rec.get("sha256")
+        if not isinstance(p_sha, str) or not p_sha:
+            return False
+        try:
+            size = int(b_rec["size_bytes"])
+            b_ranges = _normalize_volatile_masks(b_rec.get("volatile_mask"), size=size, part_name=part)
+            p_ranges = _normalize_volatile_masks(p_rec.get("volatile_mask"), size=size, part_name=part)
+        except (TypeError, ValueError):
+            return False
+        if b_ranges == p_ranges and b_rec.get("sha256") != p_sha:
+            return False
+    return True
+
+
 def _verified_rescue_backup(
     folder: Path, preview_identity: dict[str, Any], active_session: Any,
-) -> tuple[dict[str, int], str]:
+) -> tuple[dict[str, int], str, dict[str, Any]]:
     """Verify before opening a fresh device session. Never create missing checksums here."""
     _assert_safe_path(folder, "rescue backup directory")
     sums = folder / "SHA256SUMS.txt"
@@ -1044,11 +1139,12 @@ def _verified_rescue_backup(
     with heartbeat_scope(heartbeat):
         identity = build_backup_identity_record(folder)
         table = parse_partition_xml(folder / "partition_list.xml")
-    if identity["identity_strength"] != "strong" or identity["unit_identity_partitions"] != preview_identity:
+    backup_parts = identity["unit_identity_partitions"]
+    if identity["identity_strength"] != "strong" or not _preview_identity_compatible_with_backup(backup_parts, preview_identity):
         raise ValueError("全量备份和只读检测的设备身份不一致，拒绝写入。")
     if identity["backup_manifest_sha256"] != digest:
         raise ValueError("备份校验期间清单发生变化。")
-    return table, digest
+    return table, digest, backup_parts
 
 
 def _rescue_execute_phase(
@@ -1078,8 +1174,9 @@ def _rescue_execute_phase(
             f"Approved BCAB digest {exp_bcab[:16]}... is not a previewed rescue option for slot _{target_slot}; "
             "re-run the read-only preview."
         )
+    prev_bcab = _misc_info_valid_bcab(preview.get("misc"))
     try:
-        same_mode = compute_rescue_bcab(target_slot, prev_slots, mode=mode)[1]["bcab_sha256"] == exp_bcab
+        same_mode = compute_rescue_bcab(target_slot, prev_slots, mode=mode, current_bcab=prev_bcab)[1]["bcab_sha256"] == exp_bcab
     except ValueError:
         same_mode = False
     if not same_mode:  # checked again on the device; found out here, it does not have to restart for nothing
@@ -1099,7 +1196,7 @@ def _rescue_execute_phase(
             # Cut off after this preview: the approved bytes would boot, or fall back to, a half-written slot.
             refuse_unfinished_slot(run_dir.parent, slot, str(rec.get("os")))
 
-    backup_table, manifest_sha = _verified_rescue_backup(backup_dir, prev_identity, active_session)
+    backup_table, manifest_sha, backup_identity = _verified_rescue_backup(backup_dir, prev_identity, active_session)
     allow_abort_reset = False
     earlier = unresolved_write(run_dir / "rescue_state.json")
     write_json(
@@ -1137,8 +1234,13 @@ def _rescue_execute_phase(
         snapshot: dict[str, Any] | None = None
         try:
             masks = {part: rec.get("volatile_mask") for part, rec in prev_identity.items()}
+            backup_masks = {part: rec.get("volatile_mask") for part, rec in backup_identity.items()}
             live, before_misc = _classify_with_session(
-                sess, run_dir, identity_masks=masks, expected_table=backup_table,
+                sess,
+                run_dir,
+                identity_masks=masks,
+                backup_identity_masks=backup_masks,
+                expected_table=backup_table,
             )
             _block_unfinished_slots(live, run_dir.parent)
 
@@ -1147,6 +1249,11 @@ def _rescue_execute_phase(
                 raise RuntimeError(
                     "当前连接的不是刚才只读检测的那台设备，已拒绝写入 / Connected hardware is NOT the previewed device; "
                     "re-run the read-only preview on this unit."
+                )
+            if _json_roundtrip(live["backup_unit_identity"]) != _json_roundtrip(backup_identity):
+                raise RuntimeError(
+                    "当前连接的设备与全量备份的身份不一致，已拒绝写入 / Connected hardware does NOT match the verified backup identity; "
+                    "refusing rescue."
                 )
 
             failed_stage = "verify_target"
@@ -1162,7 +1269,9 @@ def _rescue_execute_phase(
                     f"Live slot _{target_slot} os={live_slot.get('os')!r} differs from preview "
                     f"os={(prev_slots.get(target_slot) or {}).get('os')!r}; refusing rescue (device or slot changed)."
                 )
-            bcab, meta = compute_rescue_bcab(target_slot, live["slots"], mode=mode)
+            bcab, meta = compute_rescue_bcab(
+                target_slot, live["slots"], mode=mode, current_bcab=_misc_info_valid_bcab(live["misc"])
+            )
             if meta["bcab_sha256"] != exp_bcab:
                 raise RuntimeError(
                     f"Live recomputed rescue BCAB {meta['bcab_sha256'][:16]}... differs from approved "

@@ -151,6 +151,9 @@ def run_preflight(
     elif operation == "provision-openwrt":
         req_mods = ("paramiko", *win_serial)
         req_tools = ()
+    elif operation == "addons":
+        req_mods = ("paramiko",)
+        req_tools = ()
     elif operation == "provision-android":
         req_mods = ("paramiko", *win_serial) if profile == "3-dual-full" else ()
         req_tools = ("adb",)
@@ -1697,7 +1700,10 @@ def main(argv: list[str] | None = None) -> int:
     elif cmd == "addons":
         packages = oa.from_args(args)
         if args.execute:
-            out = _install_addons(args, packages, *_addon_request(args, packages))
+            path, digest = _addon_request(args, packages)
+            assert_preflight_ready(operation="addons", profile=args.profile)
+            _keep_computer_awake()
+            out = _install_addons(args, packages, path, digest)
         else:
             digest = _plan_digest(_rel(args.plan)) if args.plan else ""
             if args.plan and read_json(_rel(args.plan))["profile"] != args.profile:

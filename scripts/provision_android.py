@@ -17,10 +17,9 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import Any, Callable
 
-if TYPE_CHECKING:
-    from flash_images import LegacyTimerResume
+from flash_images import LegacyTimerResume, _stage_matches
 
 from common import (
     ANDROID_STAGE_STATE,
@@ -35,6 +34,7 @@ from common import (
     build_android_trial_bcab_with_openwrt_fallback,
     build_slot_bcab_block,
     compute_unit_identity_digest,
+    detect_host_platform,
     has_link_or_reparse_in_ancestry,
     is_interrupted_write,
     normalize_sha256,
@@ -55,12 +55,14 @@ from common import (
     write_json,
 )
 from provision_openwrt import (
+    _apply_usb_net_mode_transition,
     _extract_ssh_host_key,
     _probe_remote_identity_and_usb_mode,
     _read_remote_misc_state,
     _verify_misc_bcab_preimage,
     _verify_openwrt_runtime_slot,
     _verify_persistent_usb_mode,
+    resolve_host_usb_net_plan,
     validate_usb_net_request,
     connect_ssh,
     open_remote_fs,
@@ -757,16 +759,6 @@ def _settle_android_slot_record(plan: dict[str, Any], done: list[str]) -> None:
     except (OSError, ValueError, AttributeError):
         return  # damaged: it may have been that record
     _record_android_stage(plan, "ANDROID_STAGE_VERIFIED", done, [])
-
-
-def _stage_matches(part: str, slot: str, actual: str, planned: str, legacy: LegacyTimerResume | None) -> bool:
-    if actual == planned:
-        return True
-    if part != f"init_boot_{slot}" or legacy is None:
-        return False
-    return actual == legacy.digest or (
-        legacy.previous_init_boot is not None and actual == sha256_bytes(legacy.previous_init_boot)
-    )
 
 
 def _detect_completed_slot_stage(
@@ -1518,8 +1510,38 @@ def provision_android(
             verify_openwrt_target_identity(ssh_b, plan, confirm_weak_identity=confirm_weak_identity)
             live = _probe_remote_identity_and_usb_mode(ssh_b)
             _verify_openwrt_runtime_slot(live, plan)
-            if expected_usb_net_mode not in ("auto", "preserve") and live.get("usb_mode") != expected_usb_net_mode:
-                raise RuntimeError(f"Cannot verify USB network mode {expected_usb_net_mode!r} on return to OpenWrt.")
+            live_mode = (live.get("usb_mode") or "unknown").strip().lower()
+            if expected_usb_net_mode not in ("auto", "preserve") and live_mode != expected_usb_net_mode:
+                if usb_net_persist or live_mode not in ("ncm", "ecm", "rndis"):
+                    raise RuntimeError(f"Cannot verify USB network mode {expected_usb_net_mode!r} on return to OpenWrt.")
+                trans_kw: dict[str, Any] = {
+                    "plan": resolve_host_usb_net_plan(
+                        host_platform=detect_host_platform(),
+                        current_mode=live_mode,
+                        requested_mode=expected_usb_net_mode,
+                        persist_mode=False,
+                    ),
+                    "pre_identity": {"board_id": "unknown", "host_hash": "unknown", **live},
+                    "openwrt_host": ctx.host,
+                    "pw_candidates": ctx.candidate_passwords(),
+                    "isolate_host": isolate_host,
+                    "target_iface": target_iface,
+                    "usb_topology": None,
+                    "out_dir": out_dir,
+                    "snapshot_path": snap_path,
+                    "expected_plan": plan,
+                    "confirm_weak_identity": confirm_weak_identity,
+                }
+                eff_pin = _extract_ssh_host_key(ssh_b) or probe_pin
+                if eff_pin is not None:
+                    trans_kw["pinned_host_key"] = eff_pin
+                ssh_b, _ = _apply_usb_net_mode_transition(ssh_b, **trans_kw)
+                verify_openwrt_target_identity(ssh_b, plan, confirm_weak_identity=confirm_weak_identity)
+                live = _probe_remote_identity_and_usb_mode(ssh_b)
+                _verify_openwrt_runtime_slot(live, plan)
+                live_mode = (live.get("usb_mode") or "unknown").strip().lower()
+                if live_mode != expected_usb_net_mode:
+                    raise RuntimeError(f"Cannot verify USB network mode {expected_usb_net_mode!r} on return to OpenWrt.")
             if usb_net_persist:
                 _verify_persistent_usb_mode(ssh_b, expected_usb_net_mode)
         finally:

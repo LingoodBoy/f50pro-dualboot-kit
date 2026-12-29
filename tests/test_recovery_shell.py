@@ -72,11 +72,14 @@ sleep() { :; }
 find_iface_by_mode() { echo entered >> calls; }
 set -- ensure_ap
 """.replace("SETUP", setup[stale])
-    run_shell(tmp_path, before + fake + case + after)
     if "live" in stale:
+        with pytest.raises(subprocess.CalledProcessError) as exc_info:
+            run_shell(tmp_path, before + fake + case + after)
+        assert exc_info.value.returncode != 0
         assert (tmp_path / "lock").is_dir()
         assert not (tmp_path / "calls").exists()
     else:
+        run_shell(tmp_path, before + fake + case + after)
         assert not (tmp_path / "lock").exists()
         assert (tmp_path / "calls").read_text().strip() == "entered"
 

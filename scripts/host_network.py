@@ -8,6 +8,7 @@ import datetime
 import ipaddress
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -486,6 +487,118 @@ def _linux_nm_state(nmcli: str, conn: str) -> dict[str, str]:
     return {k: _run_cmd([nmcli, "-g", k, "con", "show", conn], check=False).stdout.strip() for k in keys}
 
 
+_LINUX_SYS_USB_DEVICES = Path("/sys/bus/usb/devices")
+_LINUX_PROC_NET_IPV6_CONF = Path("/proc/sys/net/ipv6/conf")
+
+
+def _is_f50_usb_vid_pid(vid: str, pid: str) -> bool:
+    v = vid.strip().lower().removeprefix("0x").zfill(4)
+    p = pid.strip().lower().removeprefix("0x").zfill(4)
+    return (v == "1d6b" and p == "0104") or (v == "19d2" and p.startswith("024"))
+
+
+def _check_linux_f50_usb_disconnected(usb_root: Path | None = None) -> dict[str, Any]:
+    """Fail-closed sysfs check verifying no F50 Pro USB device (OpenWrt or Stock Android) is connected on Linux."""
+    root = _LINUX_SYS_USB_DEVICES if usb_root is None else usb_root
+    try:
+        if not root.is_dir():
+            return {"query_ok": False, "connected_count": 0}
+        connected = 0
+        for dev in root.iterdir():
+            vid_f = dev / "idVendor"
+            pid_f = dev / "idProduct"
+            if not (vid_f.exists() or pid_f.exists()):
+                continue
+            vid = vid_f.read_text(encoding="ascii").strip().lower()
+            pid = pid_f.read_text(encoding="ascii").strip().lower()
+            if _is_f50_usb_vid_pid(vid, pid):
+                connected += 1
+        return {"query_ok": True, "connected_count": connected}
+    except Exception:
+        return {"query_ok": False, "connected_count": 0}
+
+
+def _parse_macos_ioreg_f50_usb_count(plist_bytes: bytes) -> int:
+    """Count connected F50 Pro USB devices (1D6B:0104 or 19D2:024*) from `ioreg -r -c IOUSBHostDevice -a` plist."""
+    data = plistlib.loads(plist_bytes)
+    found: dict[Any, tuple[str, str]] = {}
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            vid = node.get("idVendor")
+            pid = node.get("idProduct")
+            if (
+                isinstance(vid, int)
+                and not isinstance(vid, bool)
+                and isinstance(pid, int)
+                and not isinstance(pid, bool)
+                and "bInterfaceNumber" not in node
+            ):
+                vh, ph = f"{vid:04x}", f"{pid:04x}"
+                if _is_f50_usb_vid_pid(vh, ph):
+                    found[node.get("locationID") or id(node)] = (vh, ph)
+            _walk(node.get("IORegistryEntryChildren") or [])
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(data)
+    return len(found)
+
+
+def _check_macos_f50_usb_disconnected() -> dict[str, Any]:
+    """Fail-closed live IORegistry check verifying no F50 Pro USB device is connected on macOS."""
+    try:
+        res = subprocess.run(
+            ["ioreg", "-r", "-c", "IOUSBHostDevice", "-a"],
+            capture_output=True,
+            timeout=10.0,
+            **win_no_window_kwargs(),
+        )
+        if res.returncode != 0:
+            return {"query_ok": False, "connected_count": 0}
+        if not res.stdout or not res.stdout.strip():
+            return {"query_ok": True, "connected_count": 0}
+        return {"query_ok": True, "connected_count": _parse_macos_ioreg_f50_usb_count(res.stdout)}
+    except Exception:
+        return {"query_ok": False, "connected_count": 0}
+
+
+def _read_linux_disable_ipv6(ifname: str) -> str | None:
+    """Read current Linux `net.ipv6.conf.<iface>.disable_ipv6` value ('0' or '1'), or None if unavailable."""
+    if not ifname or "/" in ifname or ".." in ifname:
+        return None
+    proc_f = _LINUX_PROC_NET_IPV6_CONF / ifname / "disable_ipv6"
+    try:
+        if proc_f.is_file():
+            val = proc_f.read_text(encoding="ascii").strip()
+            if val in ("0", "1"):
+                return val
+    except OSError:
+        pass
+    sysctl = shutil.which("sysctl")
+    if sysctl:
+        key = f"net.ipv6.conf.{ifname.replace('.', '/')}.disable_ipv6"
+        res = _run_cmd([sysctl, "-n", key], check=False)
+        if res.returncode == 0:
+            val = (res.stdout or "").strip()
+            if val in ("0", "1"):
+                return val
+    return None
+
+
+def _set_linux_disable_ipv6(ifname: str, value: str | int, *, check: bool = True) -> None:
+    """Set Linux `net.ipv6.conf.<iface>.disable_ipv6` to '0' or '1' via privileged sysctl."""
+    val = str(value).strip()
+    if val not in ("0", "1"):
+        raise ValueError(f"Invalid disable_ipv6 value: {value!r}")
+    if not ifname or "/" in ifname or ".." in ifname:
+        raise ValueError(f"Invalid Linux interface name: {ifname!r}")
+    key = f"net.ipv6.conf.{ifname.replace('.', '/')}.disable_ipv6"
+    sysctl = shutil.which("sysctl") or next((p for p in ("/usr/sbin/sysctl", "/sbin/sysctl") if Path(p).is_file()), "sysctl")
+    _run_priv_posix([sysctl, "-w", f"{key}={val}"], check=check)
+
+
 def _snapshot_linux_iface(ifname: str) -> dict[str, Any]:
     addr_res = _run_cmd(["ip", "-j", "addr", "show", "dev", ifname], check=False)
     addrs = json.loads(addr_res.stdout) if addr_res.returncode == 0 and addr_res.stdout.strip() else []
@@ -497,13 +610,17 @@ def _snapshot_linux_iface(ifname: str) -> dict[str, Any]:
         nm_conn = c_res.stdout.strip() if c_res.returncode == 0 else ""
         if nm_conn and nm_conn != "--":
             nm_state = _linux_nm_state(nmcli, nm_conn)
-    return {
+    snap: dict[str, Any] = {
         "platform": "linux",
         "iface": ifname,
         "ip_addr_json": addrs,
         "nm_connection": nm_conn,
         "nm_state": nm_state,
     }
+    disable_ipv6 = _read_linux_disable_ipv6(ifname)
+    if disable_ipv6 is not None:
+        snap["ipv6_disable_ipv6"] = disable_ipv6
+    return snap
 
 
 def _snapshot_macos_service(svc: str, dev: str) -> dict[str, Any]:
@@ -682,6 +799,17 @@ def restore_network_snapshot(
             continue
         if plat == "linux":
             ifname = entry["iface"]
+            usb_chk = {"query_ok": True, "connected_count": 0} if allow_connected else _check_linux_f50_usb_disconnected()
+            if not usb_chk.get("query_ok"):
+                raise RuntimeError(
+                    "Refusing to restore Linux network snapshot because live USB sysfs safety check failed "
+                    "(unplug F50 Pro and verify /sys/bus/usb/devices access before retrying)."
+                )
+            if int(usb_chk.get("connected_count") or 0) > 0:
+                raise RuntimeError(
+                    "Refusing to restore Linux network snapshot while F50 Pro USB device is still connected "
+                    "(unplug the F50 Pro USB cable first to prevent host route leak)."
+                )
             cur = _snapshot_linux_iface(ifname)
             cur_ips = [
                 ai.get("local")
@@ -795,9 +923,23 @@ def restore_network_snapshot(
                 static = [ai for ai in _live_ipv4(entry.get("ip_addr_json")) if not ai.get("dynamic")]  # the others come from DHCP
                 for ai in static:
                     _run_priv_posix(["ip", "addr", "replace", f"{ai['local']}/{ai.get('prefixlen') or 24}", "dev", ifname])
+                orig_disable_v6 = entry.get("ipv6_disable_ipv6")
+                if orig_disable_v6 is not None and str(orig_disable_v6).strip() in ("0", "1"):
+                    _set_linux_disable_ipv6(ifname, str(orig_disable_v6).strip(), check=True)
                 results.append({"iface": ifname, "status": "restored_static" if static else "flushed_ip"})
         elif plat == "macos":
             svc = entry["network_service"]
+            usb_chk = {"query_ok": True, "connected_count": 0} if allow_connected else _check_macos_f50_usb_disconnected()
+            if not usb_chk.get("query_ok"):
+                raise RuntimeError(
+                    "Refusing to restore macOS network snapshot because live USB ioreg safety check failed "
+                    "(unplug F50 Pro and verify macOS ioreg access before retrying)."
+                )
+            if int(usb_chk.get("connected_count") or 0) > 0:
+                raise RuntimeError(
+                    "Refusing to restore macOS network snapshot while F50 Pro USB device is still connected "
+                    "(unplug the F50 Pro USB cable first to prevent host route leak)."
+                )
             cur = _snapshot_macos_service(svc, entry["device"])
             if not force and f"IP address: {applied_ip}" not in cur.get("getinfo", ""):
                 results.append({"network_service": svc, "status": "skipped_user_modified"})
@@ -1373,6 +1515,8 @@ $routes = @($allRoutes | Where-Object {{ ($_.DestinationPrefix -eq '0.0.0.0/0' -
                     _run_priv_posix(["ip", "addr", "del", f"{ai['local']}/{ai.get('prefixlen') or 24}", "dev", ifname], check=False)
             _run_priv_posix(["ip", "addr", "replace", f"{static_ip}/24", "dev", ifname])
             _run_priv_posix(["ip", "route", "del", "default", "dev", ifname], check=False)
+            if not (Path("/proc/net").is_dir() and not Path("/proc/net/if_inet6").exists()):
+                _set_linux_disable_ipv6(ifname, "1", check=True)
             _run_priv_posix(["ip", "-6", "route", "del", "default", "dev", ifname], check=False)
             updated.append({"name": ifname, "method": "iproute2", "ip": static_ip})
 

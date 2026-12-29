@@ -95,56 +95,14 @@ _LABELLED_RE = re.compile(rf"({_LABEL}{_SEPARATOR})(?!{_PLACEHOLDER})(?![\"'“�
 _SSID_WORD_RE = re.compile(rf"(?<![A-Za-z0-9])(SSID[^\S\r\n]+)(?:{_QUOTED}|(?!{_PLACEHOLDER})(?![\"'“”])[^\s,;:=：]+)", re.I)
 
 
-def sanitize_public_text(
-    text: str,
-    *,
-    secrets: list[str] | None = None,
-    redact_paths: list[str | Path] | None = None,
-) -> str:
-    """Scrub free-form error text for a public issue: stricter than the local log sanitizer, and idempotent."""
-    def clean(value: Any, depth: int = 0) -> Any:
-        if depth >= 16:
-            return "<REDACTED>"
-        if isinstance(value, dict):
-            return {
-                scrub(k): "<REDACTED>" if _diag._private_json_key(k) else clean(v, depth + 1)
-                for k, v in value.items()
-            }
-        if isinstance(value, list):
-            return [clean(item, depth + 1) for item in value]
-        if type(value) in (int, float):
-            # A device identifier may have been logged as a JSON number.
-            masked = scrub(str(value))
-            return value if masked == str(value) else masked
-        if not isinstance(value, str):
-            return value
-        if value.lstrip().startswith(("{", "[")):
-            try:
-                parsed = json.loads(value)
-            except RecursionError:
-                return "<REDACTED>"
-            except ValueError:
-                pass
-            else:
-                return json.dumps(clean(parsed, depth + 1), ensure_ascii=False)
-        if "\n" in value:
-            # Worker messages can combine config output, ADB rows and complete JSON lines.
-            return "\n".join(clean(line, depth + 1) for line in value.split("\n"))
-        return scrub(value)
-
-    def scrub(value: str) -> str:
-        return _scrub_public_line(value, secrets, redact_paths)
-
-    return clean(str(text or ""))
-
-
-def _scrub_public_line(text: str, secrets: list[str] | None, redact_paths: list[str | Path] | None) -> str:
-    out = _diag._redact_json_fields(text)
-    for sec in _diag.secret_spellings(secrets):
-        out = out.replace(sec, "<REDACTED>")
-    # All of this before the shared sanitizer, which stops at the first space of a path or a name.
+def _public_pre_plain_scrub(text: str) -> str:
+    """Public-only masking that runs before core path/credential redaction (preserves recognised leaves and multi-word labels)."""
+    # Mask URL authorities first (after shared URL credential redaction, matching up to the last '@' in authority).
     out = re.sub(
-        r"((?:https?|socks[45]h?|socks|ftp|ssh)://)(?:<USER>:<REDACTED>@|[^/\s@\"'<>]*@)?(\[[0-9a-f:.]+\]|[^/\s:\"'<>\[]+)", _mask_url_host, out, flags=re.I
+        r"((?:https?|socks[45]h?|socks|ftp|ssh)://)(?:<USER>:<REDACTED>@|[^/\s?#\"'<>\\]+@)?(\[[0-9a-f:.]+\]|[^/\s:\"'<>\[]+)",
+        _mask_url_host,
+        text,
+        flags=re.I,
     )
     # Mask URL authorities first. A path with spaces could swallow the scheme or the next drive letter.
     for pat in (_HALF_MASKED_PATH_RE, _WINDOWS_PATH_RE, _UNC_PATH_RE, _UNIX_PATH_RE):
@@ -152,8 +110,11 @@ def _scrub_public_line(text: str, secrets: list[str] | None, redact_paths: list[
     # After a label the value runs to the end of the line: names and passwords may contain spaces.
     for pat in (_LABELLED_QUOTED_RE, _LABELLED_RE):
         out = pat.sub(r"\1<REDACTED>", out)
-    out = _diag.sanitize_diagnostic_text(out, secrets=secrets, extra_redact_paths=redact_paths)
+    return out
 
+
+def _public_post_plain_scrub(out: str) -> str:
+    """Public-only stricter redaction applied after the shared core pipeline."""
     for var in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"):
         name = os.environ.get(var, "").strip()
         if name.lower() in _COMMON_NAMES:
@@ -180,6 +141,23 @@ def _scrub_public_line(text: str, secrets: list[str] | None, redact_paths: list[
     out = re.sub(r"(?<![A-Za-z0-9])(?=(?:[A-Za-z]*\d){5})[A-Za-z0-9]{12,}(?![A-Za-z0-9])", "<ID>", out)
     out = re.sub(r"(?<![A-Za-z0-9+/=_-])(?=[A-Za-z+/=_-]*\d)[A-Za-z0-9+/=_-]{40,}(?![A-Za-z0-9+/=_-])", "<ID>", out)
     return out
+
+
+def sanitize_public_text(
+    text: str,
+    *,
+    secrets: list[str] | None = None,
+    redact_paths: list[str | Path] | None = None,
+) -> str:
+    """Scrub free-form error text for a public issue via the shared redaction pipeline plus public-only rules."""
+    return _diag._redact_text_pipeline(
+        str(text or ""),
+        secrets=secrets,
+        extra_redact_paths=redact_paths,
+        pre_plain_hook=_public_pre_plain_scrub,
+        post_plain_hook=_public_post_plain_scrub,
+        extra_json_prefix_block=lambda s: bool(_LABELLED_RE.search(s)),
+    )
 
 
 def failure_location(exc: BaseException) -> str:

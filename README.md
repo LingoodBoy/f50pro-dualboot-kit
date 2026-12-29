@@ -40,6 +40,7 @@ Designed for **one-click per-OS selective download & deployment** and **autonomo
 | **macOS Universal (`arm64` + `x86_64`)** | `PASS` (`Mach-O` + CI `macos-latest`) | `PASS` (CI `macos-latest`) | `UNVERIFIED` *(live USB)* | `UNVERIFIED` | Raw `libusb` needs the whole command under `sudo`; `Hardware Port` / `Device` / `Network Service` correlation covered by unit tests. |
 | **Linux `aarch64` (`arm64`) host** | `PASS` (`musl` binary) | **`NOT CI-TESTED`** *(unit parsers only)* | `UNVERIFIED` | `UNVERIFIED` | No native `ubuntu-arm64` runner in CI matrix; relies on distro `android-tools-adb`. |
 | **Android Termux OTG (`arm64`)** | `PASS` (`spd_dump-su`, `spd_dump-termux-usb`) | `PARTIAL` *(CLI argv tests only)* | `UNVERIFIED` | `UNVERIFIED` | **Root (`--spd-mode su`)**: full `--kickto 2`. **Non-Root (`--usb-fd`)**: single-grant FD does not survive reset/re-enumeration (`EXPERIMENTAL`, not turnkey closed-loop). |
+| **Optional Add-ons subsystem (`scripts/optional_addons.py`, `kit.py addons`)** | `N/A` *(local signed packs)* | `PASS` (`test_optional_addons.py`, `test_addon_mount.py`, `test_addon_probe_stdin.py`) | `PARTIAL` *(read-only pre-check only)* | `UNVERIFIED` | Optional local signed packs for Profiles `2` / `3` (**default: none selected**). Live hardware only passed read-only pre-check; updated candidate import, real FRP unpack/install, enablement & peripheral runtime remain `UNVERIFIED`. See [docs/optional-addons.md](docs/optional-addons.md). |
 | **`SPRD4:AutoD` vs Bare-Metal `SPRD3` unbrick** | `N/A` | `PASS` *(guard test)* | `VERIFIED` *(upstream `AutoD`)* | **`BLOCKED` on `SPL`/`U-Boot` loss** | Requires intact **`SPL + U-Boot` (`autodloader`)**; bundles **no** signed `UMS9632` `FDL1`/`FDL2` (`0x65008000`/`0xbdfffe00`) or `.pac`; `r all` omits `splloader_bak`. |
 
 See [docs/P0_REMEDIATION_REPORT_v1.1.1-rc.1.md](docs/P0_REMEDIATION_REPORT_v1.1.1-rc.1.md) and [docs/RELEASE_QUALITY_AUDIT_v1.0.0.md](docs/RELEASE_QUALITY_AUDIT_v1.0.0.md).
@@ -172,6 +173,27 @@ In PowerShell, use the assignment in [step A3](docs/beginner-guide.md). When a c
 
 ---
 
+### 3. Optional Add-ons Subsystem (Profiles 2 & 3, Default Off)
+
+For modular OpenWrt (`2-dual-stock-openwrt` / `3-dual-full`), [scripts/optional_addons.py](scripts/optional_addons.py) provides offline verification and store-only import of locally signed add-on packs (**default selects no add-ons**, and never registers LuCI menus, enables services, edits UCI, or replaces kernels).
+
+```bash
+# 1. Offline read-only preview (zero network / zero device contact; computes addons_sha256)
+.venv/bin/python scripts/kit.py addons --profile 2-dual-stock-openwrt --addon-dir <local-exports-dir> --addon <id>
+
+# 2. Read-only archive outer-signature & SHA-256 verification (no unpack; required for real frpc bundles)
+.venv/bin/python scripts/kit.py check-addon-archives --addon-dir <local-exports-dir> --addon frpc
+
+# 3. Read-only device manager/store digest check & mount check script printer
+.venv/bin/python scripts/kit.py check-addon-components --evidence <evidence.json>
+.venv/bin/python scripts/kit.py print-addon-mount-check
+```
+
+- Full workflow, pinned catalog, failure phases, and recovery rules: [docs/optional-addons.md](docs/optional-addons.md).
+- **Hardware verification boundary (`UNVERIFIED`)**: Only read-only pre-check has been run on physical hardware; live import of updated candidates (including `storage-pro` / `vpn-mesh`), real `frpc` unpack/install, enablement, and hardware/peripheral runtime effects remain **UNVERIFIED**.
+
+---
+
 ## Repair a legacy F50 Pro USB boot hang
 
 Older OpenWrt installations with `/etc/init.d/f50pro-usb` can hang during boot when the script removes an ACM serial function held open by the login console. Services later in the boot order, including OpenClash, then remain offline. The [legacy USB boot repair](assets/openwrt-patch/f50pro-legacy-usb-boot-fix.sh) moves the RNDIS default to early initialization and preserves saved USB-mode policies.
@@ -202,6 +224,7 @@ Run preflight + bootstrap + full BROM backup + inspect first, then build Profile
 ## Documentation Index
 
 - [docs/issue-tracker.md](docs/issue-tracker.md) — 刷机工具问题跟踪、修复记录与离线复核入口
+- [docs/optional-addons.md](docs/optional-addons.md) — 可选扩展子系统（`scripts/optional_addons.py` / `kit.py addons`）离线核对、本地签名包导入与未实机验证边界
 - [docs/beginner-guide.md](docs/beginner-guide.md) — **零基础小白保姆级使用教程**（Windows 主流程 + macOS / Linux / Termux 附注 + 日常使用与救砖回退）
 - [AGENT-FLASH.md](AGENT-FLASH.md) — Autonomous AI Agent SOP & safety gates
 - [docs/P0_REMEDIATION_REPORT_v1.1.1-rc.1.md](docs/P0_REMEDIATION_REPORT_v1.1.1-rc.1.md) — P0-1..P0-6 safety remediation report, failure tests & `v1.1.1-rc.1` plan

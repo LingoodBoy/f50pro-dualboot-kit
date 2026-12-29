@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zlib
@@ -271,12 +272,21 @@ def _decompress_gzip_bounded(gz_bytes: bytes, *, max_uncompressed_bytes: int) ->
 
 
 def normalize_mirror_prefix(mirror: str) -> str:
-    """Validate and normalize an optional HTTPS GitHub mirror prefix."""
+    """Validate and normalize an optional HTTPS GitHub mirror prefix (never echoes rejected URLs)."""
     m = (mirror or "").strip()
     if not m or m == "__OFFLINE__":
         return m
-    if not m.startswith("https://"):
-        raise ValueError(f"镜像地址必须以 https:// 开头：{m}")
+    if any(c.isspace() or ord(c) < 32 for c in m):
+        raise ValueError("镜像地址无效：不能包含空白或控制字符")
+    try:
+        parts = urllib.parse.urlsplit(m)
+        _ = parts.port
+    except ValueError:
+        raise ValueError("镜像地址无效：URL 或端口格式不合法") from None
+    if parts.scheme != "https" or not m.startswith("https://") or not parts.hostname:
+        raise ValueError("镜像地址必须以 https:// 开头且包含有效主机名")
+    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        raise ValueError("镜像地址不能包含凭据、查询参数或片段")
     return m.rstrip("/") + "/"
 
 

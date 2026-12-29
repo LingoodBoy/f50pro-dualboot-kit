@@ -1094,7 +1094,8 @@ def write_left_unresolved(state_path: Path) -> bool:
 def is_interrupted_write(live: bytes, target: bytes, before: bytes) -> bool:
     """True if every sector holds either the planned or the backed-up bytes: only a cut-off write of ours leaves that.
 
-    Finishing such a write loses nothing. ``before`` may be shorter than the partition (spd_dump trims signed images).
+    Finishing such a write loses nothing. ``before`` may be shorter than the partition (spd_dump trims signed images);
+    every sector beyond ``before`` must hold either the planned bytes or all zeroes.
     """
     end = min(len(live), len(before))
     if not end or len(live) != len(target):
@@ -1108,6 +1109,24 @@ def is_interrupted_write(live: bytes, target: bytes, before: bytes) -> bool:
         for s in range(off, stop, sector):
             e = min(s + sector, stop)
             if live[s:e] != target[s:e] and live[s:e] != before[s:e]:
+                return False
+    tail_start = end
+    if tail_start < len(live) and (tail_start % sector):
+        e = min(tail_start + (sector - (tail_start % sector)), len(live))
+        seg = live[tail_start:e]
+        if seg != target[tail_start:e] and seg.count(0) != len(seg):
+            return False
+        tail_start = e
+    zero_sector = b"\x00" * sector
+    for off in range(tail_start, len(live), chunk):
+        stop = min(off + chunk, len(live))
+        part = live[off:stop]
+        if part == target[off:stop] or part.count(0) == len(part):
+            continue
+        for s in range(off, stop, sector):
+            e = min(s + sector, stop)
+            seg = live[s:e]
+            if seg != target[s:e] and (seg != zero_sector if (e - s) == sector else seg.count(0) != len(seg)):
                 return False
     return True
 

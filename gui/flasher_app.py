@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wintypes
 import datetime
+import hashlib
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -16,6 +17,7 @@ import secrets as _secrets
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -119,6 +121,18 @@ def _discard_interrupted_update(kit_store_dir: Path) -> None:
 
 
 _SAFE_ADMIN_SIDS = frozenset({"S-1-5-18", "S-1-5-32-544"})
+_ADMIN_ROOT_SDDL = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+_ERROR_ALREADY_EXISTS = 183
+# Must match scripts/provision_openwrt.py OPENWRT_RELEASE_PUBKEY_HEX.
+_OPENWRT_RELEASE_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058"
+
+
+def _resolve_openwrt_updater_pubkey() -> bytes | None:
+    """Resolve OpenWrt updater pubkey matching provision_openwrt.py in source mode without altering frozen shells."""
+    pm = _verifier_pm()
+    if getattr(sys, "frozen", False) or sys.modules.get("_f50_shell_pm") is not None:
+        return pm.resolve_patch_signing_pubkey(None)
+    return pm.resolve_patch_signing_pubkey(None, source_default=_OPENWRT_RELEASE_PUBKEY_HEX)
 
 
 def _path_is_link_or_reparse(path: Path) -> bool:
@@ -325,32 +339,125 @@ class _WorkerNotStarted(RuntimeError):
     """The worker process could not be created, so nothing was sent to the device."""
 
 
+def _write_lock_file_path(run_dir: Path) -> Path:
+    """Derive a cross-process OS lock file OUTSIDE ``run_dir`` (never reusing ``.workspace.lock``)."""
+    raw = Path(os.path.abspath(os.fspath(run_dir)))
+    parent = raw.parent
+    if parent != raw:
+        parent.mkdir(parents=True, exist_ok=True)
+    resolved = Path(os.path.realpath(os.fspath(raw)))
+    key = os.path.normcase(os.fspath(resolved))
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+    lock_parent = resolved.parent if resolved.parent != resolved else Path(tempfile.gettempdir())
+    return lock_parent / f".f50pro-write-{digest}.lock"
+
+
 class _WriteLock:
-    """``active_write_intent.json`` of one write operation, from just before its worker starts until it is settled."""
+    """``active_write_intent.json`` of one write operation, backed by an OS file lock outside ``run_dir``."""
 
     def __init__(self, run_dir: Path, *, state: str, report: str, **details: Any) -> None:
-        run_dir.mkdir(parents=True, exist_ok=True)
-        self.path = run_dir / "active_write_intent.json"
-        self.state_path = run_dir / state
-        self.report_path = run_dir / report
-        if self.report_path.is_file():  # left by an earlier attempt
+        self._lock_fh: Any = None
+        self._lock_path = _write_lock_file_path(run_dir)
+        self._acquire_os_lock()
+        try:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            self.path = run_dir / "active_write_intent.json"
+            self.state_path = run_dir / state
+            self.report_path = run_dir / report
+            if self.report_path.is_file():  # left by an earlier attempt
+                try:
+                    self.report_path.replace(self.report_path.with_suffix(".prev.json"))
+                except OSError:
+                    self.report_path.unlink(missing_ok=True)
+            self._previous = _earlier_unfinished_attempt(self.path, self.state_path)
+            records = (self.state_path, run_dir / "android_stage_state.json", run_dir / "openwrt_boot_flag_state.json")
+            self._before = {p: _file_version(p) for p in records}
+            attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
+            # write_recorded_first: see settle_failure. The locks of v1.4.0 could not promise that.
+            self._record = {"attempt_id": attempt_id, **details, "started_epoch": time.time(), "write_recorded_first": True}
+            self._write("in_progress")
+        except BaseException:
+            self._release_os_lock()
+            raise
+
+    def _acquire_os_lock(self) -> None:
+        if _path_is_link_or_reparse(self._lock_path):
+            raise OSError(f"Refusing symlink/reparse write lock file: {self._lock_path}")
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(os.fspath(self._lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        fh = os.fdopen(fd, "r+b")
+        try:
+            fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            fh.close()
+            raise RuntimeError(
+                f"另一个写入操作正在占用工作目录写锁，请等待其结束后再试：{self._lock_path}"
+            ) from exc
+        self._lock_fh = fh
+
+    def _release_os_lock(self) -> None:
+        fh = self._lock_fh
+        if fh is None:
+            return
+        self._lock_fh = None
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
             try:
-                self.report_path.replace(self.report_path.with_suffix(".prev.json"))
+                fh.close()
             except OSError:
-                self.report_path.unlink(missing_ok=True)
-        self._previous = _earlier_unfinished_attempt(self.path, self.state_path)
-        records = (self.state_path, run_dir / "android_stage_state.json", run_dir / "openwrt_boot_flag_state.json")
-        self._before = {p: _file_version(p) for p in records}
-        attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
-        # write_recorded_first: see settle_failure. The locks of v1.4.0 could not promise that.
-        self._record = {"attempt_id": attempt_id, **details, "started_epoch": time.time(), "write_recorded_first": True}
-        self._write("in_progress")
+                pass
+
+    def close(self) -> None:
+        """Release the OS lock handle without deleting the JSON intent record."""
+        self._release_os_lock()
+
+    def __del__(self) -> None:
+        try:
+            self._release_os_lock()
+        except Exception:
+            pass
+
+    def _tmp_path(self, target: Path) -> Path:
+        return target.with_name(f"{target.stem}.{self._record['attempt_id']}.tmp")
+
+    def _owns_intent_file(self) -> bool:
+        try:
+            intent = json.loads(self.path.read_bytes())
+        except (OSError, ValueError):
+            return False
+        return isinstance(intent, dict) and intent.get("attempt_id") == self._record["attempt_id"]
 
     def _write(self, state: str, **details: Any) -> None:
         # Replaced in one step: a full disk must not leave an empty file where an earlier lock was.
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({**self._record, "state": state, **details}, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, self.path)
+        tmp = self._tmp_path(self.path)
+        try:
+            tmp.write_text(json.dumps({**self._record, "state": state, **details}, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def failure_report(self) -> dict[str, Any] | None:
         try:
@@ -370,7 +477,11 @@ class _WriteLock:
         return report
 
     def release(self) -> None:
-        self.path.unlink(missing_ok=True)
+        try:
+            if self._owns_intent_file():
+                self.path.unlink(missing_ok=True)
+        finally:
+            self._release_os_lock()
 
     def settle_failure(self, **details: Any) -> bool:
         """After a failed operation the lock stays, unless this attempt left no unfinished write on the device.
@@ -381,13 +492,14 @@ class _WriteLock:
         """
 
         try:
-            intent = json.loads(self.path.read_bytes())
-            if intent.get("attempt_id") != self._record["attempt_id"]:
+            if not self._owns_intent_file():
                 return False
             return self._settle_records(**details)
         except (OSError, ValueError, AttributeError):
             # The device may have changed. Missing media or an unreadable record cannot prove otherwise.
             return False
+        finally:
+            self._release_os_lock()
 
     def _settle_records(self, **details: Any) -> bool:
         current = {p: _file_version(p) for p in self._before}
@@ -409,10 +521,17 @@ class _WriteLock:
             for path in (self.state_path, self.path):  # restore the old intent only after its state
                 if path in self._previous:
                     data, mtime = self._previous[path]
-                    tmp = path.with_suffix(".tmp")
-                    tmp.write_bytes(data)
-                    os.utime(tmp, (mtime, mtime))
-                    os.replace(tmp, path)
+                    tmp = self._tmp_path(path)
+                    try:
+                        tmp.write_bytes(data)
+                        os.utime(tmp, (mtime, mtime))
+                        os.replace(tmp, path)
+                    except BaseException:
+                        try:
+                            tmp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
             return False
         if not unfinished and all(status.endswith(("_VERIFIED", "_UNCONFIRMED")) for status in written):
             self.release()  # nothing is half written: the next attempt may go on from there
@@ -497,7 +616,7 @@ def _known_program_data_dir() -> Path:
     return Path("/var/lib")
 
 
-def _verify_windows_admin_acl(path: Path) -> bool:
+def _verify_windows_admin_acl(path: Path, *, require_protected: bool = False) -> bool:
     if sys.platform != "win32" or _has_reparse_in_ancestry(path):
         return False
     try:
@@ -538,6 +657,12 @@ def _verify_windows_admin_acl(path: Path) -> bool:
         advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
         advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
         advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+        advapi32.GetSecurityDescriptorControl.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.WORD),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
         advapi32.GetAclInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.c_int]
         advapi32.GetAclInformation.restype = wintypes.BOOL
         advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
@@ -560,9 +685,16 @@ def _verify_windows_admin_acl(path: Path) -> bool:
         rc = advapi32.GetNamedSecurityInfoW(
             str(path), 1, 0x00000005, ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(sd)
         )
-        if rc != 0 or not owner.value or not dacl.value:
-            return False
         try:
+            if rc != 0 or not owner.value or not dacl.value or not sd.value:
+                return False
+            if require_protected:
+                ctrl = wintypes.WORD()
+                rev = wintypes.DWORD()
+                if not advapi32.GetSecurityDescriptorControl(sd, ctypes.byref(ctrl), ctypes.byref(rev)):
+                    return False
+                if (ctrl.value & 0x1000) != 0x1000:  # SE_DACL_PROTECTED
+                    return False
             if _sid_str(owner.value) not in _SAFE_ADMIN_SIDS:
                 return False
             info = _ACL_SIZE_INFO()
@@ -582,9 +714,70 @@ def _verify_windows_admin_acl(path: Path) -> bool:
                     return False
             return True
         finally:
-            kernel32.LocalFree(sd)
+            if sd.value:
+                kernel32.LocalFree(sd)
     except Exception:
         return False
+
+
+_DEFAULT_VERIFY_WINDOWS_ADMIN_ACL = _verify_windows_admin_acl
+
+
+def _verify_windows_admin_root_acl(path: Path) -> bool:
+    """Verify the trust root ACL, enforcing SE_DACL_PROTECTED on the root directory only."""
+    fn = _verify_windows_admin_acl
+    if fn is _DEFAULT_VERIFY_WINDOWS_ADMIN_ACL:
+        return fn(path, require_protected=True)
+    return bool(fn(path))
+
+
+def _create_windows_admin_dir_atomic(path: Path, *, sddl: str | None = None) -> str:
+    """Atomically create a directory with an initial protected SDDL via Win32 CreateDirectoryW."""
+    if sys.platform != "win32" or _has_reparse_in_ancestry(path):
+        return "failed"
+    try:
+        class _SECURITY_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+        kernel32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p]
+        kernel32.CreateDirectoryW.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        sd = ctypes.c_void_p()
+        if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl or _ADMIN_ROOT_SDDL, 1, ctypes.byref(sd), None
+        ):
+            return "failed"
+        try:
+            sa = _SECURITY_ATTRIBUTES()
+            sa.nLength = ctypes.sizeof(_SECURITY_ATTRIBUTES)
+            sa.lpSecurityDescriptor = sd.value
+            sa.bInheritHandle = False
+            ctypes.set_last_error(0)
+            if kernel32.CreateDirectoryW(str(path), ctypes.byref(sa)):
+                return "created"
+            if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
+                return "exists"
+            return "failed"
+        finally:
+            if sd.value:
+                kernel32.LocalFree(sd)
+    except Exception:
+        return "failed"
 
 
 def default_workspace_dir() -> Path:
@@ -680,7 +873,7 @@ def _apply_windows_admin_root_sddl(path: Path) -> bool:
 
         sd = ctypes.c_void_p()
         if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", 1, ctypes.byref(sd), None
+            _ADMIN_ROOT_SDDL, 1, ctypes.byref(sd), None
         ):
             return False
         try:
@@ -713,29 +906,31 @@ def _apply_windows_admin_root_sddl(path: Path) -> bool:
                 rc = advapi32.SetNamedSecurityInfoW(str(path), 1, sec_info, owner.value, None, dacl.value, None)
             return rc == 0
         finally:
-            kernel32.LocalFree(sd)
+            if sd.value:
+                kernel32.LocalFree(sd)
     except Exception:
         return False
 
 
 def _harden_admin_dir_acl(path: Path) -> bool:
-    """Protect a newly created root, or verify an existing trusted tree without taking ownership."""
+    """Atomically create a protected root, or verify an existing trusted tree without taking ownership."""
     if sys.platform != "win32" or not is_windows_admin():
         return True
     try:
         if _has_reparse_in_ancestry(path):
             return False
-        try:
-            path.mkdir(exist_ok=False)
-        except FileExistsError:
-            if not _verify_windows_admin_acl(path):
+        status = _create_windows_admin_dir_atomic(path)
+        if status == "failed":
+            return False
+        if status == "exists":
+            if not path.is_dir() or not _verify_windows_admin_root_acl(path):
                 return False
-        else:
+        elif not _verify_windows_admin_root_acl(path):
             if not _apply_windows_admin_root_sddl(path):
                 return False
         if _has_reparse_in_ancestry(path) or _has_reparse_in_subtree(path):
             return False
-        if not _verify_windows_admin_acl(path):
+        if not path.is_dir() or not _verify_windows_admin_root_acl(path):
             return False
         try:
             for dirpath, dirnames, filenames in os.walk(path, followlinks=False, onerror=_abort_walk_error):
@@ -975,6 +1170,11 @@ _OPTIONAL_ADDONS = {
                 "net-toolkit", "adguardhome", "frpc", "cloudflared"),
 }
 
+_GUI_DISABLED_ADDONS: dict[str, str] = {
+    "frpc": "本轮真实 FRP 仅用命令行归档核对（kit.py check-addon-archives），不在 GUI 中勾选",
+    "storage-pro": "storage-pro 暂停实机启用/升级/停用/回退，不在 GUI 中勾选",
+}
+
 
 def _addon_args(cfg: dict, approved: dict | None = None) -> list[str]:
     names = cfg.get("addons") or []
@@ -983,6 +1183,10 @@ def _addon_args(cfg: dict, approved: dict | None = None) -> list[str]:
         raise ValueError("扩展选择已更改，请重新预览")
     if not names:
         return []
+    blocked = [name for name in dict.fromkeys(names) if name in _GUI_DISABLED_ADDONS]
+    if blocked:
+        detail = "；".join(f"{name}（{_GUI_DISABLED_ADDONS[name]}）" for name in blocked)
+        raise ValueError(f"GUI 已禁止选择以下扩展，防止旧配置绕过：{detail}")
     if cfg["profile"] not in ("2-dual-stock-openwrt", "3-dual-full") or not cfg.get("addon_dir"):
         raise ValueError("可选扩展需要方案 2 或 3 和本地签名包目录")
     args = ["--addon-dir", cfg["addon_dir"]]
@@ -2240,12 +2444,24 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             location.pack(fill="x", pady=4)
             ttk.Button(location, text="签名包目录", command=choose_addons).pack(side="left")
             ttk.Entry(location, textvariable=self.addon_dir_var).pack(side="left", fill="x", expand=True)
+            self.addon_checkbuttons: dict[str, ttk.Checkbutton] = {}
             for stage, ids in _OPTIONAL_ADDONS.items():
                 group = ttk.LabelFrame(panel, text=stage)
                 group.pack(fill="x", pady=2)
                 for i, name in enumerate(ids):
-                    ttk.Checkbutton(group, text=name, variable=self.addon_vars[name],
-                                    style="Card.TCheckbutton").grid(row=i // 3, column=i % 3, sticky="w", padx=8)
+                    disabled = name in _GUI_DISABLED_ADDONS
+                    cb = ttk.Checkbutton(
+                        group,
+                        text=f"{name}（已禁选）" if disabled else name,
+                        variable=self.addon_vars[name],
+                        style="Card.TCheckbutton",
+                        state="disabled" if disabled else "normal",
+                    )
+                    cb.grid(row=i // 3, column=i % 3, sticky="w", padx=8)
+                    self.addon_checkbuttons[name] = cb
+            disabled_lines = "\n".join(f"• {name}（已禁选）：{reason}" for name, reason in _GUI_DISABLED_ADDONS.items())
+            self.addon_disabled_note_lbl = ttk.Label(panel, text=disabled_lines, style="Muted.TLabel")
+            self.addon_disabled_note_lbl.pack(anchor="w", pady=(2, 0))
 
             c2 = self._make_card(pad)
             c2.pack(fill="x", pady=(0, 10))
@@ -4524,7 +4740,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                         args.append("--openclash")
                     # When importing, the verified worker must check its own
                     # publisher/key binding. Never silently opt out of that check.
-                    if not cfg.get("addons") and _verifier_pm().resolve_patch_signing_pubkey(None) is None:
+                    if not cfg.get("addons") and _resolve_openwrt_updater_pubkey() is None:
                         args.append("--skip-openwrt-updater")
                         self.log_from_worker(
                             "[WARN] 当前构建未内置发布者 Ed25519 公钥，已自动附加 --skip-openwrt-updater，避免无签名公钥导致配网阻断。",
@@ -4536,27 +4752,29 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     cfg["session_dir"] / "build" / "flash-run",
                     state="flash_state.json", report="flash_failure_report.json", operation="auto_flash", plan_sha256=approved_sha,
                 )
+                try:
+                    self.log_from_worker(
+                        f"正式按已批准计划（plan_sha256={approved_sha[:12]}...）启动刷入与自动配网，窗口已锁定，切勿拔线...",
+                        "INFO",
+                    )
+                    rc, out = self._run_write_worker(cfg, args, secrets_payload, lock)
+                    if rc != 0:
+                        fail_rep = lock.failure_report()
+                        released = lock.settle_failure(rc=rc, has_failure_report=fail_rep is not None)
+                        diag = diagnose_failure(out, failure_report=fail_rep)
+                        if released and not diag["code"].startswith("ADDON_"):
+                            done = _partitions_already_written(cfg["session_dir"], approved_sha)
+                            self.log_from_worker(
+                                "[INFO] 分区已经写好并核对通过。解决下面的问题后再点「③ 开始正式刷入」，可以接着做后面的步骤。"
+                                if done
+                                else "[INFO] 没有写到一半的分区，写入锁已自动解除。",
+                                "INFO",
+                            )
+                        raise _DiagnosedTaskError(f"刷机流程中断（exit={rc}）：{diag['title']}", diag)
 
-                self.log_from_worker(
-                    f"正式按已批准计划（plan_sha256={approved_sha[:12]}...）启动刷入与自动配网，窗口已锁定，切勿拔线...",
-                    "INFO",
-                )
-                rc, out = self._run_write_worker(cfg, args, secrets_payload, lock)
-                if rc != 0:
-                    fail_rep = lock.failure_report()
-                    released = lock.settle_failure(rc=rc, has_failure_report=fail_rep is not None)
-                    diag = diagnose_failure(out, failure_report=fail_rep)
-                    if released and not diag["code"].startswith("ADDON_"):
-                        done = _partitions_already_written(cfg["session_dir"], approved_sha)
-                        self.log_from_worker(
-                            "[INFO] 分区已经写好并核对通过。解决下面的问题后再点「③ 开始正式刷入」，可以接着做后面的步骤。"
-                            if done
-                            else "[INFO] 没有写到一半的分区，写入锁已自动解除。",
-                            "INFO",
-                        )
-                    raise _DiagnosedTaskError(f"刷机流程中断（exit={rc}）：{diag['title']}", diag)
-
-                lock.release()
+                    lock.release()
+                finally:
+                    lock.close()
                 if cfg.get("addons"):
                     self.log_from_worker("[OK] 已核对扩展商店内容，保留原启用状态。详见 build/optional-addons.json。", "OK")
                 self.log_from_worker("[OK] 恭喜！一键刷机、自动配网与端到端验收全部通过！", "OK")
@@ -4788,18 +5006,21 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     state="rollback_state.json", report="rollback_failure_report.json",
                     operation="rollback_a", plan_sha256=expected_plan_sha, rollback_sha256=expected_rollback_sha,
                 )
-                rc, out = self._run_write_worker(cfg, args, secrets_payload, lock)
-                parsed = extract_last_json_object(out) or {}
-                if rc != 0 or parsed.get("status") != "ROLLBACK_A_VERIFIED" or parsed.get("reset_sent") is not True:
-                    fail_rep = lock.failure_report()
-                    if lock.settle_failure(rc=rc, status=parsed.get("status"), reset_sent=parsed.get("reset_sent")):
-                        self.log_from_worker("[INFO] 没有写到一半的分区，写入锁已自动解除。", "INFO")
-                    diag = diagnose_failure(out, failure_report=fail_rep)
-                    raise _DiagnosedTaskError(
-                        f"受控回退未完成或重启指令未确认（exit={rc}, status={parsed.get('status')}, reset_sent={parsed.get('reset_sent')}）：{diag['title']}",
-                        diag,
-                    )
-                lock.release()
+                try:
+                    rc, out = self._run_write_worker(cfg, args, secrets_payload, lock)
+                    parsed = extract_last_json_object(out) or {}
+                    if rc != 0 or parsed.get("status") != "ROLLBACK_A_VERIFIED" or parsed.get("reset_sent") is not True:
+                        fail_rep = lock.failure_report()
+                        if lock.settle_failure(rc=rc, status=parsed.get("status"), reset_sent=parsed.get("reset_sent")):
+                            self.log_from_worker("[INFO] 没有写到一半的分区，写入锁已自动解除。", "INFO")
+                        diag = diagnose_failure(out, failure_report=fail_rep)
+                        raise _DiagnosedTaskError(
+                            f"受控回退未完成或重启指令未确认（exit={rc}, status={parsed.get('status')}, reset_sent={parsed.get('reset_sent')}）：{diag['title']}",
+                            diag,
+                        )
+                    lock.release()
+                finally:
+                    lock.close()
                 self.log_from_worker("[OK] 已完成身份、写前槽位与读回校验并发送重启指令，请等待安卓启动。方案 3 可能只显示 ADB。", "OK")
                 self._post_ui(
                     "call",
@@ -5006,18 +5227,21 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     state="rescue_state.json", report="rescue_failure_report.json",
                     operation="rescue_slot", target_slot=slot, preview_sha256=preview_sha, bcab_sha256=bcab_sha,
                 )
-                rc, out = self._run_write_worker(cfg, args, secrets_payload, lock)
-                parsed = extract_last_json_object(out) or {}
-                if rc != 0 or parsed.get("status") != "RESCUE_SLOT_VERIFIED" or parsed.get("reset_sent") is not True:
-                    fail_rep = lock.failure_report()
-                    if lock.settle_failure(rc=rc, status=parsed.get("status"), reset_sent=parsed.get("reset_sent")):
-                        self.log_from_worker("[INFO] 没有写到一半的分区，写入锁已自动解除。", "INFO")
-                    diag = diagnose_failure(out, failure_report=fail_rep)
-                    raise _DiagnosedTaskError(
-                        f"启动槽位修复未完成或重启指令未确认（exit={rc}, status={parsed.get('status')}, reset_sent={parsed.get('reset_sent')}）：{diag['title']}",
-                        diag,
-                    )
-                lock.release()
+                try:
+                    rc, out = self._run_write_worker(cfg, args, secrets_payload, lock)
+                    parsed = extract_last_json_object(out) or {}
+                    if rc != 0 or parsed.get("status") != "RESCUE_SLOT_VERIFIED" or parsed.get("reset_sent") is not True:
+                        fail_rep = lock.failure_report()
+                        if lock.settle_failure(rc=rc, status=parsed.get("status"), reset_sent=parsed.get("reset_sent")):
+                            self.log_from_worker("[INFO] 没有写到一半的分区，写入锁已自动解除。", "INFO")
+                        diag = diagnose_failure(out, failure_report=fail_rep)
+                        raise _DiagnosedTaskError(
+                            f"启动槽位修复未完成或重启指令未确认（exit={rc}, status={parsed.get('status')}, reset_sent={parsed.get('reset_sent')}）：{diag['title']}",
+                            diag,
+                        )
+                    lock.release()
+                finally:
+                    lock.close()
                 self.log_from_worker(
                     f"[OK] 槽位 _{slot} 修复完成（{parsed.get('method')}，仅 misc+2048 共 32 字节），已发送重启指令，请等待约 30 秒观察顶部雷达。",
                     "OK",

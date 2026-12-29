@@ -22,6 +22,8 @@ from typing import Any
 # Embedded maintainer Ed25519 public key (64-hex); empty in unsigned source checkouts.
 EMBEDDED_PATCH_PUBKEY_HEX = ""
 _SAFE_ADMIN_SIDS = frozenset({"S-1-5-18", "S-1-5-32-544"})
+_ADMIN_ROOT_SDDL = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+_ERROR_ALREADY_EXISTS = 183
 
 
 def _resolve_bundled_root() -> Path:
@@ -135,7 +137,7 @@ def _known_program_data_dir() -> Path:
     return Path("/var/lib")
 
 
-def _verify_windows_admin_acl(path: Path) -> bool:
+def _verify_windows_admin_acl(path: Path, *, require_protected: bool = False) -> bool:
     if sys.platform != "win32" or _has_reparse_in_ancestry(path):
         return False
     try:
@@ -176,6 +178,12 @@ def _verify_windows_admin_acl(path: Path) -> bool:
         advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
         advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
         advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+        advapi32.GetSecurityDescriptorControl.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.WORD),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
         advapi32.GetAclInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.c_int]
         advapi32.GetAclInformation.restype = wintypes.BOOL
         advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
@@ -199,9 +207,16 @@ def _verify_windows_admin_acl(path: Path) -> bool:
         rc = advapi32.GetNamedSecurityInfoW(
             str(path), 1, 0x00000005, ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(sd)
         )
-        if rc != 0 or not owner.value or not dacl.value:
-            return False
         try:
+            if rc != 0 or not owner.value or not dacl.value or not sd.value:
+                return False
+            if require_protected:
+                ctrl = wintypes.WORD()
+                rev = wintypes.DWORD()
+                if not advapi32.GetSecurityDescriptorControl(sd, ctypes.byref(ctrl), ctypes.byref(rev)):
+                    return False
+                if (ctrl.value & 0x1000) != 0x1000:  # SE_DACL_PROTECTED
+                    return False
             if _sid_str(owner.value) not in _SAFE_ADMIN_SIDS:
                 return False
             info = _ACL_SIZE_INFO()
@@ -222,9 +237,70 @@ def _verify_windows_admin_acl(path: Path) -> bool:
                     return False
             return True
         finally:
-            kernel32.LocalFree(sd)
+            if sd.value:
+                kernel32.LocalFree(sd)
     except Exception:
         return False
+
+
+_DEFAULT_VERIFY_WINDOWS_ADMIN_ACL = _verify_windows_admin_acl
+
+
+def _verify_windows_admin_root_acl(path: Path) -> bool:
+    """Verify the trust root ACL, enforcing SE_DACL_PROTECTED on the root directory only."""
+    fn = _verify_windows_admin_acl
+    if fn is _DEFAULT_VERIFY_WINDOWS_ADMIN_ACL:
+        return fn(path, require_protected=True)
+    return bool(fn(path))
+
+
+def _create_windows_admin_dir_atomic(path: Path, *, sddl: str | None = None) -> str:
+    """Atomically create a directory with an initial protected SDDL via Win32 CreateDirectoryW."""
+    if sys.platform != "win32" or _has_reparse_in_ancestry(path):
+        return "failed"
+    try:
+        class _SECURITY_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+        kernel32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p]
+        kernel32.CreateDirectoryW.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        sd = ctypes.c_void_p()
+        if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl or _ADMIN_ROOT_SDDL, 1, ctypes.byref(sd), None
+        ):
+            return "failed"
+        try:
+            sa = _SECURITY_ATTRIBUTES()
+            sa.nLength = ctypes.sizeof(_SECURITY_ATTRIBUTES)
+            sa.lpSecurityDescriptor = sd.value
+            sa.bInheritHandle = False
+            ctypes.set_last_error(0)
+            if kernel32.CreateDirectoryW(str(path), ctypes.byref(sa)):
+                return "created"
+            if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
+                return "exists"
+            return "failed"
+        finally:
+            if sd.value:
+                kernel32.LocalFree(sd)
+    except Exception:
+        return "failed"
 
 
 def _windows_system_exe(rel_exe: str) -> str | None:
@@ -324,7 +400,7 @@ def _apply_windows_admin_root_sddl(path: Path) -> bool:
         sd = ctypes.c_void_p()
         # O:BA = Owner Administrators; D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA) = Protected DACL, Full Control SYSTEM+Admins only
         if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", 1, ctypes.byref(sd), None
+            _ADMIN_ROOT_SDDL, 1, ctypes.byref(sd), None
         ):
             return False
         try:
@@ -347,7 +423,8 @@ def _apply_windows_admin_root_sddl(path: Path) -> bool:
                 rc = advapi32.SetNamedSecurityInfoW(str(path), 1, sec_info, owner.value, None, dacl.value, None)
             return rc == 0
         finally:
-            kernel32.LocalFree(sd)
+            if sd.value:
+                kernel32.LocalFree(sd)
     except Exception:
         return False
 
@@ -358,18 +435,17 @@ def _ensure_verified_admin_programdata_root() -> Path | None:
     store = root / "trusted-kits"
     if _has_reparse_in_ancestry(root):
         return None
-    try:
-        root.mkdir(exist_ok=False)
-    except FileExistsError:
-        # Replacing ACLs cannot revoke existing handles. Never adopt an untrusted directory.
-        if not _verify_windows_admin_acl(root):
-            return None
-    except OSError:
+    status = _create_windows_admin_dir_atomic(root)
+    if status == "failed":
         return None
-    else:
+    if status == "exists":
+        # Replacing ACLs cannot revoke existing handles. Never adopt an untrusted directory.
+        if not root.is_dir() or not _verify_windows_admin_root_acl(root):
+            return None
+    elif not _verify_windows_admin_root_acl(root):
         if not _apply_windows_admin_root_sddl(root):
             return None
-    if _has_reparse_in_ancestry(root) or not _verify_windows_admin_acl(root):
+    if _has_reparse_in_ancestry(root) or not root.is_dir() or not _verify_windows_admin_root_acl(root):
         return None
     try:
         store.mkdir(exist_ok=True)
@@ -377,7 +453,7 @@ def _ensure_verified_admin_programdata_root() -> Path | None:
         return None
     if _has_reparse_in_subtree(root):
         return None
-    if not _verify_windows_admin_acl(root) or not _verify_windows_admin_acl(store):
+    if not _verify_windows_admin_root_acl(root) or not _verify_windows_admin_acl(store):
         return None
     try:
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_abort_walk_error):

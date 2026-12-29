@@ -382,7 +382,9 @@ def test_p0_3_targeted_nic_selection_ignores_phone_tether_usb_dock_and_wifi_192_
         "nm_connection": "F50",
         "nm_state": {},
     }
-    with patch("host_network._snapshot_linux_iface", return_value=user_edited_state), patch(
+    with patch(
+        "host_network._check_linux_f50_usb_disconnected", return_value={"query_ok": True, "connected_count": 0}
+    ), patch("host_network._snapshot_linux_iface", return_value=user_edited_state), patch(
         "host_network._run_priv_posix"
     ) as priv_spy2:
         rest = restore_network_snapshot(snap_path, force=False)

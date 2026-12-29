@@ -2002,6 +2002,7 @@ def test_settings_networkmanager_will_not_reapply_are_activated(monkeypatch: pyt
 def test_without_networkmanager_the_old_address_goes_and_comes_back(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """agy review 12 P2-4: the leased address stayed next to the new one, and undoing it was always refused."""
     pc = _LinuxPc(monkeypatch, [("192.168.77.150", 24, True), ("10.9.8.7", 16, False)], nmcli=False)
+    monkeypatch.setattr(hn, "_check_linux_f50_usb_disconnected", lambda: {"query_ok": True, "connected_count": 0})
     snap = tmp_path / "snap.json"
     hn.isolate_usb_rndis_adapter(snapshot_path=snap)
     assert [a for a, _n, _d in pc.addrs] == ["192.168.77.12"]
@@ -2019,6 +2020,7 @@ def test_a_mac_without_a_router_gets_its_settings_back(monkeypatch: pytest.Monke
         "applied_static_ip": "192.168.77.12",
         "entries": [{"platform": "macos", "network_service": "F50", "device": "en9", "getinfo": info, "getdnsservers": ""}],
     })
+    monkeypatch.setattr(hn, "_check_macos_f50_usb_disconnected", lambda: {"query_ok": True, "connected_count": 0})
     monkeypatch.setattr(hn, "_snapshot_macos_service", lambda *_a: {"getinfo": "IP address: 192.168.77.12"})
     monkeypatch.setattr(hn, "_run_priv_posix", lambda cmd, **_k: ran.append(cmd))
     hn.restore_network_snapshot(tmp_path / "s.json")

@@ -196,6 +196,7 @@ def test_linux_restores_an_unplugged_profile_and_ignores_ipv6_addresses(tmp_path
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     with (
+        patch.object(hn, "_check_linux_f50_usb_disconnected", return_value={"query_ok": True, "connected_count": 0}),
         patch.object(hn, "_snapshot_linux_iface", return_value={"platform": "linux", "iface": "usb0", "ip_addr_json": []}),
         patch.object(hn, "_linux_nm_state", side_effect=lambda *_a: dict(state["now"])),
         patch.object(hn.shutil, "which", return_value="/usr/bin/nmcli"),
@@ -215,6 +216,7 @@ def test_linux_restores_an_unplugged_profile_and_ignores_ipv6_addresses(tmp_path
         "nm_state": original,
     }
     with (
+        patch.object(hn, "_check_linux_f50_usb_disconnected", return_value={"query_ok": True, "connected_count": 0}),
         patch.object(hn, "_snapshot_linux_iface", side_effect=[live, {**live, "ip_addr_json": []}]),
         patch.object(hn.shutil, "which", return_value="/usr/bin/nmcli"),
         patch.object(hn, "_run_priv_posix", return_value=subprocess.CompletedProcess([], 0, "", "")),

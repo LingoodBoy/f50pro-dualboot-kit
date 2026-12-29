@@ -33,16 +33,16 @@ function Invoke-Checked {
 $Python = $null
 foreach ($name in @('py.exe', 'python.exe')) {
     foreach ($candidate in @(Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue)) {
-        # Avoid starting the Microsoft Store through an unconfigured execution alias.
-        if ($candidate.Source -like '*\Microsoft\WindowsApps\python.exe' -and (Get-Item -LiteralPath $candidate.Source).Length -eq 0) { continue }
         try {
-            & $candidate.Source -c 'import sys; sys.exit(sys.version_info < (3, 11))'
+            # Avoid starting the Microsoft Store through an unconfigured execution alias.
+            if ($candidate.Source -like '*\Microsoft\WindowsApps\python.exe' -and (Get-Item -LiteralPath $candidate.Source).Length -eq 0) { continue }
+            & $candidate.Source -c 'import sys; sys.exit(sys.version_info < (3, 11, 4))'
             if ($LASTEXITCODE -eq 0) { $Python = $candidate.Source; break }
         } catch { continue }
     }
     if ($Python) { break }
 }
-if (-not $Python) { throw "Python 3.11+ not found in PATH." }
+if (-not $Python) { throw "Python 3.11.4+ not found in PATH." }
 
 if ($ListPacks) {
     & $Python "$Root\scripts\fetch_assets.py" --list-packs
@@ -53,10 +53,11 @@ if (-not (Test-Path -LiteralPath "$Root\.venv\Scripts\python.exe")) {
     Invoke-Checked -Exe $Python -ArgList @('-m', 'venv', "$Root\.venv")
 }
 $VenvPy = "$Root\.venv\Scripts\python.exe"
-Invoke-Checked -Exe $VenvPy -ArgList @('-c', 'import sys; sys.exit(sys.version_info < (3, 11))')
+$RequirementsFile = Join-Path $Root "requirements-host.txt"
+Invoke-Checked -Exe $VenvPy -ArgList @('-c', 'import sys; sys.exit(sys.version_info < (3, 11, 4))')
 & $VenvPy -c 'import importlib.util as u, sys; sys.exit(not all(u.find_spec(m) for m in (''paramiko'', ''serial'', ''pytest'')))'
 if ($LASTEXITCODE -ne 0) {
-    Invoke-Checked -Exe $VenvPy -ArgList @('-m', 'pip', 'install', 'paramiko', 'pyserial', 'pytest')
+    Invoke-Checked -Exe $VenvPy -ArgList @('-m', 'pip', 'install', '-r', $RequirementsFile)
 }
 Invoke-Checked -Exe $VenvPy -ArgList @('-c', 'import paramiko, serial, pytest')
 

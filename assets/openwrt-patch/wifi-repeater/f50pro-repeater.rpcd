@@ -415,15 +415,38 @@ function ensure_wwan_network_and_fw(c) {
     return true;
 }
 
+function generate_random_ap_key() {
+    let alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+    let alen = length(alphabet);
+    let limit = 256 - (256 % alen);
+    let f = fs.open('/dev/urandom', 'r');
+    if (!f) return null;
+    let out = '';
+    while (length(out) < 16) {
+        let chunk = f.read(32);
+        if (!chunk || length(chunk) == 0) break;
+        for (let i = 0; i < length(chunk) && length(out) < 16; i++) {
+            let b = ord(chunk, i);
+            if (b != null && b < limit)
+                out += substr(alphabet, b % alen, 1);
+        }
+    }
+    f.close();
+    return length(out) == 16 ? out : null;
+}
+
 function ensure_ap_section(c, ap_name) {
-    if (c.get('wireless', ap_name)) return;
+    if (c.get('wireless', ap_name)) return true;
+    let key = generate_random_ap_key();
+    if (!key) return false;
     c.set('wireless', ap_name, 'wifi-iface');
     c.set('wireless', ap_name, 'device', 'radio0');
     c.set('wireless', ap_name, 'mode', 'ap');
     c.set('wireless', ap_name, 'network', 'lan');
     c.set('wireless', ap_name, 'ssid', 'F50Pro-OpenWrt');
     c.set('wireless', ap_name, 'encryption', 'psk2');
-    c.set('wireless', ap_name, 'key', 'openwrt1234');
+    c.set('wireless', ap_name, 'key', key);
+    return true;
 }
 
 function async_trigger_reload() {
@@ -492,7 +515,8 @@ function do_connect(args) {
 
     // Ensure AP section exists and has distinct MAC
     let ap_name = secs.ap ? secs.ap['.name'] : 'default_radio0';
-    ensure_ap_section(c, ap_name);
+    if (!ensure_ap_section(c, ap_name))
+        return { ok: 0, error: '无法生成安全的默认热点密码' };
     c.set('wireless', ap_name, 'disabled', '0');
     c.set('wireless', ap_name, 'macaddr', macs.ap);
 
@@ -529,7 +553,8 @@ function do_disconnect(args) {
     if (secs.sta)
         c.set('wireless', 'wwan_sta', 'disabled', '1');
     let ap_name = secs.ap ? secs.ap['.name'] : 'default_radio0';
-    ensure_ap_section(c, ap_name);
+    if (!ensure_ap_section(c, ap_name))
+        return { ok: 0, error: '无法生成安全的默认热点密码' };
     c.set('wireless', ap_name, 'disabled', '0');
     c.set('wireless', ap_name, 'macaddr', macs.ap);
 
@@ -608,7 +633,8 @@ function do_ap_config(args) {
     }
 
     let macs = get_macs();
-    ensure_ap_section(c, ap_name);
+    if (!ensure_ap_section(c, ap_name))
+        return { ok: 0, error: '无法生成安全的默认热点密码' };
     c.set('wireless', 'radio0', 'disabled', '0');
     c.set('wireless', ap_name, 'ssid', ssid);
     c.set('wireless', ap_name, 'encryption', enc);

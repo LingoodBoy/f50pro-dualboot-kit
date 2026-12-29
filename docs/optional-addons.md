@@ -4,16 +4,31 @@
 
 ## 来源与选包
 
-v1.4.1 正式底包预置 14 个扩展，原模块化更新索引有 16 项。两者均不提供以下独立归档。工具保留原索引和参数，另在 `scripts/optional_addons.py` 中固定独立归档的 ID、版本、长度与 SHA-256。依据为③模块仓 `b58da90` 的 `docs/optional-addons.json`。预览和归档核对中的 `catalog_sha256` 为 `20056fcb553cb670256a147fb009fa81a68437f722f1a924a4f0b8cae66f9bf4`。旧目录仅供历史核查。工具不从外部目录加载信任规则。
+v1.4.1 正式底包预置 14 个扩展，原模块化更新索引有 16 项。两者均不提供以下独立归档。工具保留原索引和参数，另在 `scripts/optional_addons.py` 中固定独立归档的 ID、版本、长度与 SHA-256。依据为③模块仓 `7eb515f` 的 `docs/optional-addons.json`，交接提交为 `beee3cf`。预览和归档核对中的 `catalog_sha256` 为 `2da94ee6af5a5f0dfad35c9e84a704a1c2bdfb0a46184839d5bd8b2443b040dd`。旧目录仅供历史核查。工具不从外部目录加载信任规则。
 
 | 分组 | ID | 受信版本 |
 | --- | --- | --- |
-| Stage 3 本地候选 | dae-proxy、hw-lab | 1.0.1-hardened |
-| Stage 3 本地候选 | bt-extras、usb-peripherals | 1.0.2-hardened |
-| Stage 3 本地候选 | storage-pro | 1.0.4-hardened |
-| Stage 3 本地候选 | vpn-mesh | 1.0.3-hardened |
-| Stage 2 | task-scheduler、terminal-qos、bt-pan、nfc-writer、nas-share、net-toolkit、adguardhome、frpc、cloudflared | 1.0.0-hardened |
+| Stage 3 本地候选 | dae-proxy | 1.0.3-hardened |
+| Stage 3 本地候选 | hw-lab | 1.0.6-hardened |
+| Stage 3 本地候选 | bt-extras、usb-peripherals | 1.0.7-hardened |
+| Stage 3 本地候选 | storage-pro | 1.0.9-hardened |
+| Stage 3 本地候选 | vpn-mesh | 1.0.10-hardened |
+| Stage 2 | task-scheduler、terminal-qos | 1.0.2-hardened |
+| Stage 2 | bt-pan、nfc-writer、nas-share、net-toolkit、adguardhome、frpc、cloudflared | 1.0.0-hardened |
 | 前置 | bluetooth | 1.0.2-hardened |
+
+相比上一版目录 `b58da90`，更新了以下 8 个包，其余 8 项不变。归档名均为 `f50pro-addon-<ID>-<版本>.tar.gz`。
+
+| ID | 版本 | 字节 | 文件 | SHA-256 |
+| --- | --- | ---: | ---: | --- |
+| task-scheduler | 1.0.2-hardened | 23636 | 7 | `1f776636f4891cff150c2936d6a295eb5fe602072cc9ad31e8f429a36e5461ce` |
+| terminal-qos | 1.0.2-hardened | 20569 | 8 | `af27e4da30a8dc1d75df77060c40ec71f65b7c5fa94d4ce703a914c373786bf5` |
+| dae-proxy | 1.0.3-hardened | 12381131 | 9 | `35fd931633d33ba25348e188984e6476bcd1e0225d3976c75e0fd934778386a3` |
+| vpn-mesh | 1.0.10-hardened | 1097942 | 46 | `fd8fd89dc0d1ae695796187120c2004326a9bce441e1211dd5dae619cde3d15d` |
+| bt-extras | 1.0.7-hardened | 20381 | 7 | `91fa95131e77aeddaa913dbd1f33e4d9f3c0f5b3f98660f3c44f8c32ac951f3d` |
+| usb-peripherals | 1.0.7-hardened | 677629 | 48 | `acf1e4ef4a24815aaee0fbf5f98938eef72d5077f2737e59c41cb20a24a09c62` |
+| storage-pro | 1.0.9-hardened | 4104558 | 39 | `b81850591eb7bef86f2923b6a0eb259d9d15d1edd8c252dc8d60f9ba6b0c237f` |
+| hw-lab | 1.0.6-hardened | 546810 | 44 | `4926fa9cf573e8b10bc59184b654c2335807e5334d3297ac391eebde8bddf064` |
 
 使用③提供的本地 `exports` 目录。也可以把需要的文件平铺到一个目录。每份归档均需同名追加 `.sig` 和 `.sha256` 的两个文件。不要同时提供两种布局。普通包路径为 `<ID>-<版本>/f50pro-addon-<ID>-<版本>.tar.gz`。bt-extras 和 bt-pan 会自动补齐一次 bluetooth，只接受 `rel-25.12.6-independent-kernel-p0` 中的指定归档，拒绝另一份同版本异摘要包。frpc 使用已签名归档，无需在源码目录查找 manifest.json。
 
@@ -23,16 +38,13 @@ v1.4.1 正式底包预置 14 个扩展，原模块化更新索引有 16 项。�
 
 **仅供离线复核，尚未通过②最终复核。暂停实机启用、升级、停用或回退 storage-pro。** 已安装的旧包继续保留。勿通过触发旧版服务、清理路径或回退来测试新版。两包均要求 Python 3、已核对的 Stage 3 内核和兼容商店，无新增扩展依赖。
 
-| 归档相对路径（基于 exports） | 字节 | 文件 | SHA-256 |
-| --- | ---: | ---: | --- |
-| `storage-pro-1.0.4-hardened/f50pro-addon-storage-pro-1.0.4-hardened.tar.gz` | 4098651 | 39 | `dde8d8a2b4ef8f42dd2841e46c1ce3b734d7f3ca130023098ff99bcec3e362ab` |
-| `vpn-mesh-1.0.3-hardened/f50pro-addon-vpn-mesh-1.0.3-hardened.tar.gz` | 1092866 | 46 | `b12f215688cd26cefc70af7a4945022fd5b093add27ae98ae5c0086e38484498` |
+当前归档为 `storage-pro 1.0.9-hardened` 和 `vpn-mesh 1.0.10-hardened`，长度与摘要见上表。
 
-③在 `eeb3e67` 交接了两项存储修复。旧存储包可能在 NFS 导出或撤销结果不明时误判成功，也可能误认被替换的同内容文件。遇到未决记录，保留现场，只读核对实际导出和文件归属，勿删除记录或重试启停。
+早期存储包（`1.0.3-hardened` 及更早）可能在 NFS 导出或撤销结果不明时误判成功，也可能误认被替换的同内容文件。遇到未决记录，保留现场，只读核对实际导出和文件归属，勿删除记录或重试启停。
 
-`storage-pro` 的 `1.0.3-hardened` 及更早版本、`vpn-mesh` 的 `1.0.2-hardened` 及更早版本仅供历史诊断。即使旧签名有效，也不能代替当前归档、混入新批次或用作自动回退点。续跑若发现已选包异版，整批停止，保留原配置和启用状态。每个包的版本下限分别与上表对应版本核对。
+低于当前目录版本的 8 个更新包仅供历史诊断，包括 `storage-pro` 的 `1.0.8-hardened` 及更早版本、`vpn-mesh` 的 `1.0.9-hardened` 及更早版本。即使旧签名有效，也不能代替当前归档、混入新批次或用作自动回退点。续跑若发现已选包异版，整批停止，保留原配置和启用状态。每个包的版本下限分别与上表对应版本核对。
 
-相比 `6972ee2`，只更新了 `storage-pro`。含该包的旧选择必须重新预览并确认新的 `addons_sha256`。仅选 `vpn-mesh` 或其他未变包时，若方案、计划、选包顺序和依赖等输入均相同，选择摘要保持不变。整份目录的 `catalog_sha256` 不能代替选择摘要。以下命令在工具仓目录离线预览两份候选。
+含上述 8 个更新包中任意一个的旧选择，必须重新预览并确认新的 `addons_sha256`。仅选未变包时，若方案、计划、选包顺序和依赖等输入均相同，选择摘要保持不变。整份目录的 `catalog_sha256` 不能代替选择摘要。以下命令在工具仓目录离线预览两份候选。
 
 ```powershell
 python -B scripts/kit.py addons --profile 2-dual-stock-openwrt --addon-dir ..\f50pro-openwrt-modular\exports --addon storage-pro --addon vpn-mesh
@@ -40,7 +52,15 @@ python -B scripts/kit.py addons --profile 2-dual-stock-openwrt --addon-dir ..\f5
 
 预览中的 `ownership_check` 仅说明相应功能需要的归属证据。NFS 对应 `nfs_exports_owned`，IPsec 对应 `plugin_link_owned`。只有组件独立报告 `nfs_exports_state` 或 `plugin_link_state` 为 `owned` 时才能确认归属。发现 `conflict`、归属凭据缺失或目标遭替换时保留现场。不能据路径存在推断实际导出、隧道建立或服务可用。刷机工具不创建、删除或认领这些路径。
 
-原设备的两个包均为 `1.0.1-hardened`。选中异版时整批停止，`version_conflicts` 列出包名，状态为 `INCOMPLETE`。即使已启用、配置为空或存在历史回执也不会覆盖。管理器未识别时仍优先报告组件拦截，`package_evidence` 可同时显示 `VERSION_CONFLICT`，另查 `floor_review`。不以改选其他包绕过阻断。
+以下为原设备 2026-12-27 的实机记录，均为旧版，不是当前目录版本。
+
+| 实机旧版（2026-12-27） | ID |
+| --- | --- |
+| 1.0.1-hardened | storage-pro、vpn-mesh、dae-proxy、hw-lab |
+| 1.0.2-hardened | bt-extras、usb-peripherals |
+| 1.0.0-hardened | task-scheduler、terminal-qos |
+
+在仍存有这些旧版的设备上，选中其中任意一个都会整批停止，状态为 `INCOMPLETE`。`storage-pro` 和 `vpn-mesh` 异版时由 `version_conflicts` 列出包名，其余 6 个包列入 `package_errors`。工具不提供旧版到新版的覆盖升级。即使已启用、配置为空或存在历史回执也不会覆盖。管理器未识别时仍优先报告组件拦截，`package_evidence` 可同时显示 `VERSION_CONFLICT`，另查 `floor_review`。不以改选其他包绕过阻断。
 
 若同一异版包还缺少版本下限，预检和逐包读回都会将它同时列入 `version_conflicts` 和 `floor_review.missing_floor`。已启用的包还会列入 `floor_review.active_without_floor`。版本冲突仍是首要包级错误，整批停止，不建议另选批次。只读核对原包、启用回执和 `addon_floors`，保留现状。
 
@@ -197,7 +217,9 @@ PY
 
 实际选装受阻时，查看原计划旁 `optional-addons.json` 的 `component_review`。工具只分析已返回的包级证据，不再次连接或尝试导入。`package_evidence` 为 `MATCHED` 表示已选包的这部分证据匹配，`ABSENT` 表示有未安装项，`UNVERIFIED` 需另查公钥、清单、回执或版本记录，`MISSING_FLOOR` 另见 `floor_review`。**任何组件拦截都优先于分批选包。** 整批保持 `INCOMPLETE`，此时没有可建议的重试批次。
 
-2026-12-27 的观察中，挂载复测通过，商店 `88b0f9340ee3…` 匹配。管理器 `3dfadf73ae92…` 与 5 份备份清单一致，但与模块仓 `2ed5f74` 的版本有 5 处差异，涉及模式值解析、暂存文件清理、清单及回执检查。备份能说明当时文件相同，无法证明交付来源。此前 Stage 3 六包及 bluetooth 的包级匹配仅针对当时的旧目录，新候选与其中两个已存版本不同。另查 Stage 2 的 8 个旧包时，还存在下文的版本下限问题。FRP 未纳入此次实机核查。
+**当前状态**　设备管理器已更换为受信的 `dbab51112f82…`，并通过实机预检。`3dfadf73ae92…` 仍不在受信范围。预检通过不代表导入成功，本文尚无 8 个更新包的实机导入记录。
+
+以下为更换管理器之前的历史观察。2026-12-27，挂载复测通过，商店 `88b0f9340ee3…` 匹配。管理器 `3dfadf73ae92…` 与 5 份备份清单一致，但与模块仓 `2ed5f74` 的版本有 5 处差异，涉及模式值解析、暂存文件清理、清单及回执检查。备份能说明当时文件相同，无法证明交付来源。此前 Stage 3 六包及 bluetooth 的包级匹配仅针对当时的旧目录，当前目录的 Stage 3 六包与这些已存版本均不同。另查 Stage 2 的 8 个旧包时，还存在下文的版本下限问题。FRP 未纳入此次实机核查。
 
 ## 只读预览
 
@@ -271,7 +293,7 @@ python scripts/kit.py addons --profile 2-dual-stock-openwrt --addon-dir .\export
 
 出现 `ADDON_FLOOR_MISSING` 时先保留现场。历史安装、恢复旧备份、导入中断都可能留下内容完整的包。即使已启用、存在回执或文件摘要完全相符，也不能由此确认商店已写完版本记录。没有选包的旧计划不受影响。
 
-2026-12-27 的一台设备上，以下 8 个 Stage 2 旧包均已启用，版本为 `1.0.0-hardened`。共 79 个文件对应的摘要与受信清单相符，但 8 个包均无下限记录。
+2026-12-27 的一台设备上，以下 8 个 Stage 2 旧包均已启用，版本为 `1.0.0-hardened`。共 79 个文件对应的摘要与当时的受信清单相符，但 8 个包均无下限记录。当前目录已将 `task-scheduler` 和 `terminal-qos` 更新为 `1.0.2-hardened`，再选这两个包时还会因异版列入 `package_errors`。
 
 | 包名 | 文件数 | 包名 | 文件数 |
 | --- | ---: | --- | ---: |
@@ -320,4 +342,4 @@ $report.floor_review | ConvertTo-Json -Depth 4
 
 若无候选，请停止并交由维护人员复核。不要为消除提示手填下限、开关服务、重装、删包、清事务或重刷分区。
 
-离线回归入口为 `python -m pytest -q tests/test_optional_addons.py tests/test_sanitization.py`。跨仓旧索引兼容用例为 `tests/test_patch_updater.py::test_unified_modular_openwrt_builder_and_provisioner`。真实设备、发行 EXE、功能启用和外设效果均未验收。
+离线回归入口为 `python -m pytest -q tests/test_optional_addons.py tests/test_sanitization.py`。跨仓旧索引兼容用例为 `tests/test_patch_updater.py::test_unified_modular_openwrt_builder_and_provisioner`。实机仅通过上文所述预检。更新包的实际导入、发行 EXE、功能启用和外设效果均未验收。

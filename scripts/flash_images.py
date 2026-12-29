@@ -451,6 +451,17 @@ class LegacyTimerResume:
         return sha256_bytes(self.init_boot) if self.init_boot is not None else None
 
 
+def _stage_matches(part: str, slot: str, actual: str, planned: str, legacy: LegacyTimerResume | None) -> bool:
+    actual = actual.lower()
+    if actual == planned.lower():
+        return True
+    if part != f"init_boot_{slot}" or legacy is None:
+        return False
+    return actual == legacy.digest or (
+        legacy.previous_init_boot is not None and actual == sha256_bytes(legacy.previous_init_boot)
+    )
+
+
 def _known_old_timer(script: bytes, slot: str, token: str, known_good: bytes | None) -> bool:
     """Undo exactly the substitutions made by the old renderer, then identify the complete LF template."""
     if slot not in ("a", "b") or (token and not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", token)):
@@ -911,7 +922,10 @@ def _validate_plan_safety_impl(plan: dict[str, Any], recorded_plan: tuple[Path, 
         if not plan_id or not isinstance(plan_id, dict):
             raise ValueError("Flash plan missing mandatory device_identity target binding")
         hw_id = hw.get("device_identity") or {}
-        if plan_id.get("unit_identity_sha256") != hw_id.get("unit_identity_sha256"):
+        if (
+            plan_id.get("unit_identity_sha256") != hw_id.get("unit_identity_sha256")
+            and not (recorded_plan is not None and plan_identity_matches_backup(plan_id, bdir_p))
+        ):
             raise ValueError("Flash plan device_identity.unit_identity_sha256 mismatches backup hardware facts")
         vb_key = f"vendor_boot_{hw_and_slot}_sha256"
         plan_vb = (plan_id.get("firmware_build") or {}).get(vb_key)
@@ -2477,33 +2491,49 @@ def _retire_openwrt_host_key(out_dir: Path) -> None:
         print(f"[WARN] 旧的 SSH 主机指纹没有清除，稍后连接新系统可能报指纹不符：{exc}", file=sys.stderr, flush=True)
 
 
-def _verify_rollback_target(sess: Any, plan: dict[str, Any], plan_path: Path, plan_sha: str,
-                            sums: dict[str, str], run_dir: Path) -> None:
+def _verify_rollback_target(
+    sess: Any,
+    plan: dict[str, Any],
+    sums: dict[str, str],
+    run_dir: Path,
+    *,
+    expected_xml: dict[str, int] | None = None,
+    legacy: LegacyTimerResume | None = None,
+    stage_validation_error: Exception | None = None,
+) -> None:
     """Require the verified stock images or the plan's verified Android stage, never a mixture."""
     slot = plan["android_slot"]
     backup = Path(plan["backup_dir"])
     stage = plan.get("android_a_stage") or {}
     staged = {f"trustos_{slot}", f"init_boot_{slot}"}
+    part_caps = expected_xml if expected_xml is not None else parse_partition_xml(backup / "partition_list.xml")
     possible = {"stock", "staged"}
     # vendor_boot was checked as part of target identity. Hash super through
     # the streaming path so an intact LP header cannot hide missing data.
     for part in (f"boot_{slot}", f"trustos_{slot}", f"init_boot_{slot}", "super"):
-        size = (backup / part).stat().st_size
+        backup_size = (backup / part).stat().st_size
         spec = stage.get(part) if part in staged else None
-        digest, empty = read_partition_digest(sess, part, size, "rollback", tmp_dir=run_dir)
+        digest, empty = read_partition_digest(sess, part, backup_size, "rollback", tmp_dir=run_dir)
         if empty or digest != sums.get(part):
             if not spec:
                 raise RuntimeError(f"Cannot verify rollback target {part} against backup. Keep power connected.")
             possible.discard("stock")
         if spec:
             stage_size = int(spec["size_bytes"])
-            if not 0 < stage_size <= size:
-                raise RuntimeError(f"Invalid rollback stage size for {part}")
-            stage_digest = digest if stage_size == size else read_partition_digest(
-                sess, part, stage_size, "rollback_stage", tmp_dir=run_dir,
-            )[0]
-            if stage_digest != spec["sha256"]:
+            cap = int(part_caps.get(part) or 0)
+            if not 0 < stage_size <= cap:
+                if "stock" not in possible:
+                    raise RuntimeError(f"Invalid rollback stage size for {part}")
                 possible.discard("staged")
+            else:
+                if stage_size == backup_size:
+                    stage_digest, stage_empty = digest, empty
+                else:
+                    stage_digest, stage_empty = read_partition_digest(
+                        sess, part, stage_size, "rollback_stage", tmp_dir=run_dir,
+                    )
+                if stage_empty or not _stage_matches(part, slot, stage_digest, str(spec["sha256"]), legacy):
+                    possible.discard("staged")
         elif part in staged:
             possible.discard("staged")
     if not possible:
@@ -2511,7 +2541,8 @@ def _verify_rollback_target(sess: Any, plan: dict[str, Any], plan_path: Path, pl
     if "stock" not in possible:
         if plan["profile"] != "3-dual-full":
             raise RuntimeError("Unexpected Android stage during rollback")
-        validate_plan_safety(plan, recorded_plan=(plan_path, plan_sha), heartbeat_fn=session_heartbeat(sess))
+        if stage_validation_error is not None:
+            raise stage_validation_error
 
 
 def execute_rollback_a(
@@ -2636,12 +2667,14 @@ def execute_rollback_a(
             raise ValueError("Backup misc SHA-256 changed after SHA256SUMS.txt verification (TOCTOU guard)")
         if len(stock_misc) < 2080:
             raise ValueError(f"Backup misc partition too small: {len(stock_misc)} B")
-        parse_boot_control(stock_misc)
+        stock_misc_info = parse_boot_control(stock_misc)
+        require_android_fallback(stock_misc_info, android_slot)
         stock_bcab = stock_misc[2048:2080]
         expected_rb = derive_expected_rollback_bcab(stock_bcab, android_slot)
         if rb_data != expected_rb:
             raise ValueError(f"{rollback_bin.name} does not match expected Android slot rollback BCAB")
         bcab_info = parse_boot_control(b"\x00" * 2048 + rb_data)
+        require_android_fallback(bcab_info, android_slot)
         if preferred_slot(bcab_info) != android_slot:
             raise ValueError("No bootable Android target in approved rollback block")
         if bcab_info.get("suffix") != target_suffix:
@@ -2686,6 +2719,17 @@ def execute_rollback_a(
         )
         rb_stage_dir = _make_private_stage_dir(run_dir, prefix=".rbstage-")
         expected_xml = parse_partition_xml(backup_dir / "partition_list.xml")
+        stage_legacy: LegacyTimerResume | None = None
+        stage_validation_error: Exception | None = None
+        if plan.get("profile") == "3-dual-full" and plan.get("android_a_stage"):
+            # Resolve legacy timer resume images offline once against the original on-disk plan
+            # before opening a live BROM session; failures only block non-stock device states.
+            try:
+                stage_legacy = validate_plan_safety(
+                    plan, recorded_plan=(plan_path, plan_sha256), heartbeat_fn=rb_held_hb
+                )
+            except Exception as exc:
+                stage_validation_error = exc
 
         sess = active_session
         rb_snapshots: dict[str, dict[str, Any]] = {}
@@ -2729,7 +2773,15 @@ def execute_rollback_a(
             )
 
             failed_stage = "verify_rollback_target"
-            _verify_rollback_target(sess, live_plan, plan_path, plan_sha256, verified_sums, run_dir)
+            _verify_rollback_target(
+                sess,
+                plan,
+                verified_sums,
+                run_dir,
+                expected_xml=expected_xml,
+                legacy=stage_legacy,
+                stage_validation_error=stage_validation_error,
+            )
             failed_stage = "pre_read:misc"
             before_full = sess.read_part("misc", len(stock_misc), "misc_before.bin")
             sess.safe_unlink("misc_before.bin")

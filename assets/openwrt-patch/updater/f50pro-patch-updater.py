@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zlib
@@ -449,8 +450,17 @@ def _normalize_mirror_prefix(mirror: str) -> str:
     m = (mirror or "").strip()
     if not m:
         return ""
-    if not m.startswith("https://") or any(c.isspace() or ord(c) < 32 for c in m):
-        raise ValueError(f"镜像地址无效（必须为 https:// 开头且不含空白字符）: {m!r}")
+    if any(c.isspace() or ord(c) < 32 for c in m):
+        raise ValueError("镜像地址无效：不能包含空白或控制字符")
+    try:
+        parts = urllib.parse.urlsplit(m)
+        _ = parts.port
+    except ValueError:
+        raise ValueError("镜像地址无效：URL 或端口格式不合法") from None
+    if parts.scheme != "https" or not m.startswith("https://") or not parts.hostname:
+        raise ValueError("镜像地址必须以 https:// 开头且包含有效主机名")
+    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        raise ValueError("镜像地址不能包含凭据、查询参数或片段")
     return m.rstrip("/") + "/"
 
 

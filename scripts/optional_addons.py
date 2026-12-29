@@ -18,6 +18,8 @@ import re
 import shlex
 import sys
 import tarfile
+import threading
+import time
 from typing import Any, NamedTuple
 
 import provision_openwrt as po
@@ -57,12 +59,12 @@ class Pin(NamedTuple):
     sha256: str
 
 
-# Pinned subset of modular docs/optional-addons.json at b58da90.
-CATALOG_SHA256 = "20056fcb553cb670256a147fb009fa81a68437f722f1a924a4f0b8cae66f9bf4"
+# Pinned subset of modular docs/optional-addons.json at 7eb515f (handoff beee3cf).
+CATALOG_SHA256 = "2da94ee6af5a5f0dfad35c9e84a704a1c2bdfb0a46184839d5bd8b2443b040dd"
 # Do not select a historical package if a current candidate is missing.
 CATALOG = {
-    "task-scheduler": Pin("1.0.0-hardened", 21140, "8b4e0c4a19cf6f78e44be83bfb3ec3c718c7bf6245667a4ae6fe8b5111a8f451"),
-    "terminal-qos": Pin("1.0.0-hardened", 18186, "670f612b7227be55652cc8d0d6d122bdefe11a8fd6d0e9ad5c77f4d3079fc0bf"),
+    "task-scheduler": Pin("1.0.2-hardened", 23636, "1f776636f4891cff150c2936d6a295eb5fe602072cc9ad31e8f429a36e5461ce"),
+    "terminal-qos": Pin("1.0.2-hardened", 20569, "af27e4da30a8dc1d75df77060c40ec71f65b7c5fa94d4ce703a914c373786bf5"),
     "bt-pan": Pin("1.0.0-hardened", 12361, "a274f0bb880059ca808f9416d4f0f0fc08fca351a7795fb0f0a1060e901a6fe2"),
     "nfc-writer": Pin("1.0.0-hardened", 12712, "a9b9d6cd9b6861def0f110d3b2c342ac41b5901ebff2641ed7661f63b5d8e4eb"),
     "nas-share": Pin("1.0.0-hardened", 194365, "b23d0ba51385d9b3f368da0a2dbc1ec2d253b87cfe06355d036232e1d79162e8"),
@@ -70,12 +72,12 @@ CATALOG = {
     "adguardhome": Pin("1.0.0-hardened", 11712171, "c71c0dcabb316a3868e4aff095dda795a221a61ca24c1d27688d459232c2b9c1"),
     "frpc": Pin("1.0.0-hardened", 5701393, "1db2a7f2b976db74c9602a4d25117fa86ae44526899a278947e07d70211fd839"),
     "cloudflared": Pin("1.0.0-hardened", 9207820, "a3b3a2abd2ca5a6e5757653b8e9f58d261b7cea14a570f41676c085a7ffa04ae"),
-    "dae-proxy": Pin("1.0.1-hardened", 12378803, "e9010bd8a42c1b4552320c752ca069b72372d526fcab5dc79954c0a0e30f876c"),
-    "vpn-mesh": Pin("1.0.3-hardened", 1092866, "b12f215688cd26cefc70af7a4945022fd5b093add27ae98ae5c0086e38484498"),
-    "bt-extras": Pin("1.0.2-hardened", 16275, "862332706ddea7f1571f526e6fc8d567ca69af44f46eb5727913c38c8bc329ac"),
-    "usb-peripherals": Pin("1.0.2-hardened", 668099, "f99abe9d19052b3c0e9ae0d0545c021f22ee1bdd28333d120604fb9b39073464"),
-    "storage-pro": Pin("1.0.4-hardened", 4098651, "dde8d8a2b4ef8f42dd2841e46c1ce3b734d7f3ca130023098ff99bcec3e362ab"),
-    "hw-lab": Pin("1.0.1-hardened", 542216, "2623d9ceea7a78a12da50fc149c09a46b8d373909498908be56e57699db3ab50"),
+    "dae-proxy": Pin("1.0.3-hardened", 12381131, "35fd931633d33ba25348e188984e6476bcd1e0225d3976c75e0fd934778386a3"),
+    "vpn-mesh": Pin("1.0.10-hardened", 1097942, "fd8fd89dc0d1ae695796187120c2004326a9bce441e1211dd5dae619cde3d15d"),
+    "bt-extras": Pin("1.0.7-hardened", 20381, "91fa95131e77aeddaa913dbd1f33e4d9f3c0f5b3f98660f3c44f8c32ac951f3d"),
+    "usb-peripherals": Pin("1.0.7-hardened", 677629, "acf1e4ef4a24815aaee0fbf5f98938eef72d5077f2737e59c41cb20a24a09c62"),
+    "storage-pro": Pin("1.0.9-hardened", 4104558, "b81850591eb7bef86f2923b6a0eb259d9d15d1edd8c252dc8d60f9ba6b0c237f"),
+    "hw-lab": Pin("1.0.6-hardened", 546810, "4926fa9cf573e8b10bc59184b654c2335807e5334d3297ac391eebde8bddf064"),
     "bluetooth": Pin("1.0.2-hardened", 2665303, "9cb65a42ca3b97fbf4e3dd430a752d49078d300431cecdfa8ed8359225004bcc"),
 }
 
@@ -664,22 +666,54 @@ print(json.dumps(out))
 """
 
 
-_BEFORE_APPLY = _MOUNT_PROBE + _STORE_PATHS + r"""
-if mount_token != sys.argv[1]:
-    raise SystemExit(42)
+_BEFORE_APPLY_OK = 45
+_MAX_REMOTE_STDOUT_BYTES = 256 * 1024
+_MAX_REMOTE_STDERR_BYTES = 64 * 1024
+_REMOTE_POLL_INTERVAL = 0.02
+_REMOTE_CHUNK_BYTES = 16 * 1024
+_PROBE_TIMEOUT = 120.0
+_PREPARE_TIMEOUT = 60.0
+_APPLY_TIMEOUT = 240.0
+_CLEANUP_TIMEOUT = 15.0
+
+_BEFORE_APPLY = (_MOUNT_PROBE + _STORE_PATHS + f"""
+class _DigestMismatch(Exception):
+    pass
+if len(sys.argv) != 9 or mount_token != sys.argv[1]:
+    raise SystemExit(42 if len(sys.argv) >= 2 and mount_token != sys.argv[1] else 43)
 base = Path('/mnt/mu300-disk/addons')
 state = base / 'state'
+def _check_regular_digest(path, expected):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        check(stat.S_ISREG(os.fstat(fd).st_mode))
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    finally:
+        os.close(fd)
+    if digest.hexdigest() != expected:
+        raise _DigestMismatch()
 try:
     root = current_root(state)
     check(hashlib.sha256(root.name.encode()).hexdigest() == sys.argv[2])
     check_transactions(state, root)
     check(not present(base / 'packs' / sys.argv[3], stat.S_ISDIR))
-    for path in (Path(sys.argv[4]), Path('/usr/libexec/f50pro-addon-store.py'),
-                 base / 'bin/f50pro-addon', state / 'enabled.list'):
-        check(present(path, stat.S_ISREG))
+    for path, expected in (
+        (Path(sys.argv[4]), sys.argv[5]),
+        (Path('/usr/libexec/f50pro-addon-store.py'), sys.argv[6]),
+        (base / 'bin/f50pro-addon', sys.argv[7]),
+        (state / 'enabled.list', sys.argv[8]),
+    ):
+        _check_regular_digest(path, expected)
+except _DigestMismatch:
+    raise SystemExit(41)
 except (OSError, ValueError):
     raise SystemExit(43)
-"""
+raise SystemExit({_BEFORE_APPLY_OK})""").rstrip()
 
 
 class _ProbeRefused(RuntimeError):
@@ -696,16 +730,189 @@ class _ProbeRefused(RuntimeError):
         super().__init__(f"ADDON_PROBE_FAILED [{phase}] {status}{reason}。请保留现场，只读核查，勿重传。")
 
 
+def _is_paramiko_ssh(ssh) -> bool:
+    return type(ssh).__module__.startswith("paramiko") and hasattr(ssh, "get_transport")
+
+
+def _run_paramiko(
+    ssh,
+    cmd: str,
+    stdin_bytes: bytes | None,
+    phase: str,
+    timeout: float,
+    *,
+    post_stdin_phase: str | None = None,
+) -> tuple[int, str]:
+    active_phase = phase
+    deadline = time.monotonic() + timeout
+    timed_out = threading.Event()
+    state_lock = threading.Lock()
+    state: dict[str, Any] = {"ch": None, "aborted": False}
+    transport = None
+
+    def _remaining() -> float:
+        return deadline - time.monotonic()
+
+    def _abort_timeout() -> None:
+        timed_out.set()
+        with state_lock:
+            if state["aborted"]:
+                return
+            state["aborted"] = True
+            active_ch = state["ch"]
+        # Close channel first, then the transport so outer finally cleanup fails fast.
+        if active_ch is not None:
+            with contextlib.suppress(Exception):
+                active_ch.close()
+        if transport is not None:
+            with contextlib.suppress(Exception):
+                transport.close()
+
+    def _drain_ready(ch, out_buf: bytearray, err_state: list[int]) -> bool:
+        progressed = False
+        while True:
+            got_any = False
+            if ch.recv_ready():
+                chunk = ch.recv(_REMOTE_CHUNK_BYTES)
+                if chunk:
+                    if not isinstance(chunk, (bytes, bytearray)):
+                        raise TypeError("invalid stdout chunk")
+                    out_buf.extend(chunk)
+                    if len(out_buf) > _MAX_REMOTE_STDOUT_BYTES:
+                        raise ValueError("remote stdout limit exceeded")
+                    got_any = True
+                    progressed = True
+            if ch.recv_stderr_ready():
+                chunk = ch.recv_stderr(_REMOTE_CHUNK_BYTES)
+                if chunk:
+                    if not isinstance(chunk, (bytes, bytearray)):
+                        raise TypeError("invalid stderr chunk")
+                    err_state[0] += len(chunk)
+                    if err_state[0] > _MAX_REMOTE_STDERR_BYTES:
+                        raise ValueError("remote stderr limit exceeded")
+                    got_any = True
+                    progressed = True
+            if not got_any or timed_out.is_set() or _remaining() <= 0:
+                break
+        return progressed
+
+    timer = threading.Timer(max(timeout, 0.0), _abort_timeout)
+    timer.daemon = True
+    try:
+        transport = ssh.get_transport()
+        if transport is None:
+            raise RuntimeError("missing transport")
+        is_active = getattr(transport, "is_active", None)
+        if callable(is_active) and not is_active():
+            raise RuntimeError("inactive transport")
+        timer.start()
+        if timed_out.is_set() or _remaining() <= 0:
+            raise TimeoutError("deadline expired before open_session")
+        ch = transport.open_session(timeout=timeout)
+        with state_lock:
+            state["ch"] = ch
+        if ch is None:
+            raise RuntimeError("open_session returned None")
+        if timed_out.is_set() or _remaining() <= 0:
+            raise TimeoutError("deadline expired during open_session")
+        ch.settimeout(timeout)
+        ch.exec_command(cmd)
+        if timed_out.is_set() or _remaining() <= 0:
+            raise TimeoutError("deadline expired during exec_command")
+
+        out_buf = bytearray()
+        err_state = [0]
+
+        if stdin_bytes is not None:
+            total = len(stdin_bytes)
+            offset = 0
+            while offset < total:
+                if timed_out.is_set() or _remaining() <= 0:
+                    raise TimeoutError("deadline expired during stdin send")
+                _drain_ready(ch, out_buf, err_state)
+                if timed_out.is_set() or _remaining() <= 0:
+                    raise TimeoutError("deadline expired during stdin send drain")
+                if hasattr(ch, "send"):
+                    send_ready = getattr(ch, "send_ready", None)
+                    if callable(send_ready) and not send_ready():
+                        rem = _remaining()
+                        if rem <= 0 or timed_out.is_set():
+                            raise TimeoutError("deadline expired waiting for send window")
+                        time.sleep(min(_REMOTE_POLL_INTERVAL, rem))
+                        continue
+                    sent = ch.send(stdin_bytes[offset : offset + _REMOTE_CHUNK_BYTES])
+                    if type(sent) is not int or sent <= 0:
+                        raise EOFError("channel closed during stdin send")
+                    offset += sent
+                else:
+                    ch.sendall(stdin_bytes)
+                    offset = total
+            if post_stdin_phase is not None:
+                active_phase = post_stdin_phase
+            if timed_out.is_set() or _remaining() <= 0:
+                raise TimeoutError("deadline expired before shutdown_write")
+            ch.shutdown_write()
+
+        while True:
+            if timed_out.is_set() or _remaining() <= 0:
+                raise TimeoutError("deadline expired during remote read/wait")
+            progressed = _drain_ready(ch, out_buf, err_state)
+            if timed_out.is_set() or _remaining() <= 0:
+                raise TimeoutError("deadline expired during remote drain")
+            eof_or_closed = bool(getattr(ch, "eof_received", False) or getattr(ch, "closed", False))
+            status_ready = bool(ch.exit_status_ready())
+            if status_ready and eof_or_closed and not ch.recv_ready() and not ch.recv_stderr_ready():
+                break
+            if not progressed:
+                rem = _remaining()
+                if rem <= 0 or timed_out.is_set():
+                    raise TimeoutError("deadline expired waiting for remote completion")
+                wait_slice = min(_REMOTE_POLL_INTERVAL, rem)
+                status_event = getattr(ch, "status_event", None)
+                if eof_or_closed and not status_ready and isinstance(status_event, threading.Event):
+                    status_event.wait(wait_slice)
+                else:
+                    time.sleep(wait_slice)
+
+        _drain_ready(ch, out_buf, err_state)
+        if timed_out.is_set() or _remaining() <= 0:
+            raise TimeoutError("deadline expired before recv_exit_status")
+        if not ch.exit_status_ready():
+            raise TimeoutError("exit status not ready")
+        rc = ch.recv_exit_status()
+        if not timed_out.is_set() and type(rc) is int and rc >= 0:
+            return rc, out_buf.decode("utf-8", "replace")
+    except TimeoutError:
+        _abort_timeout()
+    except Exception:
+        if timed_out.is_set() or _remaining() <= 0:
+            _abort_timeout()
+    finally:
+        timer.cancel()
+        with state_lock:
+            active_ch = state["ch"]
+        if active_ch is not None:
+            with contextlib.suppress(Exception):
+                active_ch.close()
+    # Raised outside the handler to guarantee exception context isolation.
+    raise _ProbeRefused(active_phase, "未取得有效的远端执行状态") from None
+
+
 def _remote_command(ssh, cmd: str, phase: str, timeout: float) -> tuple[int, str]:
+    if _is_paramiko_ssh(ssh):
+        return _run_paramiko(ssh, cmd, None, phase, timeout)
     # ssh_run may include the whole command and both streams in an exception,
     # even with check=False. Translate outside the handler to drop its context.
     try:
-        rc, output, _ = po.ssh_run(ssh, cmd, timeout=timeout, check=False)
-        if type(rc) is int and rc >= 0 and isinstance(output, str):
+        rc, output, err = po.ssh_run(ssh, cmd, timeout=timeout, check=False)
+        if (type(rc) is int and rc >= 0 and isinstance(output, str)
+                and isinstance(err, str)
+                and len(output.encode("utf-8")) <= _MAX_REMOTE_STDOUT_BYTES
+                and len(err.encode("utf-8")) <= _MAX_REMOTE_STDERR_BYTES):
             return rc, output
     except Exception:
         pass
-    raise _ProbeRefused(phase, "未取得有效的远端执行状态")
+    raise _ProbeRefused(phase, "未取得有效的远端执行状态") from None
 
 
 def _reply(text: str, phase: str):
@@ -758,14 +965,21 @@ def _check_snapshot(info: dict, params: dict, phase: str) -> None:
         raise _ProbeRefused(phase, "前置程序记录与本次选装清单不符")
 
 
+def _probe_command(ssh, params: dict, phase: str, timeout: float) -> tuple[int, str]:
+    cmd = f"/usr/bin/python3 -I -B - {shlex.quote(json.dumps(params))}"
+    # Use the same client test as ssh_run. Other clients keep the quoted heredoc.
+    if not _is_paramiko_ssh(ssh):
+        return _remote_command(ssh, f"{cmd} <<'PY'\n{_PROBE}\nPY", phase, timeout=timeout)
+    # The device drops the whole connection when the exec request carries the
+    # probe source, so send only the short command and stream the source.
+    return _run_paramiko(ssh, cmd, _PROBE.encode("utf-8"), phase, timeout=timeout)
+
+
 def _probe(ssh, packages: list[Package], full: bool, slot: str = "") -> dict:
     params = dict(names=[p.name for p in packages], full=full, stage3=any(p.name in STAGE3 for p in packages),
                   slot=slot, paths=_required_paths(packages))
-    # Quoted stdin keeps the combined probe literal without expanding every
-    # single quote in the SSH command, including for multi-package requests.
-    cmd = f"/usr/bin/python3 -I -B - {shlex.quote(json.dumps(params))} <<'PY'\n{_PROBE}\nPY"
     phase = "preflight" if full else "readback"
-    rc, text = _remote_command(ssh, cmd, phase, timeout=120)
+    rc, text = _probe_command(ssh, params, phase, timeout=_PROBE_TIMEOUT)
     if rc == 42:
         raise _ProbeRefused(phase, "无法确认 /mnt/mu300-disk 与当前 OpenWrt 的读写挂载，请用 print-addon-mount-check 只读核对")
     if rc:
@@ -804,6 +1018,9 @@ def _older_floor(floor: str, version: str) -> bool:
         return False
     updater = sys.modules.get("_f50_shell_upd")
     if updater is None:
+        if not any(getattr(f, "_f50_verified_mem_finder", False) for f in sys.meta_path):
+            if str(po.REPO_ROOT) not in sys.path:
+                sys.path.insert(0, str(po.REPO_ROOT))
         from gui import github_updater as updater
     try:
         old = updater.parse_semver(floor if floor.startswith("v") else "v" + floor)
@@ -980,37 +1197,48 @@ def _upload_archive(ssh, archive: bytes, remote: str) -> None:
     raise _ProbeRefused("before_apply", "扩展暂存失败")
 
 
-def _apply_command(p: Package, initial: dict, remote: str) -> str:
-    base = "/mnt/mu300-disk/addons"
-
-    def same(path: str, digest: str) -> str:
+def _apply_command(p: Package, initial: dict, remote: str, *, inline_heredoc: bool = False) -> str:
+    for digest in (p.pin.sha256, initial.get("store"), initial.get("manager"),
+                   initial.get("enabled"), initial.get("mount"), initial.get("root")):
         if not _valid_digest(digest):
             raise _ProbeRefused("before_apply", "无效的远程摘要")
-        # Check the reader's exit status as well as the digest, without a pipe.
-        return f'{{ sum=$(sha256sum {shlex.quote(path)}) || exit 41; }} && test "${{sum%% *}}" = {digest}'
-
-    # Keep checks and apply in one remote invocation. Map *all* nonzero store
-    # exits to 44, so a store error cannot masquerade as a failed guard.
-    args = shlex.join([initial["mount"], initial["root"], p.name, remote])
-    return " && ".join([
-        same(remote, p.pin.sha256), same(STORE, initial["store"]),
-        same(base + "/bin/f50pro-addon", initial["manager"]),
-        same(base + "/state/enabled.list", initial["enabled"]),
-        f"/usr/bin/python3 -I -B -c {shlex.quote(_BEFORE_APPLY)} {args}",
-        f"{{ /usr/bin/python3 -B {STORE} apply --pack {shlex.quote(p.name)} --file {shlex.quote(remote)} || exit 44; }}",
+    # Keep checks and apply in one short invocation. The guard must exit with
+    # _BEFORE_APPLY_OK (never 0) before the store runs; any nonzero store exit
+    # is mapped to 44 so a store failure cannot masquerade as a guard failure.
+    args = shlex.join([
+        initial["mount"], initial["root"], p.name, remote,
+        p.pin.sha256, initial["store"], initial["manager"], initial["enabled"],
     ])
+    guard = f"/usr/bin/python3 -I -B - {args}"
+    tail = (
+        f'rc=$?; if [ "$rc" -ne {_BEFORE_APPLY_OK} ]; then '
+        'case "$rc" in 1|41|42|43) exit "$rc";; *) exit 43;; esac; fi; '
+        f"/usr/bin/python3 -B {STORE} apply --pack {shlex.quote(p.name)} "
+        f"--file {shlex.quote(remote)} </dev/null || exit 44"
+    )
+    if inline_heredoc:
+        return f"{guard} <<'PY'\n{_BEFORE_APPLY}\nPY\n{tail}"
+    return f"{guard}; {tail}"
 
 
 def _transfer(ssh, p: Package, initial: dict) -> None:
-    rc, raw = _remote_command(ssh, "umask 077; mktemp -d /tmp/f50pro-addon.XXXXXXXXXX", "before_apply", 60)
+    rc, raw = _remote_command(ssh, "umask 077; mktemp -d /tmp/f50pro-addon.XXXXXXXXXX",
+                              "before_apply", _PREPARE_TIMEOUT)
     folder = raw.strip()
     if rc or not re.fullmatch(r"/tmp/f50pro-addon\.[A-Za-z0-9]{6,10}", folder):
         raise _ProbeRefused("before_apply", "无法建立扩展临时目录")
     remote = folder + "/pack.tar.gz"
     try:
-        cmd = _apply_command(p, initial, remote)
+        use_paramiko = _is_paramiko_ssh(ssh)
+        cmd = _apply_command(p, initial, remote, inline_heredoc=not use_paramiko)
         _upload_archive(ssh, p.archive, remote)
-        rc, output = _remote_command(ssh, cmd, "apply_unknown", timeout=240)
+        if use_paramiko:
+            rc, output = _run_paramiko(
+                ssh, cmd, _BEFORE_APPLY.encode("utf-8"),
+                "before_apply", timeout=_APPLY_TIMEOUT, post_stdin_phase="apply_unknown",
+            )
+        else:
+            rc, output = _remote_command(ssh, cmd, "apply_unknown", timeout=_APPLY_TIMEOUT)
         if rc in (1, 41):
             raise _ProbeRefused("before_apply", "上传后摘要或写入前检查未通过")
         if rc == 42:
@@ -1032,7 +1260,11 @@ def _transfer(ssh, p: Package, initial: dict) -> None:
             raise _ProbeRefused("apply_unknown", f"{p.name} 商店未确认仅导入新包")
     finally:
         with contextlib.suppress(Exception):
-            po.ssh_run(ssh, f"rm -f {remote} {folder}/.pack.tar.gz.tmp; rmdir {folder}", check=False)
+            cleanup_cmd = f"rm -f {remote} {folder}/.pack.tar.gz.tmp; rmdir {folder}"
+            if _is_paramiko_ssh(ssh):
+                _run_paramiko(ssh, cleanup_cmd, None, "before_apply", timeout=_CLEANUP_TIMEOUT)
+            else:
+                po.ssh_run(ssh, cleanup_cmd, check=False)
 
 
 def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_sha: str, slot: str) -> dict:
@@ -1050,7 +1282,7 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
             write_json(report_path, report)
             raise
 
-    def checked_items(snapshot: dict, *, readback: bool = False) -> list[Package]:
+    def checked_items(snapshot: dict, *, readback: bool = False, env_changed: bool = False) -> list[Package]:
         try:
             if readback:
                 _check_components(snapshot, initial)
@@ -1060,10 +1292,11 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
             refusal = _component_refusal(error, snapshot, packages, report, readback)
             write_json(report_path, report)
             raise refusal from None
-        # The caller has checked root, boot, enabled digest and mount identity.
-        # Compare individual flags too, before allowing absence to imply loss.
+        # Only allow absence to imply loss when root, boot, enabled digest,
+        # mount identity and individual active flags are all unchanged.
         # Component refusals never receive this set of prior confirmations.
         confirmed = set()
+        same_active = True
         if readback:
             items = snapshot.get("items")
             same_active = isinstance(items, dict) and all(
@@ -1071,18 +1304,22 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
                 and items[p.name].get("active") is (p.name in report["previously_active"])
                 for p in packages
             )
-            if same_active and _valid_digest(snapshot.get("mount")):
+            if not env_changed and same_active and _valid_digest(snapshot.get("mount")):
                 confirmed = set(report["already_present"]) | set(report["imported"])
         try:
             absent = _check_items(snapshot, packages, readback=readback, confirmed=confirmed)
-            if readback and not same_active:
-                raise RuntimeError("扩展启用状态在读回时有变，停止后续导入")
-            return absent
         except _PackageReviewRequired as error:
             _record_package_review(report, packages, error)
-            report["notice"] = str(error)
+            report.update(runtime_verified=False, notice=str(error))
             write_json(report_path, report)
             raise
+        except RuntimeError as error:
+            if readback:
+                raise _ProbeRefused("readback", str(error)) from None
+            raise
+        if readback and not same_active:
+            raise _ProbeRefused("readback", "扩展启用状态在读回时有变，停止后续导入")
+        return absent
 
     write_json(report_path, report)
     with record_probe_failure():
@@ -1102,10 +1339,13 @@ def install(ssh, packages: list[Package], report_path: Path, profile: str, plan_
         with record_probe_failure():
             _transfer(ssh, p, initial)
             current = _probe(ssh, packages, False)
-        if (any(not initial.get(k) or current.get(k) != initial[k] for k in ("root", "boot", "enabled"))
+            env_changed = (
+                any(not initial.get(k) or current.get(k) != initial[k] for k in ("root", "boot", "enabled"))
                 or current.get("mount") != initial.get("mount")
-                or checked_items(current, readback=True) != pending[i + 1:]):
-            raise RuntimeError(f"{p.name} 读回、启用状态或设备环境有变，停止后续导入")
+            )
+            absent = checked_items(current, readback=True, env_changed=env_changed)
+            if env_changed or absent != pending[i + 1:]:
+                raise _ProbeRefused("readback", f"{p.name} 读回、启用状态或设备环境有变，停止后续导入")
         report["imported"].append(p.name)
         report["pending"].pop(0)
         write_json(report_path, report)

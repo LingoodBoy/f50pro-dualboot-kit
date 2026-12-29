@@ -56,6 +56,7 @@
 
 ### 场景 A：卡在 OpenWrt 槽位 `<openwrt_slot>`，想切回原厂安卓槽位 `<android_slot>`
 - **两种方法都要求安卓启动分区完整。** 若有未完成的写入，保持连接，在原工作目录按原方案完成修复和读回校验后再切槽。状态不明时禁止长按或手动切槽。
+- 方法 1（仅在 OpenWrt 正常运行时使用）：OpenWrt 正常运行时长按机身实体键 5 秒，或 SSH 执行 `/opt/mu300/bin/mu300-next-boot android && reboot`。
 - 方法 2（推荐受控回退）：在同一个 `SPRD4` 会话内自动校验本机备份、GPT、设备身份、写前槽位状态与写后读回 SHA-256，校验通过才发送重启；务必将步骤 1 干跑输出的 `plan_sha256` 和 `rollback_sha256` 传入执行命令：
   ```powershell
   # 1. 先离线干跑核对本机指纹、plan_sha256 与 rollback_sha256：

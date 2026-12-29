@@ -168,33 +168,39 @@ build_hostapd_conf() {
         # Strip channel/width-tied oper fields and cross-band VHT/HE options when switching to 2.4 GHz
         # so 5 GHz capabilities never cause hostapd to reject 2.4 GHz AP startup on aicwf_sdio.
         if [ "$hwmode" = "a" ]; then
-            sed -e '/^start_disabled=/d' \
-                -e '/^acs_/d' \
-                -e '/^vht_oper_/d' \
-                -e '/^he_oper_/d' \
-                -e '/^op_class=/d' \
-                -e '/^basic_rates=/d' \
-                -e '/^supported_rates=/d' \
-                -e "s/^channel=.*/channel=$ch/" \
-                -e "s/^hw_mode=.*/hw_mode=a/" \
-                -e 's/^ht_capab=.*/ht_capab=[SHORT-GI-20]/' \
-                -e "s/^bssid=.*/bssid=$AP_MAC/" \
-                "$HOSTAPD_SRC" > "${out_file}.tmp" || return 1
+            (
+                umask 027
+                sed -e '/^start_disabled=/d' \
+                    -e '/^acs_/d' \
+                    -e '/^vht_oper_/d' \
+                    -e '/^he_oper_/d' \
+                    -e '/^op_class=/d' \
+                    -e '/^basic_rates=/d' \
+                    -e '/^supported_rates=/d' \
+                    -e "s/^channel=.*/channel=$ch/" \
+                    -e "s/^hw_mode=.*/hw_mode=a/" \
+                    -e 's/^ht_capab=.*/ht_capab=[SHORT-GI-20]/' \
+                    -e "s/^bssid=.*/bssid=$AP_MAC/" \
+                    "$HOSTAPD_SRC" > "${out_file}.tmp"
+            ) || return 1
         else
-            sed -e '/^start_disabled=/d' \
-                -e '/^acs_/d' \
-                -e '/^vht_oper_/d' \
-                -e '/^he_oper_/d' \
-                -e '/^op_class=/d' \
-                -e '/^ieee80211ac=/d' \
-                -e '/^vht_capab=/d' \
-                -e '/^ieee80211ax=/d' \
-                -e '/^he_/d' \
-                -e "s/^channel=.*/channel=$ch/" \
-                -e "s/^hw_mode=.*/hw_mode=g/" \
-                -e 's/^ht_capab=.*/ht_capab=[SHORT-GI-20]/' \
-                -e "s/^bssid=.*/bssid=$AP_MAC/" \
-                "$HOSTAPD_SRC" > "${out_file}.tmp" || return 1
+            (
+                umask 027
+                sed -e '/^start_disabled=/d' \
+                    -e '/^acs_/d' \
+                    -e '/^vht_oper_/d' \
+                    -e '/^he_oper_/d' \
+                    -e '/^op_class=/d' \
+                    -e '/^ieee80211ac=/d' \
+                    -e '/^vht_capab=/d' \
+                    -e '/^ieee80211ax=/d' \
+                    -e '/^he_/d' \
+                    -e "s/^channel=.*/channel=$ch/" \
+                    -e "s/^hw_mode=.*/hw_mode=g/" \
+                    -e 's/^ht_capab=.*/ht_capab=[SHORT-GI-20]/' \
+                    -e "s/^bssid=.*/bssid=$AP_MAC/" \
+                    "$HOSTAPD_SRC" > "${out_file}.tmp"
+            ) || return 1
         fi
         [ -s "${out_file}.tmp" ] || return 1
         chown root:network "${out_file}.tmp" 2>/dev/null || true
@@ -204,7 +210,9 @@ build_hostapd_conf() {
     fi
 
     # Conservative fallback generator directly from UCI (safe minimal HT20 config, never forces unverified HE/LDPC flags)
-    ucode -e '
+    (
+        umask 027
+        ucode -e '
 import * as uci from "uci";
 import * as fs from "fs";
 let c = uci.cursor();
@@ -251,7 +259,8 @@ if (enc != "none") {
     }
 }
 if (!fs.writefile(out, join("\n", lines) + "\n")) exit(1);
-' "$ch" "$hwmode" "$ap_sec" "$AP_MAC" "${out_file}.tmp" 2>/dev/null || return 1
+' "$ch" "$hwmode" "$ap_sec" "$AP_MAC" "${out_file}.tmp" 2>/dev/null
+    ) || return 1
     [ -s "${out_file}.tmp" ] || return 1
     chown root:network "${out_file}.tmp" 2>/dev/null || true
     chmod 640 "${out_file}.tmp" 2>/dev/null || true
@@ -312,9 +321,9 @@ start_ap_on_channel() {
     if [ -s "${HOSTAPD_OUT}.prev" ]; then
         had_prev=1
     elif [ -s "$HOSTAPD_OUT" ]; then
-        cp -f "$HOSTAPD_OUT" "${HOSTAPD_OUT}.prev" 2>/dev/null && had_prev=1
+        (umask 027; cp -f "$HOSTAPD_OUT" "${HOSTAPD_OUT}.prev" 2>/dev/null) && had_prev=1
     elif [ -s "$HOSTAPD_SRC" ]; then
-        cp -f "$HOSTAPD_SRC" "${HOSTAPD_OUT}.prev" 2>/dev/null && had_prev=1
+        (umask 027; cp -f "$HOSTAPD_SRC" "${HOSTAPD_OUT}.prev" 2>/dev/null) && had_prev=1
     fi
 
     if build_hostapd_conf "$ch" "$hwmode" "$ap_sec" "normal" "${HOSTAPD_OUT}.cand" && mv -f "${HOSTAPD_OUT}.cand" "$HOSTAPD_OUT" && _apply_hostapd_conf "$ch"; then
@@ -343,7 +352,7 @@ start_ap_on_channel() {
 }
 
 cmd_ensure_ap() {
-    acquire_lock || return 0
+    acquire_lock || return 2
 
     local ap_sec sta_sec sta_dev ch hwmode cur_ap cur_ch sta_ssid
     ap_sec="$(find_iface_by_mode ap)"
@@ -407,7 +416,7 @@ cmd_ensure_ap() {
 
 cmd_fallback_ap() {
     local reason="${1:-sta_timeout}"
-    acquire_lock || return 0
+    acquire_lock || return 2
 
     local ap_sec sta_sec sta_ssid sta_dev band ch hwmode
     ap_sec="$(find_iface_by_mode ap)"
@@ -424,9 +433,9 @@ cmd_fallback_ap() {
     # Snapshot last active AP config BEFORE generating candidate or tearing down hostapd.
     rm -f "${HOSTAPD_OUT}.prev" "${HOSTAPD_OUT}.cand"
     if [ -s "$HOSTAPD_OUT" ]; then
-        cp -f "$HOSTAPD_OUT" "${HOSTAPD_OUT}.prev" 2>/dev/null || true
+        (umask 027; cp -f "$HOSTAPD_OUT" "${HOSTAPD_OUT}.prev" 2>/dev/null) || true
     elif [ -s "$HOSTAPD_SRC" ]; then
-        cp -f "$HOSTAPD_SRC" "${HOSTAPD_OUT}.prev" 2>/dev/null || true
+        (umask 027; cp -f "$HOSTAPD_SRC" "${HOSTAPD_OUT}.prev" 2>/dev/null) || true
     fi
 
     # Pick concrete non-DFS channel & pre-validate candidate into separate file BEFORE tearing down active hostapd.

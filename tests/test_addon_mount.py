@@ -1,5 +1,6 @@
 """Run the exact OpenWrt mount probe on a synthetic, read-only Linux view."""
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -42,17 +43,53 @@ class View:
         self.no_access = set()
         self.store_paths = {MARKER: stat.S_IFREG, STORE + "/state/rootfs": stat.S_IFDIR, STATE_ROOT: stat.S_IFDIR}
         self.store_paths.update(dict.fromkeys(CHECKED, stat.S_IFREG))
+        self.file_bytes = dict.fromkeys(CHECKED, b"sample")
+        self.open_counts = {}
+        self.swap_after_open = None
         self.rid = RID
         self.intents = []
 
     def execute(self, source, args=()):
         view = self
         fds = {}
+        next_fd = [10]
+        view.open_counts = {}
 
-        def open_dir(path, flags):
-            assert flags == 3 and not fds
-            fds[4] = str(path)
-            return 4
+        def fake_open(path, flags):
+            key = str(path)
+            if flags == 3:
+                assert 4 not in fds
+                fds[4] = ("dir", key, None, b"", 0)
+                return 4
+            assert flags == 6, f"expected O_RDONLY|O_NOFOLLOW|O_NONBLOCK (6), got {flags}"
+            result = view.store_paths.get(key, FileNotFoundError())
+            if isinstance(result, OSError):
+                raise result
+            if result == stat.S_IFLNK:
+                raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+            view.open_counts[key] = view.open_counts.get(key, 0) + 1
+            data = view.file_bytes.get(key, b"")
+            if view.swap_after_open == key:
+                view.store_paths[key] = stat.S_IFLNK
+                view.file_bytes[key] = b"tampered-after-open"
+            fd = next_fd[0]
+            next_fd[0] += 1
+            fds[fd] = ("file", key, result, data, 0)
+            return fd
+
+        def fake_fstat(fd):
+            kind, _, mode, _, _ = fds[fd]
+            assert kind == "file"
+            return SimpleNamespace(st_mode=mode)
+
+        def fake_read(fd, size):
+            kind, key, mode, data, pos = fds[fd]
+            assert kind == "file"
+            if isinstance(data, OSError):
+                raise data
+            chunk = data[pos : pos + size]
+            fds[fd] = (kind, key, mode, data, pos + len(chunk))
+            return chunk
 
         class Path(PurePosixPath):
             def read_bytes(self):
@@ -65,7 +102,7 @@ class View:
                 if str(self) in view.missing:
                     raise OSError("sensitive detail")
                 if str(self) == "/proc/self/fdinfo/4":
-                    return "pos:\t0\n" + view.fdinfo[fds[4]] + "\n"
+                    return "pos:\t0\n" + view.fdinfo[fds[4][1]] + "\n"
                 assert str(self) == "/proc/self/mountinfo"
                 return "\n".join(view.rows) + "\n"
 
@@ -95,8 +132,8 @@ class View:
             return contextlib.nullcontext(iter(SimpleNamespace(name=n) for n in view.intents))
 
         fake_os = SimpleNamespace(
-            lstat=lstat, scandir=scandir,
-            open=open_dir, close=fds.pop, O_RDONLY=0, O_DIRECTORY=1, O_NOFOLLOW=2,
+            lstat=lstat, scandir=scandir, fstat=fake_fstat, read=fake_read,
+            open=fake_open, close=fds.pop, O_RDONLY=0, O_DIRECTORY=1, O_NOFOLLOW=2, O_NONBLOCK=4,
             major=lambda d: d[0], minor=lambda d: d[1], ST_RDONLY=1, W_OK=2, X_OK=1,
             path=SimpleNamespace(samefile=samefile, ismount=lambda p: False),
             access=lambda p, flags: str(p) not in view.no_access,
@@ -268,8 +305,9 @@ def test_incomplete_probe_output_is_not_package_evidence(monkeypatch):
 @pytest.mark.parametrize("fault", [stat.S_IFLNK, stat.S_IFDIR, stat.S_IFIFO, FileNotFoundError(), OSError("EIO"), PermissionError()])
 def test_before_apply_requires_regular_files(path, fault):
     view = View()
-    args = [view.execute(oa._MOUNT_PROBE)[2], hashlib.sha256(RID.encode()).hexdigest(), "task-scheduler", ARCHIVE]
-    assert view.execute(oa._BEFORE_APPLY, args)[0] == 0
+    digests = [hashlib.sha256(view.file_bytes[p]).hexdigest() for p in CHECKED]
+    args = [view.execute(oa._MOUNT_PROBE)[2], hashlib.sha256(RID.encode()).hexdigest(), "task-scheduler", ARCHIVE, *digests]
+    assert view.execute(oa._BEFORE_APPLY, args)[0] == oa._BEFORE_APPLY_OK
     view.store_paths[path] = fault
     assert view.execute(oa._BEFORE_APPLY, args)[0] == 43
 
@@ -280,7 +318,8 @@ def test_before_apply_requires_regular_files(path, fault):
 def test_transaction_guard_after_upload(fault):
     view = View()
     token = view.execute(oa._MOUNT_PROBE)[2]
-    args = [token, hashlib.sha256(RID.encode()).hexdigest(), "task-scheduler", ARCHIVE]
+    digests = [hashlib.sha256(view.file_bytes[p]).hexdigest() for p in CHECKED]
+    args = [token, hashlib.sha256(RID.encode()).hexdigest(), "task-scheduler", ARCHIVE, *digests]
     intents = STATE_ROOT + "/intents"
     if fault != "absent":
         view.store_paths[intents] = stat.S_IFDIR
@@ -302,16 +341,28 @@ def test_transaction_guard_after_upload(fault):
     if fault == "parent_link":
         view.store_paths[STORE + "/state/rootfs"] = stat.S_IFLNK
     rc, output, _ = view.execute(oa._BEFORE_APPLY, args)
-    assert rc == (0 if fault in ("clean", "absent") else 43)
+    assert rc == (oa._BEFORE_APPLY_OK if fault in ("clean", "absent") else 43)
     assert not output
 
 
 def test_changed_mount_after_upload_stops_before_apply(monkeypatch):
     view = View()
-    initial = dict(store="a"*64, manager="b"*64, enabled="c"*64, mount=view.execute(oa._MOUNT_PROBE)[2])
-    initial["root"] = hashlib.sha256(RID.encode()).hexdigest()
     name = "task-scheduler"
     pack = oa.Package(name, oa.CATALOG[name], b"sample", {}, 6)
+    view.file_bytes = {
+        ARCHIVE: b"pack-bytes",
+        oa.STORE: b"store-bytes",
+        STORE + "/bin/f50pro-addon": b"manager-bytes",
+        STORE + "/state/enabled.list": b"enabled-bytes",
+    }
+    pack = pack._replace(pin=pack.pin._replace(sha256=hashlib.sha256(view.file_bytes[ARCHIVE]).hexdigest()))
+    initial = dict(
+        store=hashlib.sha256(view.file_bytes[oa.STORE]).hexdigest(),
+        manager=hashlib.sha256(view.file_bytes[STORE + "/bin/f50pro-addon"]).hexdigest(),
+        enabled=hashlib.sha256(view.file_bytes[STORE + "/state/enabled.list"]).hexdigest(),
+        mount=view.execute(oa._MOUNT_PROBE)[2],
+    )
+    initial["root"] = hashlib.sha256(RID.encode()).hexdigest()
     calls = []
 
     def ssh_run(ssh, command, **kw):
@@ -320,13 +371,21 @@ def test_changed_mount_after_upload_stops_before_apply(monkeypatch):
             return 0, "/tmp/f50pro-addon.1234567890", ""
         if command.startswith("rm -f "):
             return 0, "", ""
-        args = shlex.split(command)
-        idx = args.index("-c")
-        source, guard_args = args[idx + 1], args[idx + 2:idx + 6]
-        assert args[idx + 6:idx + 12] == ["&&", "{", "/usr/bin/python3", "-B", oa.STORE, "apply"]
-        assert source == oa._BEFORE_APPLY and guard_args == [initial["mount"], initial["root"], name, ARCHIVE]
-        assert args[args.index("--file") + 1] == ARCHIVE
-        assert view.execute(source, guard_args)[0] == 0
+        head_line, rest = command.split(" <<'PY'\n", 1)
+        source, tail = rest.split("\nPY\n", 1)
+        guard_tokens = shlex.split(head_line)
+        assert guard_tokens[:4] == ["/usr/bin/python3", "-I", "-B", "-"]
+        guard_args = guard_tokens[4:]
+        assert f'-ne {oa._BEFORE_APPLY_OK}' in tail
+        tail_tokens = shlex.split(tail)
+        apply_idx = tail_tokens.index(oa.STORE)
+        assert tail_tokens[apply_idx - 2 : apply_idx + 2] == ["/usr/bin/python3", "-B", oa.STORE, "apply"]
+        assert source == oa._BEFORE_APPLY and guard_args == [
+            initial["mount"], initial["root"], name, ARCHIVE,
+            pack.pin.sha256, initial["store"], initial["manager"], initial["enabled"],
+        ]
+        assert tail_tokens[tail_tokens.index("--file") + 1] == ARCHIVE
+        assert view.execute(source, guard_args)[0] == oa._BEFORE_APPLY_OK
         for path, kind in (("state/pack-switch.json", stat.S_IFREG), ("packs/" + name, stat.S_IFDIR)):
             key = STORE + "/" + path
             for fault in (PermissionError(), OSError("I/O error"), NotADirectoryError(), stat.S_IFLNK):
@@ -346,3 +405,35 @@ def test_changed_mount_after_upload_stops_before_apply(monkeypatch):
     with pytest.raises(RuntimeError, match="挂载已变化"):
         oa._transfer(None, pack, initial)
     assert len(calls) == 3 and calls[-1].startswith("rm -f ")
+
+
+@pytest.mark.parametrize("target_index", [0, 1, 2, 3])
+def test_before_apply_single_open_rejects_fifo_symlink_dir_and_bad_digest(target_index):
+    assert hasattr(oa, "_BEFORE_APPLY_OK") and oa._BEFORE_APPLY_OK not in (0, 1, 41, 42, 43, 44)
+    assert "O_NONBLOCK" in oa._BEFORE_APPLY and "fstat" in oa._BEFORE_APPLY
+    view = View()
+    token = view.execute(oa._MOUNT_PROBE)[2]
+    root_hash = hashlib.sha256(RID.encode()).hexdigest()
+    contents = {p: f"content-{i}".encode() for i, p in enumerate(CHECKED)}
+    digests = [hashlib.sha256(contents[p]).hexdigest() for p in CHECKED]
+    view.file_bytes = dict(contents)
+    args = [token, root_hash, "task-scheduler", ARCHIVE, *digests]
+
+    assert view.execute(oa._BEFORE_APPLY, args)[0] == oa._BEFORE_APPLY_OK
+    assert view.open_counts == {p: 1 for p in CHECKED}
+
+    # Digest mismatch -> 41 (before_apply)
+    bad_args = list(args)
+    bad_args[4 + target_index] = "0" * 64
+    assert view.execute(oa._BEFORE_APPLY, bad_args)[0] == 41
+
+    # FIFO, symlink, directory -> 43 immediately via O_NOFOLLOW | O_NONBLOCK + fstat
+    for bad_mode in (stat.S_IFIFO, stat.S_IFLNK, stat.S_IFDIR):
+        view.store_paths[CHECKED[target_index]] = bad_mode
+        assert view.execute(oa._BEFORE_APPLY, args)[0] == 43
+    view.store_paths[CHECKED[target_index]] = stat.S_IFREG
+
+    # TOCTOU: swapping path after os.open cannot alter hash read from the already-opened fd
+    view.swap_after_open = CHECKED[target_index]
+    assert view.execute(oa._BEFORE_APPLY, args)[0] == oa._BEFORE_APPLY_OK
+    assert view.open_counts[CHECKED[target_index]] == 1

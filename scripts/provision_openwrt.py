@@ -27,6 +27,7 @@ from common import (
     ASSETS_DIR,
     DEFAULT_CACHE_DIR,
     DEFAULT_TOOLS_DIR,
+    MISC_BC_OFFSET,
     OPENWRT_BOOT_FLAG_STATE,
     PROFILES,
     REPO_ROOT,
@@ -41,6 +42,7 @@ from common import (
     is_link_or_reparse,
     opposite_slot,
     parse_boot_control,
+    preferred_slot,
     read_json,
     read_verified_asset_bytes,
     read_verified_json,
@@ -119,6 +121,18 @@ class _PinnedHostKeyPolicy:
         client._host_keys.add(hostname, key.get_name(), key)
 
 
+def _enable_ssh_keepalive(client: Any, *, transport: Any = None, interval: int = 15) -> None:
+    """Enable SSH transport keepalive so a dropped USB/Wi-Fi peer surfaces promptly."""
+    if transport is None:
+        get_tr = getattr(client, "get_transport", None)
+        if callable(get_tr):
+            transport = get_tr()
+    if transport is not None:
+        set_ka = getattr(transport, "set_keepalive", None)
+        if callable(set_ka):
+            set_ka(interval)
+
+
 def connect_ssh(
     host: str = "192.168.77.1",
     *,
@@ -162,6 +176,7 @@ def connect_ssh(
             setattr(client, "_f50pro_auth_password", pw)
             if pin_target is not None:
                 setattr(client, "_f50pro_host_key", pin_target[1] if isinstance(pin_target, tuple) else pin_target)
+            _enable_ssh_keepalive(client)
             return client
         except Exception as exc:
             last_exc = exc
@@ -197,6 +212,7 @@ def connect_ssh(
                                 "_f50pro_host_key",
                                 pin_target[1] if isinstance(pin_target, tuple) else pin_target,
                             )
+                        _enable_ssh_keepalive(client, transport=transport)
                         return client
                 except Exception as exc2:
                     last_exc = exc2
@@ -2004,7 +2020,9 @@ def _probe_remote_identity_and_usb_mode(ssh, *, require_linux_slot: bool = False
             res["android_slot"] = opposite_slot(resolved_linux)
     usb = _usb_status(usb_get_raw)
     res["usb_mode"] = usb.get("net_current", "unknown")
-    if not usb.get("net_policy_error") and usb.get("net_next") in ("ncm", "ecm", "rndis"):
+    if usb.get("net_policy_error"):
+        res["usb_net_policy_error"] = True
+    elif usb.get("net_next") in ("ncm", "ecm", "rndis"):
         res["usb_net_next"] = usb["net_next"]
     return res
 
@@ -2603,7 +2621,22 @@ def _matches_openwrt_rescue(plan: dict[str, Any] | None, slot: str, bcab: bytes)
     """Only accept the exact no-fallback block verified by this unit's slot rescue."""
     if not plan or plan.get("profile") != "3-dual-full" or not plan.get("out_dir") or not plan.get("backup_dir"):
         return False
-    if plan.get("openwrt_slot") != slot or bcab != build_slot_bcab_block(slot, trial=False):
+    if plan.get("openwrt_slot") != slot or len(bcab) != 32:
+        return False
+    try:
+        info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + bcab)
+    except ValueError:
+        return False
+    other = opposite_slot(slot)
+    active = info["slots"][slot]
+    inactive = info["slots"][other]
+    if (
+        info.get("suffix") != f"_{slot}"
+        or preferred_slot(info) != slot
+        or active["raw_byte"] != 0xFF
+        or active["verity_corrupted"]
+        or inactive["raw_byte"] != 0x0F
+    ):
         return False
     from rescue_tools import _load_verified_preview
 
@@ -2617,6 +2650,10 @@ def _matches_openwrt_rescue(plan: dict[str, Any] | None, slot: str, bcab: bytes)
                 or rec.get("bcab_sha256") != sha256_bytes(bcab)):
             return False
         preview = _load_verified_preview(run, rec["preview_sha256"])
+        if rec.get("backup_sha256sums_sha256") is not None:
+            rec_sums = rec.get("backup_sha256sums_sha256")
+            plan_sums = plan.get("backup_sha256sums_sha256")
+            return isinstance(rec_sums, str) and isinstance(plan_sums, str) and bool(rec_sums) and rec_sums == plan_sums
         unit = compute_unit_identity_digest(preview["unit_identity"])["unit_identity_sha256"]
         return bool(unit and unit == plan["device_identity"]["unit_identity_sha256"])
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -2932,10 +2969,13 @@ def provision_openwrt(
     plan_supplied = expected_plan is not None or plan_path is not None
     plan_obj: dict[str, Any] | None = expected_plan
     plan_sha256 = None
-    if plan_obj is None and plan_path is not None:
+    if plan_path is not None:
         # Bind the resume receipt to precisely the bytes verified in this run.
         plan_bytes = read_verified_asset_bytes(plan_path, allow_unauthenticated_external=True)
-        plan_obj = json.loads(plan_bytes.decode("utf-8"))
+        file_plan = json.loads(plan_bytes.decode("utf-8"))
+        if plan_obj is not None and file_plan != plan_obj:
+            raise ValueError("Flash plan content mismatch between plan_path and expected_plan")
+        plan_obj = file_plan
         plan_sha256 = sha256_bytes(plan_bytes)
     cand_hk_dirs = [
         cred_file.parent if cred_file is not None else None,
@@ -3302,10 +3342,17 @@ def provision_openwrt(
             }
             if session_host_key is not None:
                 trans_kw["pinned_host_key"] = session_host_key
+            prev_ssh = ssh
             ssh, transition_meta = _apply_usb_net_mode_transition(ssh, **trans_kw)
             session_host_key = _extract_ssh_host_key(ssh) or session_host_key
             # A verified USB transition may have deliberately rebooted the device.
             setup_boot_id = _boot_id(ssh) if session_host_key else ""
+            if (
+                ssh is not prev_ssh
+                or transition_meta.get("device_rebooted")
+                or transition_meta.get("expected_disconnect_observed")
+            ):
+                reconnected = False
             sftp = open_remote_fs(ssh)
 
         if usb_net_persist and not reboot_after:
@@ -3370,8 +3417,15 @@ def provision_openwrt(
         if reboot_after:
             # A mode already active at entry can itself be a one-boot override.
             # Renew only an explicit request when the next boot would undo it.
-            once = (not usb_plan["permanent"] and usb_net_mode not in ("auto", "preserve")
-                    and (usb_plan["switch_required"] or remote_pre.get("usb_net_next", usb_net_mode) != usb_net_mode))
+            once = (
+                not usb_plan["permanent"]
+                and usb_net_mode not in ("auto", "preserve")
+                and (
+                    usb_plan["switch_required"]
+                    or bool(remote_pre.get("usb_net_policy_error"))
+                    or remote_pre.get("usb_net_next", usb_net_mode) != usb_net_mode
+                )
+            )
             set_net = f"/usr/libexec/unisoc-modem/device-usb set-net {_shq(usb_plan['final_usb_net_mode'])} once 1 >/dev/null"
             old_boot_id = _save_and_reboot(ssh, before=(set_net,) if once else ())
     finally:

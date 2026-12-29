@@ -1,0 +1,7 @@
+# Shared pinned host runtime & test dependencies (used by bootstrap.sh, bootstrap.ps1, and ci-host-tests.yml).
+# Keep aligned with .github/workflows/build-windows-gui.yml.
+# Android Termux prebuilt system crypto packages (e.g. python-cryptography) are intentionally
+# not pinned here so `--system-site-packages` virtual environments reuse system wheels.
+paramiko==5.1.0
+pyserial==3.5
+pytest==9.2.0

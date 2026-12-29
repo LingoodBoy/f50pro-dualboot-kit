@@ -414,6 +414,7 @@ def test_v124_adb_binding_ssh_pinning_planless_guards_and_network_restore(tmp_pa
         "entries": [{"platform": "linux", "iface": "usb0", "nm_connection": "F50", "nm_state": {"ipv4.method": "auto"}}],
     })
     with (
+        patch("host_network._check_linux_f50_usb_disconnected", return_value={"query_ok": True, "connected_count": 0}),
         patch("host_network._snapshot_linux_iface", return_value={"platform": "linux", "iface": "usb0", "ip_addr_json": [{"addr_info": [{"local": "192.168.77.12"}]}]}),
         patch("host_network.shutil.which", return_value="/usr/bin/nmcli"),
         patch(
@@ -657,6 +658,7 @@ def test_v124_round2_ssh_pin_adb_serial_nextboot_e2e_and_net_restore(
         },
     )
     with (
+        patch("host_network._check_linux_f50_usb_disconnected", return_value={"query_ok": True, "connected_count": 0}),
         patch(
             "host_network._snapshot_linux_iface",
             side_effect=[
@@ -909,6 +911,7 @@ def test_v124_round3_ssh_pin_serial_slot_conflict_verify_and_net_restore(
         }],
     })
     with (
+        patch.object(hn, "_check_linux_f50_usb_disconnected", return_value={"query_ok": True, "connected_count": 0}),
         patch.object(
             hn,
             "_snapshot_linux_iface",

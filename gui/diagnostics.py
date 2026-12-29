@@ -1688,7 +1688,9 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
         "保持供电，保持 USB 连接，不要重启、换线或换接口。保存原工作目录和备份。",
         "在「故障修复与急救中心」只读核查中断记录和启动槽，导出脱敏诊断报告。确认安全启动目标后再操作。",
     ]
-    if isinstance(failure_report, dict):
+
+    # Tier 1: structured failure_report (including real half-written / uncertain / prewrite states).
+    if isinstance(failure_report, dict) and failure_report:
         incomplete = failure_report.get("boots_half_written") is True
         uncertain = "slot_switched" in failure_report and failure_report["slot_switched"] is None
         if not (incomplete or uncertain) and failure_report.get("safe_abort_reboot") is False:
@@ -1712,6 +1714,139 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
                 "fix_action": "open_fault_interrupted_lock",
                 "fix_label": "核查中断写入",
             }
+        if str(failure_report.get("status")).endswith("_WRITTEN_RESET_UNCONFIRMED"):
+            return {
+                "code": "WRITTEN_RESET_UNCONFIRMED",
+                "title": "重启指令未确认送达",
+                "cause": "请核对完整的读回结果及启动状态，设备可能仍停在刷机模式。",
+                "steps": keep_power,
+                "fix_action": "refresh_radar",
+                "fix_label": "刷新设备状态",
+            }
+        if failure_report.get("device_mutated") is False:
+            if failure_report.get("reset_sent") is True:
+                return {
+                    "code": "FLASH_PREWRITE_ABORT_REBOOTED",
+                    "title": "写前安全拦截（0 写入，设备已自动重启回原系统）",
+                    "cause": "写前安全校验未通过，未对设备闪存写入任何字节；工具已主动发送 FDL2 reset 让设备重启回原系统，通常无需拔插 USB 线。",
+                    "steps": [
+                        "等待约 15 秒待设备重启回到原系统，点击下方按钮刷新设备状态（无需拔插 USB 线）。",
+                        "展开下方失败详情或导出脱敏诊断报告排查写前拦截原因（如需要可点击「重新备份」后再重试）。",
+                    ],
+                    "fix_action": "refresh_radar",
+                    "fix_label": "刷新设备状态",
+                }
+            return {
+                "code": "FLASH_PREWRITE_STUCK_FDL2",
+                "title": "写前安全拦截，未确认重启",
+                "cause": "本次未写入设备，仍需确认下一启动槽和此前的写入状态。",
+                "steps": keep_power,
+                "fix_action": "export_diag",
+                "fix_label": "导出脱敏诊断报告",
+            }
+        return {
+            "code": "FLASH_SAFE_STOP",
+            "title": "刷写或读回校验中途暂停",
+            "cause": "写入或读回校验没有完成，需核实分区与启动状态。",
+            "steps": keep_power,
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+    if failure_report:
+        return {
+            "code": "FLASH_SAFE_STOP",
+            "title": "刷写或读回校验中途暂停",
+            "cause": "写入或读回校验没有完成，需核实分区与启动状态。",
+            "steps": keep_power,
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    # Tier 2: explicit ADDON_* error codes (combined ADDON_COMPONENTS_BLOCKED before single-sided codes).
+    for code, target in (
+        ("ADDON_COMPONENTS_BLOCKED", "扩展管理器和商店"),
+        ("ADDON_MANAGER_BLOCKED", "扩展管理器"),
+        ("ADDON_STORE_BLOCKED", "扩展商店"),
+    ):
+        if code in text:
+            return {
+                "code": code,
+                "title": target + "未通过摘要核对，扩展导入已停止",
+                "cause": "完整运行环境未确认。包内容匹配、历史备份相同或另选新包都不能解除此次拦截。",
+                "steps": [
+                    "查看 optional-addons.json 的 component_review，分别核对管理器和商店。若有 package_errors 或 floor_review，请一并核对。",
+                    "用 check-addon-components 离线比对已有证据。保留原文件和配置，交维护人员核实签名来源，不替换、不重刷。",
+                ],
+                "fix_action": "export_diag",
+                "fix_label": "导出脱敏诊断报告",
+            }
+
+    if "ADDON_VERSION_CONFLICT" in text:
+        return {
+            "code": "ADDON_VERSION_CONFLICT",
+            "title": "已存扩展与候选版本不同，已停止导入",
+            "cause": "刷机工具不会覆盖已有扩展。请查看 optional-addons.json 的 version_conflicts。",
+            "steps": [
+                "保留现状，只读核对 NFS 导出文件或 IPsec 插件链接归属。请勿启用、停用、升级或回退旧包。",
+                "若报告含 package_errors 或 floor_review，请一并核对包级错误、缺失下限和受影响的依赖。勿重装或重刷。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    if "ADDON_PROBE_FAILED" in text:
+        phases = {
+            "preflight": "最近一次预检失败，该次尚未开始导入。",
+            "before_apply": "本包在调用商店前停止。已确认的包仍须按原报告核对。",
+            "apply_unknown": "未取得可靠的商店回执，本包可能已写入。请勿重传。",
+            "readback": "商店调用后的读回失败，本包可能已写入。请勿重传。",
+        }
+        # A worker can return joined output. A truncated final marker must
+        # never inherit an earlier assurance that no write was attempted.
+        latest = text.rpartition("ADDON_PROBE_FAILED")[2]
+        cause = next(
+            (msg for phase, msg in phases.items() if latest.startswith(f" [{phase}]")),
+            "无法确认最后一次停止的阶段，本包可能已写入。请勿重传。",
+        )
+        return {
+            "code": "ADDON_PROBE_FAILED",
+            "title": "扩展导入已停止，需只读核对",
+            "cause": cause + "报告只保留此前已确认的结果，不能据此判断某个包未安装或已消失。",
+            "steps": [
+                "查看 optional-addons.json 的 failure_phase。只读核对挂载、商店目录、事务、启用回执和版本下限。",
+                "请保留原包、配置与事务，暂停重试或分批导入。不要重刷。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    if "ADDON_PACKAGE_ERROR" in text:
+        return {
+            "code": "ADDON_PACKAGE_ERROR",
+            "title": "扩展包核对未通过，已停止导入",
+            "cause": "请查看 optional-addons.json 的 package_errors，按包名核对本次错误。待核列表不能作为重试清单。",
+            "steps": [
+                "只读核对包清单、内容、启用回执和 version.json 中的版本下限。若有 floor_review，一并核对缺记录的包及受阻依赖。",
+                "保留原包和配置。勿另选批次、补写下限、重装、清事务或重刷。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    if "ADDON_FLOOR_MISSING" in text:
+        return {
+            "code": "ADDON_FLOOR_MISSING",
+            "title": "已存扩展缺少版本下限，导入未确认",
+            "cause": "历史安装或导入中断都可能留下完整的包。请查看日志中的包名和 build/optional-addons.json 的 floor_review。",
+            "steps": [
+                "只读核对包清单、启用回执与 version.json 的 addon_floors。保留原包和配置，勿重装、补写或清事务。",
+                "若有 new_batch_candidates，可单独选择这些新包，重新预览并确认摘要。不要为此重刷分区。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    # Tier 3: free-text guesses from worker log output.
 
     if "device model is unverified" in low:
         return {
@@ -1902,13 +2037,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "导出脱敏诊断报告",
         }
 
-    # A write record outranks guesses made from the log text below.
-    written = isinstance(failure_report, dict) and failure_report.get("device_mutated") is True
-    if (
-        "written_reset_unconfirmed" in low
-        or "brom reset was not confirmed sent" in low
-        or (isinstance(failure_report, dict) and str(failure_report.get("status")).endswith("_WRITTEN_RESET_UNCONFIRMED"))
-    ):
+    if "written_reset_unconfirmed" in low or "brom reset was not confirmed sent" in low:
         return {
             "code": "WRITTEN_RESET_UNCONFIRMED",
             "title": "重启指令未确认送达",
@@ -1963,7 +2092,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "去核对并验证原厂密码",
         }
 
-    if not written and usb_port_failed and any(token in low for token in (
+    if usb_port_failed and any(token in low for token in (
         "no reboot command was sent: stock webui model_name=mu3356", "未提供原厂后台密码", "未确认自动重启",
     )):
         return {
@@ -1997,7 +2126,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "一键扫描并修复 USB 网卡",
         }
 
-    if not written and re.search(r"(?:\b0x8b\b.*\bwrong mode\b|\bwrong mode\b.*\b0x8b\b|(?:fdl|bsl|spd_dump)[^\n]*\b0x8b\b|\bwrong mode\b)", low):
+    if re.search(r"(?:\b0x8b\b.*\bwrong mode\b|\bwrong mode\b.*\b0x8b\b|(?:fdl|bsl|spd_dump)[^\n]*\b0x8b\b|\bwrong mode\b)", low):
         return {
             "code": "FDL2_STUCK_0X8B",
             "title": "设备可能停留在 FDL2 状态（0x8b wrong mode）",
@@ -2011,7 +2140,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
         low.count(tok) for tok in ("connection failed", "libusb_error_no_device", "libusb_open_device failed")
     )
     brom_context = any(k in low for k in ("spd_dump", "sprd4", "boot_diag", "find port failed", "libusb"))
-    if usb_bounce_hits >= 2 and brom_context and not failure_report:
+    if usb_bounce_hits >= 2 and brom_context:
         return {
             "code": "USB_BOUNCE_BROM_RECOVERY",
             "title": "USB 反复断连（疯狂跳 USB）：BROM 自动抢握与恢复引导",
@@ -2030,7 +2159,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "一键安装/修复展锐驱动",
         }
 
-    if not written and any(k in low for k in ("waiting for boot_diag", "find port failed", "libusb_error_access", "libusb_error_not_found", "timed out waiting for sprd4")):
+    if any(k in low for k in ("waiting for boot_diag", "find port failed", "libusb_error_access", "libusb_error_not_found", "timed out waiting for sprd4")):
         return {
             "code": "BROM_HANDSHAKE_FAILED",
             "title": "未能抓到展锐刷机端口 (1782:4D00 / boot_diag 超时)",
@@ -2066,113 +2195,12 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "一键生成 ADB 密钥",
         }
 
-    if isinstance(failure_report, dict) and failure_report.get("device_mutated") is False:
-        if failure_report.get("reset_sent") is True:
-            return {
-                "code": "FLASH_PREWRITE_ABORT_REBOOTED",
-                "title": "写前安全拦截（0 写入，设备已自动重启回原系统）",
-                "cause": "写前安全校验未通过，未对设备闪存写入任何字节；工具已主动发送 FDL2 reset 让设备重启回原系统，通常无需拔插 USB 线。",
-                "steps": [
-                    "等待约 15 秒待设备重启回到原系统，点击下方按钮刷新设备状态（无需拔插 USB 线）。",
-                    "展开下方失败详情或导出脱敏诊断报告排查写前拦截原因（如需要可点击「重新备份」后再重试）。",
-                ],
-                "fix_action": "refresh_radar",
-                "fix_label": "刷新设备状态",
-            }
-        return {
-            "code": "FLASH_PREWRITE_STUCK_FDL2",
-            "title": "写前安全拦截，未确认重启",
-            "cause": "本次未写入设备，仍需确认下一启动槽和此前的写入状态。",
-            "steps": keep_power,
-            "fix_action": "export_diag",
-            "fix_label": "导出脱敏诊断报告",
-        }
-
-    if failure_report or "flash_failure_report.json" in low or "rollback_failure_report.json" in low or ("readback" in low and "mismatch" in low):
+    if "flash_failure_report.json" in low or "rollback_failure_report.json" in low or ("readback" in low and "mismatch" in low):
         return {
             "code": "FLASH_SAFE_STOP",
             "title": "刷写或读回校验中途暂停",
             "cause": "写入或读回校验没有完成，需核实分区与启动状态。",
             "steps": keep_power,
-            "fix_action": "export_diag",
-            "fix_label": "导出脱敏诊断报告",
-        }
-
-    for code, target in (("ADDON_MANAGER_BLOCKED", "扩展管理器"),
-                         ("ADDON_STORE_BLOCKED", "扩展商店"),
-                         ("ADDON_COMPONENTS_BLOCKED", "扩展管理器和商店")):
-        if code in text:
-            return {
-                "code": code,
-                "title": target + "未通过摘要核对，扩展导入已停止",
-                "cause": "完整运行环境未确认。包内容匹配、历史备份相同或另选新包都不能解除此次拦截。",
-                "steps": [
-                    "查看 optional-addons.json 的 component_review，分别核对管理器和商店。若有 package_errors 或 floor_review，请一并核对。",
-                    "用 check-addon-components 离线比对已有证据。保留原文件和配置，交维护人员核实签名来源，不替换、不重刷。",
-                ],
-                "fix_action": "export_diag",
-                "fix_label": "导出脱敏诊断报告",
-            }
-
-    if "ADDON_VERSION_CONFLICT" in text:
-        return {
-            "code": "ADDON_VERSION_CONFLICT",
-            "title": "已存扩展与候选版本不同，已停止导入",
-            "cause": "刷机工具不会覆盖已有扩展。请查看 optional-addons.json 的 version_conflicts。",
-            "steps": [
-                "保留现状，只读核对 NFS 导出文件或 IPsec 插件链接归属。请勿启用、停用、升级或回退旧包。",
-                "若报告含 package_errors 或 floor_review，请一并核对包级错误、缺失下限和受影响的依赖。勿重装或重刷。",
-            ],
-            "fix_action": "export_diag",
-            "fix_label": "导出脱敏诊断报告",
-        }
-
-    if "ADDON_PROBE_FAILED" in text:
-        phases = {
-            "preflight": "最近一次预检失败，该次尚未开始导入。",
-            "before_apply": "本包在调用商店前停止。已确认的包仍须按原报告核对。",
-            "apply_unknown": "未取得可靠的商店回执，本包可能已写入。请勿重传。",
-            "readback": "商店调用后的读回失败，本包可能已写入。请勿重传。",
-        }
-        # A worker can return joined output. A truncated final marker must
-        # never inherit an earlier assurance that no write was attempted.
-        latest = text.rpartition("ADDON_PROBE_FAILED")[2]
-        cause = next((msg for phase, msg in phases.items() if latest.startswith(f" [{phase}]")),
-                     "无法确认最后一次停止的阶段，本包可能已写入。请勿重传。")
-        return {
-            "code": "ADDON_PROBE_FAILED",
-            "title": "扩展导入已停止，需只读核对",
-            "cause": cause + "报告只保留此前已确认的结果，不能据此判断某个包未安装或已消失。",
-            "steps": [
-                "查看 optional-addons.json 的 failure_phase。只读核对挂载、商店目录、事务、启用回执和版本下限。",
-                "请保留原包、配置与事务，暂停重试或分批导入。不要重刷。",
-            ],
-            "fix_action": "export_diag",
-            "fix_label": "导出脱敏诊断报告",
-        }
-
-    if "ADDON_PACKAGE_ERROR" in text:
-        return {
-            "code": "ADDON_PACKAGE_ERROR",
-            "title": "扩展包核对未通过，已停止导入",
-            "cause": "请查看 optional-addons.json 的 package_errors，按包名核对本次错误。待核列表不能作为重试清单。",
-            "steps": [
-                "只读核对包清单、内容、启用回执和 version.json 中的版本下限。若有 floor_review，一并核对缺记录的包及受阻依赖。",
-                "保留原包和配置。勿另选批次、补写下限、重装、清事务或重刷。",
-            ],
-            "fix_action": "export_diag",
-            "fix_label": "导出脱敏诊断报告",
-        }
-
-    if "ADDON_FLOOR_MISSING" in text:
-        return {
-            "code": "ADDON_FLOOR_MISSING",
-            "title": "已存扩展缺少版本下限，导入未确认",
-            "cause": "历史安装或导入中断都可能留下完整的包。请查看日志中的包名和 build/optional-addons.json 的 floor_review。",
-            "steps": [
-                "只读核对包清单、启用回执与 version.json 的 addon_floors。保留原包和配置，勿重装、补写或清事务。",
-                "若有 new_batch_candidates，可单独选择这些新包，重新预览并确认摘要。不要为此重刷分区。",
-            ],
             "fix_action": "export_diag",
             "fix_label": "导出脱敏诊断报告",
         }
@@ -2219,8 +2247,13 @@ def secret_spellings(secrets: list[str] | None) -> list[str]:
 _PRIVATE_JSON_KEYS = frozenset(
     "password webui_password wifi_password root_password wifi_ssid sta_ssid ssid passwd pwd psk wifi_key "
     "密码 口令 passphrase secret token api_key authorization cookie imei meid iccid imsi sn serial pnp_id "
-    "pnpdeviceid instanceid key key1 key2 key3 key4".split()
+    "pnpdeviceid instanceid key key1 key2 key3 key4 "
+    "private_key private_hex privkey priv_key signing_key ssh_key "
+    "privatekey privatehex signingkey sshkey".split()
 )
+
+_CLI_SECRET_FLAGS = frozenset({"--webui-password", "--wifi-password", "--root-password", "--wifi-ssid"})
+_CLI_SERIAL_FLAGS = frozenset({"-s", "--adb-serial"})
 
 
 def _private_json_key(label: str) -> bool:
@@ -2228,25 +2261,110 @@ def _private_json_key(label: str) -> bool:
     if re.fullmatch(r"(?:wireless\.[^\s.=]+\.|option[ \t]+)(?:key[1-4]?|ssid)", key):
         return True
     return key in _PRIVATE_JSON_KEYS or key.endswith((
-        "password", "passwd", "pwd", "passphrase", "psk", "token", "secret", "密码", "口令", "wifikey", "apikey"
+        "password", "passwd", "pwd", "passphrase", "psk", "token", "secret", "密码", "口令",
+        "wifikey", "apikey", "private_key", "privatekey", "private_hex", "privatehex",
+        "privkey", "priv_key", "signing_key", "signingkey", "ssh_key", "sshkey",
     ))
 
 
+# PEM armor redaction runs on whole text BEFORE any line splitting or JSON parsing.
+_PEM_BEGIN_SRC = r"-----BEGIN[ \t]+(?:[A-Z0-9-]+[ \t]+)*PRIVATE[ \t]+KEY(?:[ \t]+BLOCK)?-----"
+_PEM_END_SRC = r"-----END[ \t]+(?:[A-Z0-9-]+[ \t]+)*PRIVATE[ \t]+KEY(?:[ \t]+BLOCK)?-----"
+_PEM_HEADER_LINE_SRC = r"(?:Proc-Type|DEK-Info|Comment|Version|Hash|Charset)[ \t]*:[^\r\n\"'\\]*"
+_PEM_B64_CHUNK_SRC = r"(?:(?=[A-Za-z0-9+/=]*[A-Z0-9+/=])[A-Za-z0-9+/]+={0,2}|[a-z]{12,})"
+_PEM_PARTIAL_END_SRC = r"-----END(?:[ \t]+(?:[A-Z0-9-]+[ \t]*)*)?-*"
+_PEM_LINE_CONTENT_SRC = rf"(?:{_PEM_HEADER_LINE_SRC}|{_PEM_PARTIAL_END_SRC}|{_PEM_B64_CHUNK_SRC})"
+_PEM_ESC_NL_SRC = r"(?:\\+r)?\\+n"
+_PEM_OPT_LOG_PREFIX_SRC = r"(?:[ \t]*(?:\[[^\]\r\n]{1,40}\][ \t]*)+)?"
+
+_PEM_COMPLETE_RE = re.compile(
+    rf"{_PEM_BEGIN_SRC}(?:(?!{_PEM_BEGIN_SRC})[^\"])*?{_PEM_END_SRC}",
+    re.IGNORECASE | re.DOTALL,
+)
+_PEM_TRUNCATED_ESCAPED_RE = re.compile(
+    rf"{_PEM_BEGIN_SRC}(?:[ \t]+{_PEM_B64_CHUNK_SRC})?"
+    rf"(?:(?:{_PEM_ESC_NL_SRC}[ \t]*)+{_PEM_LINE_CONTENT_SRC}[ \t]*(?={_PEM_ESC_NL_SRC}|\\+\"|\"|'|\r|\n|$))+",
+    re.IGNORECASE,
+)
+_PEM_TRUNCATED_MULTILINE_RE = re.compile(
+    rf"{_PEM_BEGIN_SRC}(?:[ \t]+{_PEM_B64_CHUNK_SRC})?"
+    rf"(?:(?:\r?\n[ \t]*){{1,3}}{_PEM_OPT_LOG_PREFIX_SRC}[ \t]*{_PEM_LINE_CONTENT_SRC}[ \t]*(?=\r?\n|$))*",
+    re.IGNORECASE,
+)
+
+
+def _redact_pem_keys(text: str) -> str:
+    """Replace multi-line, \\n-escaped, and truncated PEM armored keys with <PRIVATE_KEY_REDACTED>."""
+    if not text:
+        return text
+    upper = text.upper()
+    if "-----BEGIN" not in upper or "PRIVATE" not in upper or "KEY" not in upper:
+        return text
+    out = _PEM_COMPLETE_RE.sub("<PRIVATE_KEY_REDACTED>", text)
+    if "-----BEGIN" in out.upper():
+        out = _PEM_TRUNCATED_ESCAPED_RE.sub("<PRIVATE_KEY_REDACTED>", out)
+        out = _PEM_TRUNCATED_MULTILINE_RE.sub("<PRIVATE_KEY_REDACTED>", out)
+    return out
+
+
+_ADB_LINE_PREFIX_SRC = (
+    r"[ \t]*"
+    r"(?:"
+    r"\[[^\]\r\n]{1,64}\][ \t]*"
+    r"|\d{4}[-/]\d{2}[-/]\d{2}(?:[T ][ \t]*\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?(?:[ \t]*[-|:][ \t]+|[ \t]+)"
+    r"|\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:[ \t]*[-|:][ \t]+|[ \t]+)"
+    r"|(?i:TRACE|DEBUG|INFO|OK|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL|ADB|WORKER)(?:[ \t]*[-|:][ \t]+|[ \t]+)"
+    r"){0,6}"
+)
+_ADB_LIST_LINE_RE = re.compile(
+    rf"(?m)^({_ADB_LINE_PREFIX_SRC})"
+    r"(?!(?:no device|device offline|device unauthorized)[ \t]*\r?$)[A-Za-z0-9._:-]+"
+    r"(?=[ \t]+(?:no permissions\b|(?:device|offline|unauthorized|authorizing|recovery|bootloader|sideload|rescue)"
+    r"(?:[ \t]+(?:usb|product|model|device|transport_id):|[ \t]*\r?$)))"
+)
+_ANDROIDBOOT_SERIAL_RE = re.compile(
+    r"\b((?:androidboot|ro\.boot|ro)\.serialno[^\S\r\n]*[:=][^\S\r\n]*)"
+    r"(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\"|(?!<)[^\s,;\"'&)\]}]+)",
+    re.IGNORECASE,
+)
+_SERIAL_ASSIGN_RE = re.compile(
+    r"(?<![A-Za-z0-9.])((?:adb[_-]?)?serial(?:[_-]?(?:no|number))?[^\S\r\n]*=[^\S\r\n]*)"
+    r"(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\"|(?!<)(?!none\b|null\b|true\b|false\b)[^\s,;\"'&)\]}]+)",
+    re.IGNORECASE,
+)
+_ADB_QUOTED_DEVICE_RE = re.compile(
+    r"\b(device[^\S\r\n]+)(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\")",
+    re.IGNORECASE,
+)
+_ADB_UNQUOTED_DEVICE_RE = re.compile(
+    r"\b((?:adb\s*:\s*)?device[^\S\r\n]+)(?!<)"
+    r"(?!not[ \t]+found\b|offline\b|unauthorized\b|disconnected\b|is\b|was\b|model\b)"
+    r"[A-Za-z0-9._:-]+(?=[^\S\r\n]+(?:not[ \t]+found|offline|unauthorized)\b)",
+    re.IGNORECASE,
+)
+_ADB_S_FLAG_RE = re.compile(r"(?<!\S)(-s[^\S\r\n]+)(?![<-])\S+")
+_ADB_S_LIST_RE = re.compile(r"(['\"]-s['\"],\s*)(['\"])(?!<)[^'\"\r\n]+\2")
+_ADB_SERIAL_FLAG_RE = re.compile(
+    r"(--adb-serial[^\S\r\n]+)(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\"|(?!<)\S+)",
+    re.IGNORECASE,
+)
+# Match up to the last '@' inside the same URL authority (never crossing /, whitespace, ?, #, quotes, <, >, or \).
+_URL_CREDS_RE = re.compile(
+    r"((?:https?|socks[45]h?|socks|ftp|ssh)://)(?!<USER>:<REDACTED>@)[^/\s?#\"'<>\\]+@",
+    re.IGNORECASE,
+)
+
+
 def _scrub_adb_serials(text: str) -> str:
-    """ADB stderr names the device. Timeouts may quote the entire command as a list."""
-    # Copied tables can lose their tabs. Preserve common standalone errors
-    # without assuming that a serial must contain a digit.
-    text = re.sub(
-        r"(?m)^([ \t]*(?:\[[^\]\r\n]{1,64}\][ \t]*){0,4})"
-        r"(?!(?:no device|device offline|device unauthorized)[ \t]*\r?$)[A-Za-z0-9._:-]+"
-        r"(?=[ \t]+(?:no permissions\b|(?:device|offline|unauthorized|authorizing|recovery|bootloader|sideload|rescue)"
-        r"(?:[ \t]+(?:usb|product|model|device|transport_id):|[ \t]*\r?$)))",
-        r"\1<SERIAL>",
-        text,
-    )
-    text = re.sub(r"\b(device[^\S\r\n]+)(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\")", r"\1'<SERIAL>'", text, flags=re.I)
-    text = re.sub(r"(?<!\S)(-s[^\S\r\n]+)(?![<-])\S+", r"\1<SERIAL>", text)
-    return re.sub(r"(['\"]-s['\"],\s*)(['\"])(?!<)[^'\"\r\n]+\2", r"\1\2<SERIAL>\2", text)
+    """Scrub ADB device list rows (bracketed or unbracketed prefixes), kernel/cmdline serials, and adb errors."""
+    text = _ADB_LIST_LINE_RE.sub(r"\1<SERIAL>", text)
+    text = _ANDROIDBOOT_SERIAL_RE.sub(r"\1<SERIAL>", text)
+    text = _SERIAL_ASSIGN_RE.sub(r"\1<SERIAL>", text)
+    text = _ADB_QUOTED_DEVICE_RE.sub(r"\1'<SERIAL>'", text)
+    text = _ADB_UNQUOTED_DEVICE_RE.sub(r"\1<SERIAL>", text)
+    text = _ADB_S_FLAG_RE.sub(r"\1<SERIAL>", text)
+    text = _ADB_S_LIST_RE.sub(r"\1\2<SERIAL>\2", text)
+    return _ADB_SERIAL_FLAG_RE.sub(r"\1<SERIAL>", text)
 
 
 # Unquoted passwords may contain spaces and punctuation. In a JSON report
@@ -2255,7 +2373,8 @@ _CREDENTIAL_RE = re.compile(
     # The quote closes a field label in this validation message. Any trailing value must still be masked.
     r"(?!(?<=“)(?:密码|口令|SSID)[:：]”也?不能为空[。！!]?(?=[\r\n]|$))"
     r"((?<![A-Za-z0-9])(?:(?:wifi|webui|root|admin)[_-]?)?"
-    r"(?:password|passwd|pwd|passphrase|psk|wifi[_-]?key|ssid|secret|token|api[_-]?key|密码|口令)[\"'”]?"
+    r"(?:password|passwd|pwd|passphrase|psk|wifi[_-]?key|ssid|secret|token|api[_-]?key|"
+    r"private[_-]?key|private[_-]?hex|priv[_-]?key|privkey|signing[_-]?key|ssh[_-]?key|密码|口令)[\"'”]?"
     r"[^\S\r\n]*[:：=][^\S\r\n]*|--(?:webui|wifi|root)-password[^\S\r\n]+"
     # Free-form Chinese feedback, excluding questions like "密码是否正确".
     r"|(?:密码|口令)(?:[^\S\r\n]*(?:是(?!否)|为)[^\S\r\n]*|[^\S\r\n]+)(?=\S)"
@@ -2294,7 +2413,7 @@ def _scrub_credential_line(text: str) -> str:
 
 
 def _redact_json_fields(text: str, depth: int = 0) -> str:
-    """Mask whole JSON values, including escaped fields in a worker's nested error string."""
+    """Fallback masker for malformed/truncated JSON fragments and escaped fields inside error strings."""
     if '"' not in text:
         return text
     if depth >= 4:
@@ -2312,7 +2431,9 @@ def _redact_json_fields(text: str, depth: int = 0) -> str:
         if not match[2]:
             # Escapes can hide the label itself, including in JSON carried
             # inside a worker error. Re-encode only strings that changed.
-            clean = _redact_json_fields(label, depth + 1) if '"' in label else label
+            clean = _redact_pem_keys(label)
+            if '"' in clean:
+                clean = _redact_json_fields(clean, depth + 1)
             clean = _scrub_adb_serials(_scrub_credential_line(clean))
             if clean != label:
                 parts.extend((text[pos:match.start()], json.dumps(clean, ensure_ascii=False)))
@@ -2321,7 +2442,7 @@ def _redact_json_fields(text: str, depth: int = 0) -> str:
         if not _private_json_key(label):
             continue
         try:
-            _, end = decoder.raw_decode(text, match.end())
+            val, end = decoder.raw_decode(text, match.end())
             if end < len(text) and text[end] not in " \t\r\n,}]":
                 raise ValueError("truncated JSON value")
         except (ValueError, RecursionError):
@@ -2329,21 +2450,30 @@ def _redact_json_fields(text: str, depth: int = 0) -> str:
             end = text.find("\n", match.end())
             if end < 0:
                 end = len(text)
-        parts.extend((text[pos:match.end()], '"<REDACTED>"'))
+            replacement = '"<REDACTED>"'
+        else:
+            replacement = '"<PRIVATE_KEY_REDACTED>"' if val == "<PRIVATE_KEY_REDACTED>" else '"<REDACTED>"'
+        parts.extend((text[pos:match.end()], replacement))
         pos = end
     return "".join(parts) + text[pos:]
 
 
-def sanitize_diagnostic_text(
-    raw: str,
+def _scrub_plain_core(
+    text: str,
     *,
-    secrets: list[str] | None = None,
+    secret_forms: list[str],
     extra_redact_paths: list[str | Path] | None = None,
+    pre_plain_hook: Callable[[str], str] | None = None,
+    post_plain_hook: Callable[[str], str] | None = None,
 ) -> str:
-    """Scrub passwords, tokens, SSIDs, JSON-escaped USB serials, MACs, any IMEI/ICCID/IMSI, and local paths."""
-    out = _redact_json_fields(raw or "")
-    for sec in secret_spellings(secrets):
+    """Core plain-text redaction stage shared by both diagnostic and public report sanitizers."""
+    out = _redact_pem_keys(text)
+    out = _redact_json_fields(out)
+    for sec in secret_forms:
         out = out.replace(sec, "<REDACTED>")
+    out = _URL_CREDS_RE.sub(r"\1<USER>:<REDACTED>@", out)
+    if pre_plain_hook is not None:
+        out = pre_plain_hook(out)
     for p in extra_redact_paths or []:
         ps = str(p or "").strip()
         if ps and len(ps) >= 3:
@@ -2362,7 +2492,9 @@ def sanitize_diagnostic_text(
     out = re.sub(
         # Not \b: in wifi_password there is none in front of "password".
         # An already masked JSON string may continue with an escaped newline.
-        r"(?<![A-Za-z0-9])((?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|sta_ssid|ssid|imei|meid|iccid|imsi)'?[^\S\r\n]*[:：=][^\S\r\n]*(?![”\s]))"
+        r"(?<![A-Za-z0-9])((?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|"
+        r"private_key|private_hex|privkey|priv_key|signing_key|ssh_key|sta_ssid|ssid|imei|meid|iccid|imsi)'?"
+        r"[^\S\r\n]*[:：=][^\S\r\n]*(?![”\s]))"
         r"(?!<REDACTED>\\[rn])(?:\"[^\"]*\"|'[^']*'|[^\s,;&'\"]+)",
         r"\1<REDACTED>",
         out,
@@ -2370,7 +2502,7 @@ def sanitize_diagnostic_text(
     )
     out = re.sub(r"\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)\S+", r"\1<REDACTED>", out, flags=re.I)
     out = re.sub(r"\b(Cookie\s*:\s*)[^\r\n]+", r"\1<REDACTED>", out, flags=re.I)
-    out = re.sub(r"((?:https?|socks[45]h?)://)[^/\s@]+@", r"\1<USER>:<REDACTED>@", out, flags=re.I)
+    out = _URL_CREDS_RE.sub(r"\1<USER>:<REDACTED>@", out)
     out = re.sub(r"\b(?:ssr?|trojan|vmess|vless|hysteria2?|tuic)://[^\s\"'<>]+", "<REDACTED>", out, flags=re.I)
 
     out = _scrub_adb_serials(out)
@@ -2384,14 +2516,19 @@ def sanitize_diagnostic_text(
     out = re.sub(r"(?i)enx[0-9a-f]{12}", "enx***", out)
     # MAC addresses
     out = re.sub(r"(?<![A-Za-z0-9_])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![A-Za-z0-9_])", "<MAC_REDACTED>", out)
+
     def _private_path(match: re.Match[str]) -> str:
         leaf = re.split(r"[\\/]+", match.group(0))[-1]
         partition = re.match(r"(?:[a-z][a-z0-9_]{1,30}_[ab]|misc|super|splloader|fulldumpdb)(?=\s|$)", leaf)
         return "<LOCAL_PATH_REDACTED>" + ("/" + partition.group() if partition else "")
 
     # A quote within a name (O'Neil) is part of the path, including in an OSError's repr.
-    out = re.sub(r"""(?:\\\\[^\\/"'\r\n]+\\|[a-zA-Z]:[\\/]+Users[\\/]+|/(?:home|Users)/)(?:[^"'\r\n,;<>|:]|'(?=[\w.\\/-]))+""",
-                 _private_path, out, flags=re.I)
+    out = re.sub(
+        r"""(?:\\\\[^\\/"'\r\n]+\\|[a-zA-Z]:[\\/]+Users[\\/]+|/(?:home|Users)/)(?:[^"'\r\n,;<>|:]|'(?=[\w.\\/-]))+""",
+        _private_path,
+        out,
+        flags=re.I,
+    )
     # User paths & arbitrary non-Windows private drive paths (both `\` and `\\` and `/`)
     out = re.sub(r"([A-Za-z]:(?:\\{1,2}|/)+Users(?:\\{1,2}|/)+)[^/\\\s\"']+", r"\1<USER>", out, flags=re.I)
     out = re.sub(r"(/(?:Users|home)/)[^/\s\"']+", r"\1<USER>", out)
@@ -2408,7 +2545,166 @@ def sanitize_diagnostic_text(
     # Cloud / GitHub tokens
     out = re.sub(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{10,}\b", "<TOKEN_REDACTED>", out)
     out = re.sub(r"\b(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{20,})\b", "<TOKEN_REDACTED>", out)
+    if post_plain_hook is not None:
+        out = post_plain_hook(out)
     return out
+
+
+def _redact_text_pipeline(
+    raw: str,
+    *,
+    secrets: list[str] | None = None,
+    extra_redact_paths: list[str | Path] | None = None,
+    pre_plain_hook: Callable[[str], str] | None = None,
+    post_plain_hook: Callable[[str], str] | None = None,
+    extra_json_prefix_block: Callable[[str], bool] | None = None,
+) -> str:
+    """Single shared redaction pipeline for both local diagnostic logs and public issue reports.
+
+    Fixed stage order:
+      1. PEM armored keys BEFORE any line splitting or JSON parsing.
+      2. Recursive JSON key / numeric IMEI / nested JSON / log-prefixed JSON line cleaning.
+      3. Plain-text credential, URL password, serial/ADB, path, SIM/IMEI, and token scrubbing.
+    """
+    secret_forms = secret_spellings(secrets)
+    decoder = json.JSONDecoder()
+
+    def scrub_plain(value: str) -> str:
+        return _scrub_plain_core(
+            value,
+            secret_forms=secret_forms,
+            extra_redact_paths=extra_redact_paths,
+            pre_plain_hook=pre_plain_hook,
+            post_plain_hook=post_plain_hook,
+        )
+
+    def prefix_blocks_json(prefix: str) -> bool:
+        if not prefix:
+            return False
+        probe = prefix + " X"
+        if _CREDENTIAL_RE.search(probe):
+            return True
+        return bool(extra_json_prefix_block is not None and extra_json_prefix_block(probe))
+
+    def clean_json_obj(value: Any, depth: int) -> Any:
+        if depth >= 16:
+            return "<REDACTED>"
+        if isinstance(value, dict):
+            out_dict: dict[str, Any] = {}
+            for k, v in value.items():
+                sk = scrub_plain(str(k))
+                if _private_json_key(str(k)):
+                    out_dict[sk] = "<PRIVATE_KEY_REDACTED>" if v == "<PRIVATE_KEY_REDACTED>" else "<REDACTED>"
+                else:
+                    out_dict[sk] = clean_json_obj(v, depth + 1)
+            return out_dict
+        if isinstance(value, list):
+            out_list: list[Any] = []
+            mask_next: str | None = None
+            for item in value:
+                if mask_next is not None and isinstance(item, str):
+                    out_list.append(mask_next)
+                    mask_next = None
+                    continue
+                mask_next = None
+                out_list.append(clean_json_obj(item, depth + 1))
+                if isinstance(item, str):
+                    low_flag = item.strip().casefold()
+                    if low_flag in _CLI_SERIAL_FLAGS:
+                        mask_next = "<SERIAL>"
+                    elif low_flag in _CLI_SECRET_FLAGS:
+                        mask_next = "<REDACTED>"
+            return out_list
+        if type(value) in (int, float):
+            raw_num = str(value)
+            masked = scrub_plain(raw_num)
+            return value if masked == raw_num else masked
+        if isinstance(value, str):
+            return clean_text(value, depth + 1)
+        return value
+
+    def clean_single_line(line: str, depth: int) -> str:
+        if "{" not in line and "[" not in line:
+            return scrub_plain(line)
+        parts: list[str] = []
+        pos = 0
+        search_pos = 0
+        n = len(line)
+        found_json = False
+        while search_pos < n:
+            next_brace = line.find("{", search_pos)
+            next_bracket = line.find("[", search_pos)
+            if next_brace < 0 and next_bracket < 0:
+                break
+            if next_brace < 0:
+                idx = next_bracket
+            elif next_bracket < 0:
+                idx = next_brace
+            else:
+                idx = min(next_brace, next_bracket)
+            if idx > 0 and not line[idx - 1].isspace():
+                search_pos = idx + 1
+                continue
+            prefix = line[pos:idx]
+            if prefix_blocks_json(prefix):
+                search_pos = idx + 1
+                continue
+            try:
+                obj, end = decoder.raw_decode(line, idx)
+            except (ValueError, RecursionError):
+                search_pos = idx + 1
+                continue
+            if not isinstance(obj, (dict, list)) or (end < n and not line[end].isspace() and line[end] not in ",;."):
+                search_pos = idx + 1
+                continue
+            found_json = True
+            if prefix:
+                parts.append(scrub_plain(prefix))
+            parts.append(json.dumps(clean_json_obj(obj, depth + 1), ensure_ascii=False))
+            pos = end
+            search_pos = end
+        if not found_json:
+            return scrub_plain(line)
+        if pos < n:
+            parts.append(scrub_plain(line[pos:]))
+        return "".join(parts)
+
+    def clean_text(text: str, depth: int = 0) -> str:
+        if depth >= 16:
+            return "<REDACTED>"
+        # Stage 1: PEM keys before any line split or JSON parse.
+        text = _redact_pem_keys(text)
+        # Stage 2a: whole-string valid JSON (including multi-line pretty JSON).
+        if text.lstrip().startswith(("{", "[")):
+            try:
+                parsed = json.loads(text)
+            except RecursionError:
+                return "<REDACTED>"
+            except ValueError:
+                pass
+            else:
+                return json.dumps(clean_json_obj(parsed, depth + 1), ensure_ascii=False)
+        # Stage 2b: split remaining lines (preserving exact line endings) and clean each line.
+        if "\n" in text or "\r" in text:
+            chunks = re.split(r"(\r?\n|\r)", text)
+            return "".join(
+                chunk if idx % 2 == 1 else clean_text(chunk, depth + 1)
+                for idx, chunk in enumerate(chunks)
+            )
+        # Stage 2c + Stage 3: single line (with optional embedded/log-prefixed JSON).
+        return clean_single_line(text, depth)
+
+    return clean_text(str(raw or ""), 0)
+
+
+def sanitize_diagnostic_text(
+    raw: str,
+    *,
+    secrets: list[str] | None = None,
+    extra_redact_paths: list[str | Path] | None = None,
+) -> str:
+    """Scrub PEM keys, passwords, tokens, SSIDs, JSON secrets/IMEIs, serials, MACs, and local paths."""
+    return _redact_text_pipeline(raw or "", secrets=secrets, extra_redact_paths=extra_redact_paths)
 
 
 _TYPED_EVENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
