@@ -532,6 +532,7 @@ def test_the_window_offers_to_continue_after_the_partitions_are_written(
     def hook(app: Any) -> None:
         monkeypatch.setattr(messagebox, "askyesnocancel", lambda *_a, **_k: answer)
         app.profile_var.set(PROFILE_3)
+        app.android_usb_var.set(True)
         app._approved_plan = {
             "android_usb_mode": "rndis,adb",
             "profile": PROFILE_3, "session_dir": str(Path(app.session_dir_var.get())), "openclash": bool(app.openclash_var.get()),

@@ -53,6 +53,20 @@ def test_gui_usb_mode_preview_and_execute_must_match(monkeypatch, tmp_path):
         def mode():
             return app._snapshot_config(strict=False)["android_usb_mode"]
 
+        assert app.profile_var.get() == "3-dual-full"
+        assert not app.android_usb_var.get()
+        assert mode() == "charging,adb"
+        assert fa._android_usb_args(app._snapshot_config(strict=False)) == ["--usb-mode", "charging,adb"]
+        app.profile_var.set("1-android-ufi")
+        assert mode() == "rndis,serial_smd,diag,adb"
+        app.profile_var.set("3-dual-full")
+        assert mode() == "charging,adb"
+        app.android_usb_check.invoke()
+        assert mode() == "rndis,adb"
+        assert "电脑可能使用 SIM 流量" in app.android_usb_hint.cget("text")
+        app.profile_var.set("2-dual-stock-openwrt")
+        assert mode() is None
+        app.profile_var.set("3-dual-full")
         assert mode() == "rndis,adb"
         actions = []
         monkeypatch.setattr(app, "_action_android_usb", actions.append)
@@ -74,6 +88,7 @@ def test_gui_usb_mode_preview_and_execute_must_match(monkeypatch, tmp_path):
         assert fa._android_usb_args(app._snapshot_config(strict=False)) == []
         app.profile_var.set("1-android-ufi")
         assert not app.android_usb_check.instate(["disabled"])
+        assert mode() == "rndis,serial_smd,diag,adb"
         app.android_usb_var.set(True)
         assert mode() == "rndis,serial_smd,diag,adb"
         app.android_usb_check.invoke()

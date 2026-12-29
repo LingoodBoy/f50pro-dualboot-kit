@@ -11,7 +11,7 @@
 | **槽位 `_a` (Android 15)** | Rooted (`Magisk 28103`) + **UFI-TOOLS** + `ttyd :1146` + RSA ADB 授权 | **100% 原厂只读不改**（官方 OTA / 官方系统状态完整保留） | Rooted (`Magisk 28103`) + **UFI-TOOLS** + `ttyd :1146` + 可选 RNDIS 网卡 |
 | **槽位 `_b` (OpenWrt 25.12.6)** | 未写入 / 保持出厂状态 | 完整写入 (`Linux 6.12.94`, `2 GiB`, 6 核心内置模块, 容量界面, LED 修复, `rndis+acm`, 可选 OpenClash) | 完整写入 (`Linux 6.12.94`, `2 GiB`, 6 核心内置模块, 容量界面, LED 修复, `rndis+acm`, 可选 OpenClash) |
 | **系统切换方式** | 仅 Android | `OpenWrt -> Android`: 长按机身按键 5 秒或 LuCI/命令行 `mu300-next-boot android`；进入原厂 Android 后可通过 BROM `wof` 或重刷激活 `_b` | **免拆机纯物理双向切换**: 任意系统下长按按键 **5 秒** 无缝往返 `OpenWrt <-> Android` |
-| **Android USB 模式默认** | `rndis,serial_smd,diag,adb`（可经 `--usb-mode` 调整） | 原厂默认 | 图形版默认 `rndis,adb`，可关闭。命令行默认 `charging,adb`，可用 `--usb-mode rndis,adb` 开启。已刷设备见[网卡设置](beginner-guide.md) |
+| **Android USB 模式默认** | `rndis,serial_smd,diag,adb`（可经 `--usb-mode` 调整） | 原厂默认 | 图形版和命令行默认 `charging,adb`。手动勾选网卡或指定 `--usb-mode rndis,adb` 后，电脑可能使用 SIM 流量。已刷设备见[网卡设置](beginner-guide.md) |
 | **安全性与容错** | 纯 BROM 读取校验 | 槽位 `_a` 物理零触碰，`_b` 首次 3 次试跑失败自动回退原厂 Android | 先用 BROM 写入并跑通 OpenWrt `_b`，再在 OpenWrt 中校验写入 `_a`；`_a` 首次内置 480 秒未完成配对自动回滚至 `_b` 兜底机制 |
 
 ---

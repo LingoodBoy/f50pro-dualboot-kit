@@ -1176,9 +1176,11 @@ _GUI_DISABLED_ADDONS: dict[str, str] = {
 }
 
 
-def _android_usb_mode(profile: str, enabled: bool) -> str | None:
+def _android_usb_mode(profile: str, enabled: bool | None = None) -> str | None:
     if profile == "2-dual-stock-openwrt":
         return None
+    if enabled is None:
+        enabled = profile == "1-android-ufi"
     if not enabled:
         return "charging,adb"
     return "rndis,serial_smd,diag,adb" if profile == "1-android-ufi" else "rndis,adb"
@@ -1956,8 +1958,12 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self.custom_mirror_var = tk.StringVar(value="")
             self.auto_check_updates_var = tk.BooleanVar(value=bool(prefs.get("auto_check_updates", True)))
             self.profile_var = tk.StringVar(value="3-dual-full")
-            self.android_usb_var = tk.BooleanVar(value=True)
-            self.android_usb_var.trace_add("write", lambda *_: self._invalidate_approved_plan())
+            # Keep the user's choice separate for each profile. Profile 1 defaults to RNDIS.
+            self._usb_by_profile = {
+                pid: tk.BooleanVar(value=_android_usb_mode(pid) not in (None, "charging,adb"))
+                for pid, _, _ in PROFILES_UI
+            }
+            self.android_usb_var = self._usb_by_profile[self.profile_var.get()]
             self.openclash_var = tk.BooleanVar(value=True)
             self.addon_dir_var = tk.StringVar(value="")
             self.addon_vars = {name: tk.BooleanVar(value=False) for ids in _OPTIONAL_ADDONS.values() for name in ids}
@@ -2437,15 +2443,22 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 text="开启安卓 USB 网卡（RNDIS）",
             )
             self.android_usb_check.pack(anchor="w", pady=(4, 0))
-            usb_hint = ttk.Label(c1.inner, style="Muted.TLabel")
-            usb_hint.pack(anchor="w")
+            self.android_usb_hint = ttk.Label(c1.inner, style="Muted.TLabel")
+            self.android_usb_hint.pack(anchor="w")
 
             def refresh_usb_option(*_args: object) -> None:
-                stock = self.profile_var.get() == "2-dual-stock-openwrt"
+                profile = self.profile_var.get()
+                stock = profile == "2-dual-stock-openwrt"
+                self.android_usb_var = self._usb_by_profile[profile]
+                self.android_usb_check.configure(variable=self.android_usb_var)
                 self.android_usb_check.state(["disabled"] if stock else ["!disabled"])
-                usb_hint.configure(text="方案 2 保留原厂安卓的 USB 设置。" if stock else
-                                   "开启后电脑可能使用蜂窝流量。关闭仅保留充电和 ADB。「④ 故障修复」中已保存的选择优先。")
+                note = "电脑可能使用 SIM 流量。" if self.android_usb_var.get() else "仅保留充电和 ADB。"
+                self.android_usb_hint.configure(text="方案 2 保留原厂安卓的 USB 设置。" if stock else
+                                                note + "「④ 故障修复」中已保存的选择优先。")
 
+            for option in self._usb_by_profile.values():
+                option.trace_add("write", lambda *_: self._invalidate_approved_plan())
+                option.trace_add("write", refresh_usb_option)
             self.profile_var.trace_add("write", refresh_usb_option)
             refresh_usb_option()
             ttk.Checkbutton(
@@ -4544,7 +4557,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if usb != bld.get("android_usb_mode"):
                     raise RuntimeError("安卓 USB 模式与计划不一致，请按已有计划选择网卡开关后重新预览。")
                 slot_note = _format_slot_preview_note(prof, android_slot, openwrt_slot, fl)
-                usb_note = "保留原厂设置" if not usb else ("开启（RNDIS，电脑可能使用蜂窝流量）" if "rndis" in usb else "关闭（仅充电和 ADB）")
+                usb_note = "保留原厂设置" if not usb else ("开启（RNDIS，电脑可能使用 SIM 流量）" if "rndis" in usb else "关闭（仅充电和 ADB）")
                 slot_note += f"\n• 安卓 USB 网卡默认值　{usb_note}"
                 slot_note += _format_super_slot_note(ins.get("super_slots"), android_slot)
                 board_note = str(bld.get("board_id") or "离线阶段未读取（OpenWrt 连机后实时核验：实机已验证 B28=6 / B15=1；B16 (部分已知 board_id=1) 及其他变体请以连机核验为准）")

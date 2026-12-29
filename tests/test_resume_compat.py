@@ -413,6 +413,7 @@ def test_window_gets_explicit_consent_for_supplement_only(monkeypatch, tmp_path,
         monkeypatch.setattr(messagebox, "askyesnocancel", lambda *a, **kw: pytest.fail("offered BROM reflash"))
         monkeypatch.setattr(messagebox, "askyesno", lambda title, msg, **kw: prompts.append(msg) or approve)
         app.profile_var.set(PROFILE_3)
+        app.android_usb_var.set(True)
         app._approved_plan = {
             "android_usb_mode": "rndis,adb",
             "profile": PROFILE_3, "session_dir": str(Path(app.session_dir_var.get())), "openclash": bool(app.openclash_var.get()),
