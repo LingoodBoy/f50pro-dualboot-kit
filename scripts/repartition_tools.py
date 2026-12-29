@@ -976,6 +976,8 @@ CONFIRM_TEXT = "清空安卓数据"
 WARNING = "安卓将恢复出厂，应用和数据全部清空。本工具的备份不包含这些数据，请先另行备份。"
 NEXT_STEP = "未发送重启。保持下载模式和 USB 连接，保留原工作目录与备份，重新预览并确认同一计划后续跑。"
 READ_WINDOW = 128 * MIB
+USERDATA_HEAD = 4 * MIB
+ERASE_EDGE = 64 * MIB
 ALLOWED_TAIL = frozenset((*SHIFTED_VOLATILE_PARTITIONS, "fulldumpdb",
                           *(f"{base}_{slot}" for base in SHIFTED_VBMETA_BASES for slot in ("a", "b")),
                           *(f"{base}_{slot}" for base in ("avbmeta_rs", "common_rs1", "common_rs2", "common_rs3")
@@ -1295,29 +1297,28 @@ def prepare(backup: Path, out_dir: Path, plan: dict) -> Path:
     return dst
 
 
-def _digest_live(sess: Any, name: str, length: int, run: Path, *, zero_head: int = 0) -> str:
-    """Stream the whole partition. No Android data enters the backup or a report."""
+def _digest_live(sess: Any, name: str, length: int, run: Path, *, edge_bytes: int = 0) -> str:
+    """Hash the requested bytes in order. Overlapping edge windows cover the range once."""
     if length <= 0:
         raise ValueError("无效的分区长度")
+    spans = ((0, length),)
+    if 0 < 2 * edge_bytes < length:
+        spans = ((0, edge_bytes), (length - edge_bytes, length))
     digest = hashlib.sha256()
     temp = run / (".range-" + secrets.token_hex(12))
-    for offset in range(0, length, READ_WINDOW):
-        size = min(READ_WINDOW, length - offset)
-        try:
-            sess.read_part_to_file(name, size, temp, offset=offset)
-            if is_link_or_reparse(temp) or temp.stat().st_size != size:
-                raise RuntimeError(f"Incomplete readback of {name} at {offset}")
-            with temp.open("rb") as f:
-                at = offset
-                while data := f.read(COPY_CHUNK_BYTES):
-                    if at < zero_head:
-                        n = min(zero_head - at, len(data))
-                        data = bytes(n) + data[n:]
-                    digest.update(data)
-                    at += len(data)
-                    pulse_heartbeat()
-        finally:
-            temp.unlink(missing_ok=True)
+    for start, end in spans:
+        for offset in range(start, end, READ_WINDOW):
+            size = min(READ_WINDOW, end - offset)
+            try:
+                sess.read_part_to_file(name, size, temp, offset=offset)
+                if is_link_or_reparse(temp) or temp.stat().st_size != size:
+                    raise RuntimeError(f"Incomplete readback of {name} at {offset}")
+                with temp.open("rb") as f:
+                    while data := f.read(COPY_CHUNK_BYTES):
+                        digest.update(data)
+                        pulse_heartbeat()
+            finally:
+                temp.unlink(missing_ok=True)
     return digest.hexdigest()
 
 
@@ -1387,24 +1388,15 @@ def _write_tail(sess: Any, name: str, path: Path, expected: str, length: int) ->
         _send(sess, ["w", name, str(path)], f"Write Part Done: {name},")
 
 
-def _reset_userdata(sess: Any, run: Path, size: int, checkpoint: Callable[..., None], expected: str | None) -> str:
+def _reset_userdata(sess: Any, run: Path) -> None:
     # Never issue 'e userdata': this FDL rewrites misc and persist as a side effect.
-    # Wipe metadata plus the filesystem header, as in the proven layout. Hash
-    # the whole expected range (zero header + unchanged tail), then read it all back.
-    count = min(4 * MIB, size)
-    if not expected:
-        expected = _digest_live(sess, "userdata", size, run, zero_head=count)
-    elif _digest_live(sess, "userdata", size, run, zero_head=count) != expected:
-        raise RuntimeError("中断后 userdata 预期保留区发生变化，停止写入")
-    checkpoint("userdata", expected_userdata=expected)
     header = run / (".userdata-" + secrets.token_hex(12))
     try:
         with header.open("xb") as f:
-            f.write(bytes(count))
+            f.write(bytes(USERDATA_HEAD))
         _send(sess, ["w", "userdata", str(header)], "Write Part Done: userdata,")
     finally:
         header.unlink(missing_ok=True)
-    return expected
 
 
 def execute_repartition(sess: Any, backup: Path, out_dir: Path, args: Any, flash_plan: dict, *,
@@ -1501,28 +1493,50 @@ def _apply_partition_plan(sess: Any, backup: Path, out_dir: Path, plan: dict, ar
             _seq_cmd(sess, ["skip_confirm", "1"], timeout=30)
         checkpoint("table_verified")
     lengths = dict(target)
-    lengths["userdata"] = plan["new_userdata_mib"] * MIB
+    lengths["userdata"] = USERDATA_HEAD
     order = list(lengths)[list(lengths).index("super"):]
+    scope = {"userdata": "仅核对头部 4 MiB 全零"}
+    if lengths["fulldumpdb"] > 2 * ERASE_EDGE:
+        scope["fulldumpdb"] = "抹除后仅核对首尾各 64 MiB 全零，SHA-256 按首尾顺序拼接计算"
     for name in order:
-        if handed_off and name == "fulldumpdb":
-            continue
         length = lengths[name]
-        expected = state.get("expected_userdata") if name == "userdata" else new_sums[name]
-        if name in state["verified"]:
-            if not expected or state["verified"][name] != expected or _digest_live(sess, name, length, run) != expected:
-                raise RuntimeError(f"续跑前已核验分区发生变化 {name}")
-            continue
-        if handed_off:
-            raise RuntimeError("分区核验记录缺失，禁止切槽")
-        checkpoint("write_" + name)
+        edge = ERASE_EDGE if name == "fulldumpdb" else 0
+        verified = name in state["verified"]
         if name == "userdata":
-            expected = _reset_userdata(sess, run, length, checkpoint, expected)
+            expected = sha256_bytes(bytes(USERDATA_HEAD))
+            if verified and state.get("expected_userdata") != expected:
+                raise RuntimeError("userdata 头部校验记录不符")
+        elif name == "fulldumpdb":
+            # Ordinary flashing verifies the entire rootfs image after writing it.
+            zero = hashlib.sha256()
+            _write_zeros(zero.update, min(length, 2 * edge))
+            expected = zero.hexdigest()
         else:
-            _write_tail(sess, name, post / name, expected, length)
-        if _digest_live(sess, name, length, run) != expected:
-            raise RuntimeError(f"完整读回 SHA-256 不符 {name}")
-        state["verified"][name] = expected
-        checkpoint("verified_" + name)
+            expected = new_sums[name]
+
+        if verified:
+            if not expected or state["verified"][name] != expected:
+                raise RuntimeError(f"续跑前已核验分区记录不符 {name}")
+            if handed_off and name == "fulldumpdb":
+                continue
+        else:
+            if handed_off:
+                raise RuntimeError("分区核验记录缺失，禁止切槽")
+            if name == "userdata":
+                checkpoint("write_userdata", expected_userdata=expected)
+                checkpoint("userdata")
+                _reset_userdata(sess, run)
+            else:
+                checkpoint("write_" + name)
+                # Keep the full prepared-image hash for the pre-write check.
+                _write_tail(sess, name, post / name, new_sums[name], length)
+        if _digest_live(sess, name, length, run, edge_bytes=edge) != expected:
+            if verified:
+                raise RuntimeError(f"续跑前已核验分区发生变化 {name}")
+            raise RuntimeError(f"{name} {scope.get(name, '完整读回')} SHA-256 不符")
+        if not verified:
+            state["verified"][name] = expected
+            checkpoint("verified_" + name)
 
     if not handed_off and _snapshot_prefix(sess, plan, run) != state["prefix"]:
         raise RuntimeError("受保护分区读回不一致，禁止切槽")
@@ -1532,7 +1546,7 @@ def _apply_partition_plan(sess: Any, backup: Path, out_dir: Path, plan: dict, ar
     if set(state["verified"]) != set(order):
         raise RuntimeError("移动分区未全部通过读回校验")
     result = dict(schema=REPORT_SCHEMA, status="REPARTITION_VERIFIED", device_mutated=True,
-                  plan_sha256=plan["plan_sha256"], readback_sha256=state["verified"],
+                  plan_sha256=plan["plan_sha256"], readback_sha256=state["verified"], readback_scope=scope,
                   post_repartition_backup_dir=str(post), prefix_unchanged=True)
     write_json(run / "repartition_report.json", result)
     checkpoint("flashing")

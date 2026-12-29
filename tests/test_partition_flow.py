@@ -6,7 +6,7 @@ import pytest
 import flash_images as fi
 import kit
 import repartition_tools as rp
-from test_repartition_tools import FakeFDL2, _measured, _scale, make_backup
+from test_repartition_tools import FakeFDL2, _check_userdata_io, _measured, _scale, make_backup
 
 
 class AtProvision(Exception):
@@ -85,12 +85,51 @@ def test_preview_then_separately_confirm_and_handoff(tmp_path, synthetic_env, mo
         with pytest.raises(AtProvision):
             kit.run_auto(args)
         assert dev.repartition_calls == 1 and dev.closed == ([False, True] if interrupt else [True])
+        _check_userdata_io(dev.commands, written=True)
+        # Normal flashing still reads the complete rootfs payload after writing it.
+        rootfs_size, = [size for op, part, size in dev.writes if part == "fulldumpdb" and op == "w"]
+        write = next(i for i, c in enumerate(dev.commands) if c[:2] == ["w", "fulldumpdb"])
+        assert ["read_part", "fulldumpdb", str(rootfs_size)] in dev.commands[write + 1:]
         assert any(w[1] == "misc" for w in dev.writes)
         assert not rp.pending(work / "build")
         commands = list(dev.commands)
         with pytest.raises(AtProvision):
             kit.run_auto(parser.parse_args([*ordinary, "--resume"]))
         assert dev.commands == commands
+
+
+@pytest.mark.parametrize("name", ["userdata", "super", "vbmeta_system_b", "reserve1"])
+def test_bad_repartition_readback_blocks_flash_and_reboot(tmp_path, synthetic_env, monkeypatch, name):
+    work = tmp_path / "s"
+    backup = make_backup(work / "backup", synthetic_env)
+    _measured(backup, 126)
+    dev = FakeFDL2(backup, tmp_path / "dev", total_mib=126)
+    _fake_transport(monkeypatch, dev)
+    parser = kit.build_parser()
+    options = _options(synthetic_env, work)
+    send = dev._exec
+
+    def corrupt(words):
+        send(words)
+        if words[0] in ("w", "e") and words[1] == name:
+            last = (4 * rp.MIB if name == "userdata" else dev.cap(name)) - 1
+            dev._write(name, last, bytes([dev._read(name, last, 1)[0] ^ 1]))
+
+    with _scale():
+        report = kit.run_offline_plan(parser.parse_args(["plan", *options]))
+        args = parser.parse_args([*_execute(options, report), "--accept-android-reset",
+                                  "--confirm-android-reset", rp.CONFIRM_TEXT,
+                                  "--expected-repartition-plan-sha256", report["repartition"]["plan_sha256"]])
+        monkeypatch.setattr(dev, "_exec", corrupt)
+        with pytest.raises(Exception, match=name):
+            kit.run_auto(args)
+        state = rp.pending(work / "build")
+        assert name not in state["verified"] and state["phase"] != "flashing"
+        assert dev.closed == [False] and not any(c[0] == "wof" for c in dev.commands)
+        assert not any(w[1] == "misc" for w in dev.writes)
+        if name == "userdata":
+            _check_userdata_io(dev.commands, written=True)
+            assert "userdata" not in dev.erased
 
 
 def test_keep_larger_layout_profile_two_no_partition_commands(tmp_path, synthetic_env, monkeypatch):

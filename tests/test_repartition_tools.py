@@ -391,8 +391,8 @@ def _scale():
                           FACTORY_SUPER_MIB=16, MIN_USERDATA_DEFAULT_MIB=8, READ_WINDOW=3*MIB)
 
 
-def _intent(bdir, out, size="8"):
-    _measured(bdir, 126)
+def _intent(bdir, out, size="8", *, total_mib=126):
+    _measured(bdir, total_mib)
     plan = rp.plan_repartition(bdir, out, size=size)
     post = rp.prepare(bdir, out, plan)
     facts = inspect_backup_dir(post)
@@ -402,6 +402,73 @@ def _intent(bdir, out, size="8"):
     flash = dict(backup_dir=str(post), device_identity=facts["device_identity"], android_slot=facts["android_slot"],
                  profile=rp.PROFILE, backup_sha256sums_sha256=rp.sha256_file(post / "SHA256SUMS.txt"))
     return args, flash
+
+
+def test_erased_fulldumpdb_checks_both_edges_on_write_and_resume(tmp_path, synthetic_env, monkeypatch):
+    backup = make_backup(tmp_path / "original", synthetic_env)
+    out = tmp_path / "out"
+    dev = FakeFDL2(backup, tmp_path / "dev", total_mib=300)
+    original_read = dev._read
+    save = rp.write_json
+    bad_byte = 160*MIB - 1
+
+    def read(part, off, size):
+        data = original_read(part, off, size)
+        if part == "fulldumpdb" and off <= bad_byte < off + size:
+            at = bad_byte - off
+            return data[:at] + b"\x01" + data[at+1:]
+        return data
+
+    def pause(path, state):
+        save(path, state)
+        if state.get("phase") == "verified_fulldumpdb":
+            raise InterruptedError("verified_fulldumpdb")
+
+    def edges(start):
+        return [(int(c[3]), int(c[2])) for c in dev.commands[start:] if c[:2] == ["read_part", "fulldumpdb"]]
+
+    # Use real 64 MiB windows with a 32 MiB gap on the scaled device.
+    windows = [(0, 64*MIB), (96*MIB, 64*MIB)]
+    with _scale(), patch.multiple(rp, GIB_MIB=20, READ_WINDOW=128*MIB):
+        args, flash = _intent(backup, out, total_mib=dev.total_mib)
+        monkeypatch.setattr(dev, "_read", read)
+        with pytest.raises(RuntimeError, match="fulldumpdb"):
+            rp.execute_repartition(dev, backup, out, args, flash)
+        assert "fulldumpdb" not in rp.pending(out)["verified"]
+        assert edges(0) == windows
+
+        bad_byte = 80*MIB  # the middle must not be read
+        start = len(dev.commands)
+        with monkeypatch.context() as cut:
+            cut.setattr(rp, "write_json", pause)
+            with pytest.raises(InterruptedError, match="verified_fulldumpdb"):
+                rp.execute_repartition(dev, backup, out, args, flash)
+        assert edges(start) == windows
+        bad_byte = 0
+        with pytest.raises(RuntimeError, match="fulldumpdb"):
+            rp.execute_repartition(dev, backup, out, args, flash)
+        assert not dev.closed and not any(c[0] == "wof" for c in dev.commands)
+
+        bad_byte = -1
+        start = len(dev.commands)
+        result = rp.execute_repartition(dev, backup, out, args, flash)
+        assert edges(start) == windows and dev.erased.count("fulldumpdb") == 2
+        assert "首尾各 64 MiB" in result["readback_scope"]["fulldumpdb"]
+        assert result["readback_sha256"]["fulldumpdb"] == sha256_bytes(bytes(128*MIB))
+
+
+def _check_userdata_io(commands, *, written):
+    # Include both inline reads and file transfers, in order, across every window.
+    ops = [c for c in commands if len(c) > 1 and c[1] == "userdata"]
+    if written:
+        assert ops[0][0] == "w"
+        ops = ops[1:]
+    end = 0
+    for op in ops:
+        assert op[0] == "read_part"
+        assert (int(op[3]) if len(op) > 3 else 0) == end
+        end += int(op[2])
+    assert end == 4 * MIB
 
 
 def _run(bdir: Path, out: Path, fake: FakeFDL2, *, openwrt_mib=8192) -> dict[str, Any]:
@@ -630,9 +697,12 @@ def test_execute_repartition_factory_ota_and_dual_boot(tmp_path, synthetic_env, 
     assert dict(fake.rows)["super"] == 24 and dict(fake.rows)["fulldumpdb"] == 8
     assert not any(cmd[0] == "wof" for cmd in fake.commands)
     assert "userdata" not in fake.erased and ("w", "userdata", 4*MIB) in fake.writes
+    _check_userdata_io(fake.commands, written=True)
+    assert "头部 4 MiB" in res["readback_scope"]["userdata"]
     assert set(res["readback_sha256"]) == set(tail)
     for name in tail:
-        assert res["readback_sha256"][name] == sha256_bytes(fake._read(name, 0, fake.cap(name)))
+        length = 4*MIB if name == "userdata" else fake.cap(name)
+        assert res["readback_sha256"][name] == sha256_bytes(fake._read(name, 0, length))
     post = Path(res["post_repartition_backup_dir"])
     assert verify_backup_dir(post, require_existing_manifest=True)["checks_passed"]
     assert (post / "fulldumpdb").stat().st_size == 8*MIB

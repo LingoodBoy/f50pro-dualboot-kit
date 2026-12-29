@@ -9,7 +9,7 @@ import pytest
 
 import brom_backup as bb
 import repartition_tools as rp
-from test_repartition_tools import CAP_32G_MIB, CAP_64G_MIB, FakeFDL2, _real_f50_rows, make_backup
+from test_repartition_tools import CAP_32G_MIB, CAP_64G_MIB, FakeFDL2, _check_userdata_io, _real_f50_rows, make_backup
 
 
 @pytest.mark.parametrize("capacity", [CAP_32G_MIB, CAP_64G_MIB])
@@ -128,6 +128,56 @@ def test_confirmation_identity_capacity_and_resume_refusals(tmp_path, synthetic_
         with pytest.raises((ValueError, RuntimeError)):
             rp.execute_repartition(dev, backup, out, args, flash)
         assert dev.repartition_calls == 0 and not dev.writes and not dev.erased and not dev.closed
+
+
+@pytest.mark.parametrize("phase", ["write_userdata", "verified_userdata"])
+def test_userdata_resume_verifies_only_zero_header(tmp_path, synthetic_env, monkeypatch, phase):
+    from test_repartition_tools import MIB, _intent, _scale
+
+    backup = make_backup(tmp_path / "original", synthetic_env)
+    out = tmp_path / "build"
+    dev = FakeFDL2(backup, tmp_path / "dev", total_mib=126)
+    save = rp.write_json
+
+    def interrupt(path, state):
+        save(path, state)
+        if state.get("phase") == phase:
+            raise InterruptedError(phase)
+
+    with _scale():
+        args, flash = _intent(backup, out)
+        with monkeypatch.context() as cut:
+            cut.setattr(rp, "write_json", interrupt)
+            with pytest.raises(InterruptedError, match=phase):
+                rp.execute_repartition(dev, backup, out, args, flash)
+        verified = phase == "verified_userdata"
+        state = rp.pending(out)
+        assert state["phase"] == phase
+        assert ("userdata" in state["verified"]) == verified
+        if verified:
+            _check_userdata_io(dev.commands, written=True)
+            assert state["expected_userdata"] == state["verified"]["userdata"] == hashlib.sha256(bytes(4*MIB)).hexdigest()
+            # The checkpoint must still detect a changed header, without rewriting it.
+            dev.parts["userdata"][-1] = 1
+            start = len(dev.commands)
+            with pytest.raises(RuntimeError, match="userdata"):
+                rp.execute_repartition(dev, backup, out, args, flash)
+            _check_userdata_io(dev.commands[start:], written=False)
+            dev.parts["userdata"][-1] = 0
+        else:
+            assert not any(c[1:2] == ["userdata"] for c in dev.commands)
+        assert not dev.closed and not any(c[0] == "wof" for c in dev.commands)
+        # Bytes past the reset header are irrelevant and must never be read.
+        dev._write("userdata", 4*MIB, b"tail")
+        start = len(dev.commands)
+        result = rp.execute_repartition(dev, backup, out, args, flash)
+        _check_userdata_io(dev.commands[start:], written=not verified)
+        assert result["status"] == "REPARTITION_VERIFIED" and dev.repartition_calls == 1
+        assert rp.pending(out)["expected_userdata"] == result["readback_sha256"]["userdata"] == hashlib.sha256(bytes(4*MIB)).hexdigest()
+        assert len([w for w in dev.writes if w[1] == "userdata"]) == 1
+        assert "userdata" not in dev.erased
+        rp.finish(out, args.expected_plan_sha256)
+        assert not rp.pending(out)
 
 
 def test_resume_every_write_including_response_loss(tmp_path, synthetic_env, monkeypatch):
