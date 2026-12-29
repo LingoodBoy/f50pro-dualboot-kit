@@ -8,12 +8,14 @@ import subprocess
 import time
 from pathlib import Path
 
-from common import ASSETS_DIR, detect_host_platform, read_verified_asset_bytes, verify_tool_pack, win_no_window_kwargs
+from common import (ASSETS_DIR, android_rndis_functions, detect_host_platform, read_verified_asset_bytes,
+                    verify_tool_pack, win_no_window_kwargs)
 from provision_android import resolve_android_su_bin
 
 IDENTITY = """printf '%s|%s|%s' "$(getprop ro.product.model)" "$(getprop ro.hardware)" "$(getprop sys.boot_completed)" """
 _MODES = {"on": "rndis,adb", "off": "charging,adb"}
 _HOOK = "99-f50pro-usb-net.sh"
+_PREVIOUS_HOOK_SHA256 = "32de3b2c730b987202dc93d15ddcc1c009b8027117cc3b150566c04cb4dc946e"
 _GUARD = """
 [ "$(id -u)" = 0 ] &&
 [ "$(getprop ro.product.model)" = MU3356 ] &&
@@ -28,7 +30,12 @@ pref=default
 if [ -f /data/adb/f50pro-usb-net.conf ]; then pref=$(cat /data/adb/f50pro-usb-net.conf); fi
 busy=idle
 if [ -d /dev/.f50pro-usb-net-switch ]; then busy=busy; fi
-printf '%s|%s|%s|%s|%s' "$pref" "$(getprop persist.sys.usb.config)" "$(getprop sys.usb.config)" "$(getprop sys.usb.state)" "$busy"
+state=$(getprop sys.usb.state)
+lan=off
+case "$state" in
+    rndis|rndis,*) if rndis_ready; then lan=ready; else lan=detached; fi ;;
+esac
+printf '%s|%s|%s|%s|%s|%s' "$pref" "$(getprop persist.sys.usb.config)" "$(getprop sys.usb.config)" "$state" "$busy" "$lan"
 """
 
 
@@ -67,13 +74,25 @@ umask 077
 file=/data/adb/service.d/{_HOOK}
 [ ! -L "$file" ] || exit 1
 [ ! -d /dev/.f50pro-usb-net-switch ] || exit 1
-if [ ! -e "$file" ]; then
+previous=missing
+if [ -e "$file" ]; then
+    [ -f "$file" ] || exit 1
+    previous=$(sha256sum "$file" | cut -d' ' -f1)
+    case "$previous" in {digest}|{_PREVIOUS_HOOK_SHA256}) ;; *) exit 1 ;; esac
+fi
+if [ "$previous" != {digest} ]; then
     tmp=$(mktemp /data/adb/.usb-net.XXXXXX)
     trap 'rm -f "$tmp"' EXIT
     cat >"$tmp"
     [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = {digest} ] || exit 1
     chmod 700 "$tmp"
-    mv "$tmp" "$file"
+    [ ! -L "$file" ] && [ ! -d /dev/.f50pro-usb-net-switch ] || exit 1
+    if [ "$previous" = missing ]; then
+        [ ! -e "$file" ] || exit 1
+    else
+        [ -f "$file" ] && [ "$(sha256sum "$file" | cut -d' ' -f1)" = "$previous" ] || exit 1
+    fi
+    mv -f "$tmp" "$file"
 fi
 [ -f "$file" ] && [ -x "$file" ] &&
 [ "$(sha256sum "$file" | cut -d' ' -f1)" = {digest} ] || exit 1
@@ -100,15 +119,18 @@ def configure(action: str, tools_dir: Path, *, execute: bool = False) -> dict:
         args = [*shell, "-T", f"{su} -c {shlex.quote(_GUARD + script)}"]
         return _adb_once(adb, args, payload=payload)
 
+    status_script = android_rndis_functions(read_only=True) + _STATUS
+
     def readback() -> dict:
-        values = root(_STATUS).split("|")
-        if len(values) != 5 or values[0] not in ("on", "off", "default") or values[4] not in ("idle", "busy"):
+        values = root(status_script).split("|")
+        if (len(values) != 6 or values[0] not in ("on", "off", "default") or values[4] not in ("idle", "busy")
+                or values[5] not in ("ready", "detached", "off")):
             raise RuntimeError("无法核验安卓 USB 设置。")
-        saved, persist, config, state, busy = values
+        saved, persist, config, state, busy, lan = values
         if not all(re.fullmatch(r"[a-z0-9_,.-]{1,64}", v) for v in values[1:4]):
             raise RuntimeError("安卓 USB 模式尚未就绪。")
         return {"saved": saved, "persist": persist, "config": config, "state": state,
-                "enabled": "rndis" in state.split(","), "busy": busy == "busy"}
+                "enabled": "rndis" in state.split(","), "busy": busy == "busy", "lan_ready": lan == "ready"}
 
     current = readback()
     if action == "status":
@@ -119,6 +141,7 @@ def configure(action: str, tools_dir: Path, *, execute: bool = False) -> dict:
         raise RuntimeError("未确认安卓已接收切换操作，请先读取状态。")
     target = _MODES[action]
     stable = False
+    actual = current
     deadline = time.monotonic() + 70
     for _ in range(35):
         if time.monotonic() >= deadline:
@@ -129,7 +152,7 @@ def configure(action: str, tools_dir: Path, *, execute: bool = False) -> dict:
         except RuntimeError:
             stable = False
             continue  # ADB disappears while the gadget re-enumerates.
-        if not actual["busy"] and actual["saved"] == action and all(
+        if not actual["busy"] and actual["saved"] == action and actual["lan_ready"] == (action == "on") and all(
             actual[k] == target for k in ("persist", "config", "state")
         ):
             if stable:
@@ -137,4 +160,6 @@ def configure(action: str, tools_dir: Path, *, execute: bool = False) -> dict:
             stable = True
         else:
             stable = False
+    if action == "on" and actual["enabled"] and not actual["lan_ready"]:
+        raise RuntimeError("已识别 RNDIS，但安卓网卡未启动或未接入局域网网桥。请检查安卓网络设置。")
     raise RuntimeError("安卓 USB 网卡切换未通过核验，请重新读取状态并检查 USB 数据线与 ADB 授权。")

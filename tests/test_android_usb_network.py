@@ -95,7 +95,112 @@ def test_usb_setting_and_legacy_boot(tmp_path, mode, start, want):
     assert run_switch(tmp_path, "boot", start) == (0, want, want)
 
 
-def run_switch(tmp_path, mode, initial, fail=False):
+def fake_rndis(tmp_path, name="usb1"):
+    gadget = tmp_path / "g1"
+    (gadget / "functions/rndis.gs4").mkdir(parents=True, exist_ok=True)
+    (gadget / "functions/rndis.gs4/ifname").write_text(name + "\n")
+    (gadget / "configs/b.1").mkdir(parents=True, exist_ok=True)
+    (gadget / "configs/b.1/f1").touch()
+    (tmp_path / "net/br0/bridge").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "net/br0/brif").mkdir(exist_ok=True)
+    for interface in ("usb0", "usb1"):
+        nic = tmp_path / "net" / interface
+        nic.mkdir(exist_ok=True)
+        if not (nic / "flags").exists():
+            (nic / "flags").write_text("0x1002\n")
+        (nic / "ifindex").write_text("42\n" if interface == "usb0" else "45\n")
+
+
+NETWORK = """
+readlink() {
+    case "$1" in
+        ./g1/configs/b.1/f1) echo ../../../../usb_gadget/g1/functions/rndis.gs4;;
+        *) return 1;;
+    esac
+}
+ip() {
+    case "$*" in
+        "-o -4 addr show dev usb"?) return 0;;
+        "link set dev usb"?*) echo "$*" >> operations;;
+        *) return 1;;
+    esac
+    case "$5" in
+        up) echo 0x1003 > "net/$4/flags";;
+        down) echo 0x1002 > "net/$4/flags";;
+        master) [ "$6" = br0 ] && [ ! -e reject ] || return 1
+                touch "net/$4/master" "net/br0/brif/$4";;
+        nomaster) rm -f "net/$4/master" "net/br0/brif/$4";;
+        *) return 1;;
+    esac
+}
+"""
+
+
+def mock_paths(source):
+    return (source.replace("/data/adb/", "./").replace("/dev/.f50pro-", "./.f50pro-")
+            .replace("/config/usb_gadget/g1", "./g1").replace("/sys/class/net", "./net"))
+
+
+def test_enumerated_rndis_needs_real_port_up_and_attached_before_success(tmp_path):
+    assert run_switch(tmp_path, "on", "rndis,adb") == (0, "rndis,adb", "rndis,adb")
+    assert (tmp_path / "net/br0/brif/usb1").exists()
+    assert (tmp_path / "net/usb1/flags").read_text().strip() == "0x1003"
+    assert not (tmp_path / "net/br0/brif/usb0").exists()
+    assert (tmp_path / "net/usb0/flags").read_text().strip() == "0x1002"
+    operations = (tmp_path / "operations").read_text()
+    assert run_switch(tmp_path, "on", "rndis,adb") == (0, "rndis,adb", "rndis,adb")
+    assert (tmp_path / "operations").read_text() == operations
+
+
+def test_earlier_boot_image_with_usb_preference_still_repairs_the_bridge(tmp_path):
+    (tmp_path / ".f50pro-usb-net-aware").touch()
+    (tmp_path / "f50pro-usb-net.conf").write_text("on\n")
+    assert run_switch(tmp_path, "boot", "rndis,adb", name="usb0") == (0, "rndis,adb", "rndis,adb")
+    assert (tmp_path / "net/br0/brif/usb0").exists()
+    assert not (tmp_path / "net/br0/brif/usb1").exists()
+
+
+@pytest.mark.parametrize("mode", ["rndis,adb", "rndis,serial_smd,diag,adb", "charging,adb"])
+def test_rendered_boot_connects_only_the_selected_usb_network(tmp_path, mode):
+    import build_images
+    fake_rndis(tmp_path)
+    rendered = build_images._render_template(SCRIPTS / "overlay-onboot.sh.tpl", {
+        "__USB_MODE__": mode, "__ANDROID_SLOT_SUFFIX__": "_b",
+    }).decode()
+    # Run the actual USB portion, excluding Magisk startup and access policy.
+    block = rendered[rendered.index("TARGET_USB="):rendered.index('echo "usb_adb_requested=')]
+    result = subprocess.run([SH, "-s"], input=NETWORK + """
+set -eu
+setprop() { if [ "$1" = sys.usb.config ]; then state=$2; fi; }
+getprop() { if [ "$1" = sys.boot_completed ]; then echo 1; else echo "$state"; fi; }
+start() { :; }
+sleep() { :; }
+""" + mock_paths(block) + "\nwait\n", cwd=tmp_path, text=True, capture_output=True, timeout=8)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "net/br0/brif/usb1").exists() == mode.startswith("rndis,")
+    assert not (tmp_path / "net/br0/brif/usb0").exists()
+
+
+@pytest.mark.parametrize("problem", ["reject", "other_master", "unknown_port"])
+def test_failed_rndis_attachment_preserves_previous_preference_and_adb(tmp_path, problem):
+    fake_rndis(tmp_path)
+    (tmp_path / "f50pro-usb-net.conf").write_text("off\n")
+    if problem == "reject":
+        (tmp_path / "reject").touch()
+    if problem == "other_master":
+        (tmp_path / "net/usb1/master").touch()
+    rc, persist, state = run_switch(tmp_path, "on", "charging,adb", name="wlan0" if problem == "unknown_port" else "usb1")
+    assert rc != 0
+    assert persist == state == "charging,adb"
+    assert (tmp_path / "f50pro-usb-net.conf").read_text().strip() == "off"
+    assert (tmp_path / "net/usb1/flags").read_text().strip() == "0x1002"
+    assert not (tmp_path / "net/br0/brif/usb1").exists()
+    if problem != "reject":
+        assert not (tmp_path / "operations").exists()
+
+
+def run_switch(tmp_path, mode, initial, fail=False, name="usb1"):
+    fake_rndis(tmp_path, name)
     hook = (SCRIPTS / "99-f50pro-usb-net.sh").read_text(encoding="utf-8")
     mock = """set -eu
 start() { :; }
@@ -119,10 +224,10 @@ setprop() {
 """
     (tmp_path / "last").write_text(initial + " " + initial)
     (tmp_path / ".f50pro-usb-root-ready").touch()
-    source = hook.replace("/data/adb/", "./").replace("/dev/.f50pro-", "./.f50pro-")
+    source = mock_paths(hook)
     run = subprocess.run(
         [SH, "-s", "--", mode, initial, str(int(fail))], cwd=tmp_path,
-        input=mock + 'persist=$2; cfg=$2; state=$2; fail=$3; set -- "$1"\n'
+        input=mock + NETWORK + 'persist=$2; cfg=$2; state=$2; fail=$3; set -- "$1"\n'
         + source,
         capture_output=True, timeout=10, text=True,
     )
@@ -147,7 +252,7 @@ def adb_target(monkeypatch):
     import android_usb as usb
 
     calls = []
-    device = {"identity": "MU3356|ums9632_1h10|1", "status": "off|charging,adb|charging,adb|charging,adb|idle"}
+    device = {"identity": "MU3356|ums9632_1h10|1", "status": "off|charging,adb|charging,adb|charging,adb|idle|off"}
 
     def adb(exe, args, *, payload=None):
         calls.append(args)
@@ -189,12 +294,43 @@ def test_status_is_read_only_and_change_requires_confirmation(adb_target):
 
 def test_usb_switch_waits_for_config_and_state_readback(adb_target):
     usb, device, calls = adb_target
-    device["status"] = "on|rndis,adb|rndis,adb|charging,adb|idle"
+    device["status"] = "on|rndis,adb|rndis,adb|charging,adb|idle|off"
     with pytest.raises(RuntimeError, match="核验"):
         usb.configure("on", Path("."), execute=True)
     assert sum("setsid " in c[-1] for c in calls) == 1
-    device["status"] = "on|rndis,adb|rndis,adb|rndis,adb|idle"
+    device["status"] = "on|rndis,adb|rndis,adb|rndis,adb|idle|ready"
     assert usb.configure("on", Path("."), execute=True)["enabled"] is True
+
+
+def test_usb_switch_rejects_missing_lan_even_if_properties_match(adb_target):
+    usb, device, calls = adb_target
+    device["status"] = "on|rndis,adb|rndis,adb|rndis,adb|idle|detached"
+    assert usb.configure("status", Path("."))["lan_ready"] is False
+    assert all("ip link set" not in c[-1] for c in calls)
+    with pytest.raises(RuntimeError, match="网桥"):
+        usb.configure("on", Path("."), execute=True)
+    assert sum("setsid " in c[-1] for c in calls) == 1
+
+
+def test_installer_replaces_only_the_known_legacy_hook(tmp_path, monkeypatch):
+    import android_usb as usb
+    import hashlib
+
+    service = tmp_path / "service.d"
+    service.mkdir()
+    hook = service / usb._HOOK
+    old = b"known old fixture\n"
+    hook.write_bytes(old)
+    monkeypatch.setattr(usb, "_PREVIOUS_HOOK_SHA256", hashlib.sha256(old).hexdigest())
+    installer, data = usb._install("on")
+    (tmp_path / "upgrade.sh").write_text("setsid() { :; }\n" + mock_paths(installer), newline="\n")
+    def install(content):
+        return subprocess.run([SH, "upgrade.sh"], input=content, cwd=tmp_path, capture_output=True, timeout=8)
+
+    assert install(data + b"bad").returncode != 0
+    assert hook.read_bytes() == old
+    assert install(data).stdout.strip() == b"scheduled"
+    assert hook.read_bytes() == data
 
 
 

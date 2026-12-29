@@ -921,6 +921,17 @@ def read_verified_asset_bytes(path: Path, *, allow_unauthenticated_external: boo
     return path.read_bytes()
 
 
+def android_rndis_functions(*, read_only: bool = False) -> str:
+    """Use the same verified shell functions for boot images and existing installations."""
+    data = read_verified_asset_bytes(ASSETS_DIR / "android-scripts/99-f50pro-usb-net.sh")
+    script = data.decode("utf-8").replace("\r\n", "\n")
+    start = "# BEGIN RNDIS LAN\n"
+    stop = "\nrndis_attach() {" if read_only else "# END RNDIS LAN\n"
+    if script.count(start) != 1 or script.count(stop) != 1 or script.index(start) >= script.index(stop):
+        raise ValueError("Invalid Android RNDIS helper section")
+    return script.split(start, 1)[1].split(stop, 1)[0]
+
+
 def normalize_sha256(digest: str | None) -> str | None:
     """As it was pasted: Get-FileHash and certutil print capital letters."""
     return str(digest or "").strip().lower() or None

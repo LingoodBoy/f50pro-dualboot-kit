@@ -4953,12 +4953,18 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if rc or not isinstance(result.get("enabled"), bool):
                     raise RuntimeError("未能核验安卓 USB 网卡状态。请检查设备模式和 ADB 授权。\n" + output[-600:])
                 state = "已开启" if result["enabled"] else "已关闭"
+                if result["enabled"] and not result.get("lan_ready"):
+                    state = "尚未接入安卓局域网"
                 if result["busy"] or result["config"] != result["state"] or result["persist"] != result["state"]:
                     state = "切换中或配置未生效"
                 saved = {"on": "开启", "off": "关闭", "default": "跟随刷机方案"}[result["saved"]]
                 self._post_ui("call", self._trigger_radar_now)
                 message = f"安卓 USB 网卡{state}\n当前模式　{result['state']}\n开机选择　{saved}"
                 if result["enabled"]:
+                    if result.get("lan_ready"):
+                        message += "\n安卓网卡已接入局域网，尚未验证电脑能否上网。"
+                    elif not result["busy"]:
+                        message += "\n请重新选择「开启安卓 USB 网卡」，修复安卓端的网桥连接。"
                     pc = detect_usb_device_state(probe_network=False)
                     host_note = {
                         "disabled": "Windows 已禁用网卡（代码 22）。请在设备管理器中启用对应的 RNDIS 网卡。",

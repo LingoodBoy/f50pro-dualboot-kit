@@ -83,6 +83,23 @@ if [ "$TARGET_USB" = rndis,adb ]; then
 fi
 touch /dev/.f50pro-usb-root-ready
 touch /dev/.f50pro-usb-net-aware
+case "$TARGET_USB" in
+    rndis,adb|rndis,serial_smd,diag,adb)
+        # The vendor LAN starts later than adbd. Keep the recovery path responsive.
+        (
+            # __RNDIS_LAN_FUNCTIONS__
+            n=0
+            while [ "$(getprop sys.boot_completed)" != 1 ]; do
+                [ "$n" -lt 120 ] || exit 1
+                n=$((n+1))
+                sleep 1
+            done
+            mkdir /dev/.f50pro-usb-net-switch || exit 0
+            trap 'rmdir /dev/.f50pro-usb-net-switch' EXIT
+            rndis_wait_lan "$TARGET_USB" || echo "rndis_lan_unavailable=1"
+        ) &
+        ;;
+esac
 echo "usb_adb_requested=1 mode=$TARGET_USB auth=1"
 
 (

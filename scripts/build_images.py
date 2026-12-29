@@ -46,6 +46,7 @@ from common import (
     parse_simghdr,
     read_json,
     read_verified_asset_bytes,
+    android_rndis_functions,
     repack_boot_v4_with_avb,
     repack_vendor_boot_v4,
     sha256_bytes,
@@ -129,6 +130,8 @@ def derive_own_trustos_noavb(
 
 def _render_template(path: Path, replacements: dict[str, str]) -> bytes:
     text = read_verified_asset_bytes(path).decode("utf-8")
+    if path.name == "overlay-onboot.sh.tpl":
+        text = text.replace("# __RNDIS_LAN_FUNCTIONS__", android_rndis_functions())
     for k, v in replacements.items():
         text = text.replace(k, v)
     return text.replace("\r\n", "\n").encode("utf-8")
