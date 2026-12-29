@@ -12,6 +12,7 @@ import io
 import json
 import os
 import queue
+import re
 import runpy
 import secrets as _secrets
 import stat
@@ -1176,6 +1177,163 @@ _GUI_DISABLED_ADDONS: dict[str, str] = {
 }
 
 
+_SIZE_OPTIONS = ("保持当前大小", "4 GiB", "8 GiB", "12 GiB", "16 GiB", "自定义", "恢复为 2 GiB 原厂布局")
+_PARTITION_PHRASE = "清空安卓数据"
+
+
+def _size_choice(profile: str, choice: str, custom: str) -> str:
+    if profile != "3-dual-full" or choice == _SIZE_OPTIONS[0]:
+        return "keep"
+    if choice == _SIZE_OPTIONS[-1]:
+        return "stock"
+    if choice == "自定义":
+        return custom.strip() if re.fullmatch("[2-9]|1[0-9]|2[0-4]", custom.strip()) else ""
+    return choice.split()[0] if choice in _SIZE_OPTIONS[1:5] else ""
+
+
+def _partition_approval(cfg: dict, parsed: dict) -> dict:
+    size = cfg.get("openwrt_size", "keep")
+    if size == "keep":
+        return {}
+    plan = parsed.get("repartition") or {}
+    if plan.get("size") != size:
+        raise ValueError("分区预览与当前选择不符，请重新预览")
+    if plan.get("status") == "already_repartitioned" and plan.get("userdata_will_be_erased") is False:
+        return plan
+    if (plan.get("userdata_will_be_erased") is not True or not plan.get("partition_table")
+            or not re.fullmatch("[0-9a-f]{64}", str(plan.get("plan_sha256", "")))):
+        raise ValueError("分区预览不完整，不能执行")
+    return plan
+
+
+def _repartition_cli_args(cfg: dict, approved: dict | None = None, *, confirmed: bool = False, resume: bool = False) -> list[str]:
+    size = cfg.get("openwrt_size", "keep")
+    if approved is not None and size != approved.get("openwrt_size", "keep"):
+        raise ValueError("分区选项已变化，请重新预览")
+    if size == "keep":
+        return []
+    if cfg["profile"] != "3-dual-full" or not re.fullmatch("stock|[2-9]|1[0-9]|2[0-4]", size):
+        raise ValueError("方案 3 可自定义 2～24 GiB，请输入整数")
+    args = ["--openwrt-size", size]
+    if approved is not None:
+        plan = _partition_approval(cfg, {"repartition": approved.get("partition")})
+        if plan.get("userdata_will_be_erased") and not resume:
+            if not confirmed:
+                raise ValueError("必须单独确认清空安卓数据")
+            args += ["--accept-android-reset", "--confirm-android-reset", _PARTITION_PHRASE,
+                     "--expected-repartition-plan-sha256", plan["plan_sha256"]]
+    return args
+
+
+def _partition_panel(parent, plan: dict, palette: dict, *, approve: bool, done):
+    """One shared table for the read-only preview and separate data-loss confirmation."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    bg, card = palette["bg"], palette["card"]
+    base = ("Microsoft YaHei UI", 10)
+    bold = (*base, "bold")
+    root = tk.Frame(parent, bg=bg, padx=22, pady=16)
+    root.pack(fill="both", expand=True)
+    def label(container, text, *, color="text", font=base, **options):
+        return tk.Label(container, text=text, fg=palette[color], bg=container.cget("bg"), font=font,
+                        anchor="w", justify="left", **options)
+
+    title = "确认清空安卓数据" if approve else "分区预览"
+    label(root, title, font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w")
+    capacity = plan["total_usable_mib"]
+    rows = plan["partition_table"]
+    caption = f"方案 3   ·   可分配空间 {capacity:,} MiB   ·   共 {len(rows)} 个分区"
+    label(root, caption, color="muted").pack(anchor="w", pady=(2, 12))
+    stats = tk.Frame(root, bg=card, padx=14, pady=8)
+    stats.pack(fill="x")
+    by_name = {r["partition"]: r for r in rows}
+    for i, (key, caption) in enumerate((("fulldumpdb", "OpenWrt"), ("super", "安卓系统"), ("userdata", "安卓剩余空间"))):
+        row = by_name[key]
+        stats.columnconfigure(i, weight=1, uniform="metrics")
+        label(stats, caption, color="muted").grid(row=0, column=i, sticky="w")
+        label(stats, f"{row['before_mib']:,} → {row['after_mib']:,} MiB", font=bold).grid(row=1, column=i, sticky="w")
+    actions = tk.Frame(root, bg=bg)
+    actions.pack(side="bottom", fill="x", pady=(12, 0))
+    if approve:
+        agree = tk.BooleanVar(master=root, value=False)
+        typed = tk.StringVar(master=root)
+        confirm = tk.Button(actions, text="确认清空并继续", font=bold, bg=palette["err_fg"], fg=card,
+                            disabledforeground=palette["muted"], relief="flat", padx=14, pady=6,
+                            state="disabled", command=lambda: done(True) if valid() else None)
+        confirm.pack(side="right")
+        ttk.Button(actions, text="取消", command=lambda: done(False)).pack(side="right", padx=12)
+        checks = tk.Frame(root, bg=bg)
+        checks.pack(side="bottom", fill="x", pady=(10, 0))
+        tk.Checkbutton(checks, variable=agree, text="我已另行备份，接受安卓恢复出厂", font=base, bg=bg,
+                       activebackground=bg, fg=palette["text"]).pack(anchor="w")
+        label(checks, "输入“清空安卓数据”以确认").pack(side="left", pady=5)
+        ttk.Entry(checks, textvariable=typed, width=23, font=base).pack(side="left", padx=10)
+        def valid():
+            return agree.get() and typed.get() == _PARTITION_PHRASE
+        def enable(*_):
+            confirm.configure(state="normal" if valid() else "disabled", bg=palette["err_fg"] if valid() else palette["border"])
+        agree.trace_add("write", enable)
+        typed.trace_add("write", enable)
+        enable()
+    else:
+        label(actions, "仅预览，尚未写入设备", color="muted").pack(side="left")
+        ttk.Button(actions, text="关闭", command=lambda: done(False)).pack(side="right")
+
+    warning = tk.Frame(root, bg=palette["err_bg"], padx=12, pady=8)
+    warning.pack(side="bottom", fill="x", pady=(12, 0))
+    label(warning, "安卓将恢复出厂，应用和数据全部清空", color="err_fg", font=bold).pack(anchor="w")
+    label(warning, "工具备份不包含安卓应用和个人数据。请先另行备份，原 OpenWrt 分区也将重建。",
+          color="err_fg", wraplength=640).pack(anchor="w")
+    label(root, "分区明细（MiB）", font=bold).pack(anchor="w", pady=(12, 5))
+    box = tk.Frame(root, bg=card)
+    box.pack(expand=True, fill="both")
+    style = ttk.Style(root)
+    style.configure("Partition.Treeview", rowheight=29, font=base, background=card, foreground=palette["text"],
+                    borderwidth=0, fieldbackground=card)
+    style.configure("Partition.Treeview.Heading", font=bold)
+    tree = ttk.Treeview(box, columns=("index","name","old","new","change"), show="headings", height=8,
+                        style="Partition.Treeview", selectmode="browse")
+    scroll = ttk.Scrollbar(box, command=tree.yview)
+    tree.configure(yscrollcommand=scroll.set)
+    scroll.pack(side="right", fill="y")
+    tree.pack(fill="both", expand=True)
+    for name, caption, width, anchor in (("index","序号",55,"center"),("name","分区",195,"w"),
+                                         ("old","当前",100,"e"),("new","调整后",100,"e"),("change","变化",150,"center")):
+        tree.heading(name, text=caption, anchor=anchor)
+        tree.column(name, width=width, minwidth=42, anchor=anchor)
+    tree.tag_configure("changed", background=palette["info_bg"], foreground=palette["info_fg"], font=bold)
+    for row in rows:
+        changed = row["before_mib"] != row["after_mib"]
+        action = "调整大小并移动" if changed and row["moves"] else "调整大小" if changed else "移动" if row["moves"] else "不变"
+        tree.insert("", "end", values=(row["index"],row["partition"],f"{row['before_mib']:,}",
+                    f"{row['after_mib']:,}",action), tags=("changed",) if changed else ())
+    tree.yview_moveto(max(0, by_name["super"]["index"] - 2) / len(rows))
+    return tree
+
+
+def _partition_dialog(owner, plan, palette, *, approve):
+    import tkinter as tk
+    dialog = tk.Toplevel(owner)
+    dialog.withdraw()
+    dialog.title("F50 Pro · 分区调整")
+    dialog.transient(owner)
+    result = False
+    def done(value):
+        nonlocal result
+        result = value
+        dialog.destroy()
+    dialog.protocol("WM_DELETE_WINDOW", lambda: done(False))
+    dialog.bind("<Escape>", lambda _event: done(False))
+    _partition_panel(dialog, plan, palette, approve=approve, done=done)
+    w, h = min(840, dialog.winfo_screenwidth()-40), min(790, dialog.winfo_screenheight()-90)
+    dialog.geometry(f"{w}x{h}+{(dialog.winfo_screenwidth()-w)//2}+{(dialog.winfo_screenheight()-h)//2}")
+    dialog.deiconify()
+    dialog.grab_set()
+    owner.wait_window(dialog)
+    return result
+
+
 def _android_usb_mode(profile: str, enabled: bool | None = None) -> str | None:
     if profile == "2-dual-stock-openwrt":
         return None
@@ -1260,6 +1418,7 @@ _WORKER_KIT_SCRIPT_MODULES = frozenset(
         "provision_android",
         "provision_openwrt",
         "rescue_tools",
+        "repartition_tools",
         "verify_e2e",
     }
 )
@@ -1794,7 +1953,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
         (
             "3-dual-full",
             "⭐ 方案 3：双系统全功能（最推荐）",
-            "当前原厂活动安卓槽（Magisk Root + UFI-TOOLS + 防劫持）+ 对面空闲槽 OpenWrt 25.12.6（自动适配 _a/_b · 6 核心内置模块 + 2GB 扩容 + Wi-Fi 中继 + 5 秒按键切换 + 非全新设备重刷）",
+            "当前原厂活动安卓槽（Magisk Root + UFI-TOOLS + 防劫持）+ 对面空闲槽 OpenWrt 25.12.6（自动适配 _a/_b · 6 核心内置模块 + 按分区容量扩容 + Wi-Fi 中继 + 5 秒按键切换 + 非全新设备重刷）",
         ),
         (
             "2-dual-stock-openwrt",
@@ -1964,6 +2123,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 for pid, _, _ in PROFILES_UI
             }
             self.android_usb_var = self._usb_by_profile[self.profile_var.get()]
+            self.size_var = tk.StringVar(value=_SIZE_OPTIONS[0])
+            self.custom_size_var = tk.StringVar(value="8")
             self.openclash_var = tk.BooleanVar(value=True)
             self.addon_dir_var = tk.StringVar(value="")
             self.addon_vars = {name: tk.BooleanVar(value=False) for ids in _OPTIONAL_ADDONS.values() for name in ids}
@@ -2049,6 +2210,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 "offline": offline,
                 "profile": self.profile_var.get(),
                 "android_usb_mode": _android_usb_mode(self.profile_var.get(), self.android_usb_var.get()),
+                "openwrt_size": _size_choice(self.profile_var.get(), self.size_var.get(), self.custom_size_var.get()),
                 "openclash": bool(self.openclash_var.get()),
                 "addons": [name for name, var in self.addon_vars.items() if var.get()],
                 "addon_dir": self.addon_dir_var.get().strip() if any(v.get() for v in self.addon_vars.values()) else "",
@@ -2438,6 +2600,16 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 rb.pack(anchor="w", pady=(2, 0))
                 ttk.Label(c1.inner, text="    " + desc, style="Muted.TLabel").pack(anchor="w", pady=(0, 4))
 
+            resize = tk.Frame(c1.inner, bg=PALETTE["card"])
+            options = tk.Frame(resize, bg=PALETTE["card"])
+            options.pack(fill="x")
+            ttk.Label(options, text="OpenWrt 分区大小", style="Card.TLabel").pack(side="left", padx=(0, 12))
+            ttk.Combobox(options, textvariable=self.size_var, values=_SIZE_OPTIONS,
+                         state="readonly", width=25).pack(side="left")
+            amount = ttk.Spinbox(options, from_=2, to=24, width=5, textvariable=self.custom_size_var)
+            units = ttk.Label(options, text="GiB（2～24）", style="Muted.TLabel")
+            hint = tk.Label(resize, bg=PALETTE["card"], anchor="w", justify="left", wraplength=690)
+            hint.pack(fill="x", pady=(4, 0))
             self.android_usb_check = ttk.Checkbutton(
                 c1.inner, variable=self.android_usb_var, style="Card.TCheckbutton",
                 text="开启安卓 USB 网卡（RNDIS）",
@@ -2445,6 +2617,29 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self.android_usb_check.pack(anchor="w", pady=(4, 0))
             self.android_usb_hint = ttk.Label(c1.inner, style="Muted.TLabel")
             self.android_usb_hint.pack(anchor="w")
+
+            def refresh_size(*_args: object) -> None:
+                resize.pack_forget()
+                if self.profile_var.get() == "3-dual-full":
+                    resize.pack(fill="x", pady=(8, 4), before=self.android_usb_check)
+                amount.pack_forget()
+                units.pack_forget()
+                if self.size_var.get() == "自定义":
+                    amount.pack(side="left", padx=8)
+                    units.pack(side="left")
+                keep = self.size_var.get() == _SIZE_OPTIONS[0]
+                hint.configure(text="沿用当前容量，重刷不调整分区表。" if keep else
+                               "更改大小会清空安卓应用和数据，工具备份不包含这些数据。请先另行备份。",
+                               fg=PALETTE["muted" if keep else "err_fg"])
+
+            def size_changed(*_args: object) -> None:
+                self._invalidate_approved_plan()
+                refresh_size()
+
+            self.size_var.trace_add("write", size_changed)
+            self.custom_size_var.trace_add("write", lambda *_: self._invalidate_approved_plan())
+            self.profile_var.trace_add("write", size_changed)
+            refresh_size()
 
             def refresh_usb_option(*_args: object) -> None:
                 profile = self.profile_var.get()
@@ -4473,7 +4668,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     build_worker_command("--run-kit", cfg["kit_root"], args),
                     cfg=cfg,
                     stdin_secrets=secrets_payload,
-                    timeout_sec=1800.0,
+                    # A full 24 GiB layout can exceed the old 30-minute cap. The worker has a size-based timeout.
+                    timeout_sec=5400.0,
                 )
                 if rc != 0:
                     raise RuntimeError(f"原厂分区备份失败（exit={rc}）：\n{out[-1500:]}")
@@ -4511,10 +4707,13 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if cfg["openclash"] and prof in ("2-dual-stock-openwrt", "3-dual-full"):
                     args.append("--openclash")
                 args.extend(_android_usb_args(cfg))
+                args.extend(_repartition_cli_args(cfg))
                 args.extend(_addon_args(cfg))
                 self.log_from_worker("正在执行 100% 离线干跑预览（不接触设备、不联网）...", "INFO")
                 rc, out = self._run_subprocess_streaming(
-                    build_worker_command("--run-kit", cfg["kit_root"], args), cfg=cfg, timeout_sec=180.0
+                    build_worker_command("--run-kit", cfg["kit_root"], args), cfg=cfg,
+                    # Keep also verifies the full device backup, which can now exceed 24 GiB.
+                    timeout_sec=1800.0 if cfg.get("openwrt_size", "keep") == "keep" else None,
                 )
                 if rc != 0:
                     raise RuntimeError(f"干跑预览失败（exit={rc}）：\n{out[-1500:]}")
@@ -4572,6 +4771,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 approved = {
                     **_addon_approval(cfg, parsed),
                     "android_usb_mode": usb,
+                    "openwrt_size": cfg.get("openwrt_size", "keep"),
+                    "partition": _partition_approval(cfg, parsed),
                     "profile": prof,
                     "session_dir": str(cfg["session_dir"]),
                     "openclash": cfg["openclash"],
@@ -4602,6 +4803,11 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     f"{a_stage_txt}\n"
                 )
                 summary += approved.get("addon_note", "")
+                partition = approved["partition"]
+                if partition:
+                    summary += "\n" + partition["summary_zh"]
+                    if partition.get("userdata_will_be_erased"):
+                        summary = summary.replace("受保护分区写入数：0", "常规刷机清单，不含另行确认的分区调整")
                 if resume_only:
                     summary += "\n旧计划仅可续跑。上面的 BROM 操作已经完成，不会再次执行。\n"
                     if resume_sha:
@@ -4617,6 +4823,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                         fg=PALETTE["ok_fg"],
                     )
                     messagebox.showinfo("离线干跑预览通过", summary)
+                    if partition.get("userdata_will_be_erased"):
+                        _partition_dialog(self.root, partition, PALETTE, approve=False)
 
                 self._post_ui("call", apply_approval)
 
@@ -4686,6 +4894,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             return (
                 plan.get("profile") == self.profile_var.get()
                 and plan.get("android_usb_mode") == _android_usb_mode(self.profile_var.get(), self.android_usb_var.get())
+                and plan.get("openwrt_size", "keep") == _size_choice(self.profile_var.get(), self.size_var.get(), self.custom_size_var.get())
                 and plan.get("session_dir") == str(Path(self.session_dir_var.get()))
                 and plan.get("openclash") == bool(self.openclash_var.get())
                 and plan.get("addons", []) == [n for n, v in self.addon_vars.items() if v.get()]
@@ -4761,6 +4970,13 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if choice is None:
                     return
                 resume = bool(choice)
+            partition = ap.get("partition") or {}
+            confirmed = False
+            if partition.get("userdata_will_be_erased") and not resume:
+                confirmed = _partition_dialog(self.root, partition, PALETTE, approve=True)
+                if not confirmed or not self._matches_selection(ap):
+                    return
+                confirm_msg = partition["summary_zh"] + "\n\n" + confirm_msg.replace("受保护分区 = 0", "不含已单独确认的分区调整")
             if not resume and not messagebox.askyesno("正式刷机最终审批确认", confirm_msg, icon="warning"):
                 return
 
@@ -4791,6 +5007,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if cfg["offline"]:
                     args.append("--offline-only")
                 args.extend(_android_usb_args(cfg, ap))
+                args.extend(_repartition_cli_args(cfg, ap, confirmed=confirmed, resume=resume))
                 args.extend(_addon_args(cfg, ap))
                 secrets_payload: dict[str, str] = {}
                 if cfg["webui_pw"] != "":

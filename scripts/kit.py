@@ -65,6 +65,7 @@ from flash_images import (
 from host_network import audit_default_routes, public_route_audit
 from inspect_backup import inspect_backup_dir
 import optional_addons as oa
+import repartition_tools as rp
 import provision_openwrt as po
 from provision_android import _detect_completed_slot_stage, provision_android
 from provision_openwrt import (
@@ -250,8 +251,35 @@ def _has_local_build_assets(tools_dir: Path, profile_id: str) -> bool:
     return True
 
 
+def _partition_backup(args: argparse.Namespace, backup: Path, build: Path, *, execute: bool) -> tuple[Path, dict | None]:
+    size = rp.request(args)
+    pending = rp.pending(build)
+    if size == "keep":
+        if pending:
+            raise ValueError(rp.NEXT_STEP)
+        return backup, None
+    plan = rp.plan_repartition(backup, build, size=size, profile=args.profile)
+    if pending and pending["digest"] != plan.get("plan_sha256"):
+        raise ValueError("分区计划与中断记录不同。" + rp.NEXT_STEP)
+    if not plan["userdata_will_be_erased"]:
+        return backup, plan
+    if execute:
+        if getattr(args, "resume", False):
+            # Only a previously *completed*, verified BROM run can resume provisioning.
+            if pending:
+                raise ValueError(rp.NEXT_STEP)
+        else:
+            rp.require_approval(args, plan)
+        if (not getattr(args, "reuse_backup", False) or not getattr(args, "expected_plan_sha256", None)
+                or getattr(args, "allow_dirty_target", False)):
+            raise ValueError("改分区必须复用完整备份，并分别批准分区和普通刷机计划，不能跳过写前检查")
+        return rp.prepared_path(build, plan), plan
+    return rp.prepare(backup, build, plan), plan
+
+
 def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
     """Generate an inspect/build/flash dry-run plan 100% offline with zero device or network mutations."""
+    rp.request(args)
     packages = oa.from_args(args)
     work_dir = _rel(args.work_dir)
     backup_dir = _rel(args.backup_dir) if getattr(args, "backup_dir", None) else (work_dir / "backup")
@@ -322,8 +350,11 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
 
     # Only the run that made a backup may write its manifest: signing it later would approve whatever is there by then.
     report["backup"] = verify_backup_dir(backup_dir, require_complete_table=True, require_existing_manifest=True)
-    report["inspect"] = inspect_backup_dir(backup_dir, out_dir / "hardware_facts.json")
     with _workspace_locked(out_dir):
+        backup_dir, partition = _partition_backup(args, backup_dir, out_dir, execute=False)
+        if partition:
+            report["repartition"] = partition
+        report["inspect"] = inspect_backup_dir(backup_dir, out_dir / "hardware_facts.json")
         flashed, _ = _flashed_plan(args, out_dir, backup_dir)
         if flashed is None:
             _keep_unfinished_plan(args, out_dir, backup_dir)
@@ -382,6 +413,8 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
     )
     report["status"] = "DRY_RUN_READY"
     report["next_action"] = "Review flash_plan.json, then run explicit --execute with authorization to write device flash."
+    if partition and partition["userdata_will_be_erased"]:
+        report["next_action"] = partition["summary_zh"] + " 分区和普通刷机计划必须分别确认。"
     if report["flash"].get("resume_only"):
         report["next_action"] = "保留原计划，使用 --reuse-backup --resume 和原计划的 --expected-plan-sha256 继续。"
         if report["flash"].get("resume_init_boot_sha256"):
@@ -795,6 +828,7 @@ def _addon_request(args, packages) -> tuple[Path, str]:
 
 def run_auto(args: argparse.Namespace) -> dict[str, Any]:
     """Execute offline dry-run plan by default, or authorized live end-to-end provisioning when --execute is set."""
+    rp.request(args)
     if not args.execute:
         return run_offline_plan(args)
 
@@ -831,6 +865,11 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                 f"was found in {backup_dir}. Refusing to fall back to live BROM reboot/backup or re-stamp missing checksums."
             )
 
+    source_backup = backup_dir
+    backup_dir, partition = _partition_backup(args, source_backup, out_dir, execute=True)
+    resize = bool(partition and partition["userdata_will_be_erased"])
+    if partition and not args.reuse_backup:
+        raise ValueError("选择分区大小时请先备份和预览，并使用 --reuse-backup")
     fetch_res = fetch_and_extract(
         include_openclash=args.openclash,
         host_platform=args.host_platform,
@@ -905,6 +944,8 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             flashed = None
             if resume or expected_plan_sha or not allow_dirty:
                 flashed, legacy = _flashed_plan(args, out_dir, backup_dir, required=resume)
+                if resize and resume and flashed is None:
+                    raise ValueError("分区刷机尚未核验完成。" + rp.NEXT_STEP)
             resume_image_sha256 = legacy.digest if legacy else None
             if expected_image_sha256 and expected_image_sha256 != resume_image_sha256:
                 raise ValueError("Approved resume init_boot SHA-256 mismatch. Repeat the offline preview.")
@@ -957,6 +998,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                 usb_dev=args.usb_dev,
                 allow_dirty_target=allow_dirty,
                 expected_plan_sha256=plan_sha,
+                **({"resize_request": (args, source_backup)} if resize else {}),
             )
     else:
         refuse_profile_over_interrupted_write(
@@ -1035,6 +1077,8 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             raise
 
     # On resume the flash result is historical evidence only.
+    if partition:
+        steps["repartition"] = steps["flash"].get("repartition", partition)
     if steps["brom_session_mode"] != "resumed_after_verified_flash":
         steps["device_mutated"] = bool(steps["flash"].get("device_mutated", True))
         reset_sent = bool(steps["flash"].get("reset_sent", True))
@@ -1176,6 +1220,11 @@ def _add_openwrt_login(p: argparse.ArgumentParser) -> None:
     p.add_argument("--ssh-host-key-sha256", help="Pinned SSH server host key SHA-256 hex digest")
 
 
+def _partition_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--openwrt-size", type=rp.size_arg, default="keep", metavar="keep|4|8|12|16|2..24|stock",
+                        help="方案 3 的 OpenWrt 容量（整数 GiB），默认保持当前，stock 恢复 2 GiB 原厂布局。"+rp.WARNING)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kit.py", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1227,6 +1276,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--openclash", action="store_true")
     p_pl.add_argument("--adb-pubkey", type=Path)
     p_pl.add_argument("--usb-mode")
+    _partition_option(p_pl)
     p_pl.add_argument("--local-release-dir", type=Path)
     p_pl.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     p_pl.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
@@ -1408,6 +1458,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--work-dir", type=Path, default=Path("build/device-session"))
     p_au.add_argument("--backup-dir", type=Path)
     p_au.add_argument("--reuse-backup", action="store_true")
+    _partition_option(p_au)
+    p_au.add_argument("--accept-android-reset", action="store_true", help=rp.WARNING)
+    p_au.add_argument("--confirm-android-reset", help="单独输入「清空安卓数据」")
+    p_au.add_argument("--expected-repartition-plan-sha256", help="分区预览的完整 SHA-256")
     p_au.add_argument("--resume", action="store_true", help="With --reuse-backup, skip BROM flash when flash_result.json already verified this exact plan")
     p_au.add_argument("--allow-dirty-target", action="store_true", help="Allow BROM flashing over partitions that differ from backup baseline")
     p_au.add_argument("--host-platform", default="auto")
