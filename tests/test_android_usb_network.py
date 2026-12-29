@@ -293,3 +293,50 @@ def test_gui_mode_reaches_the_approved_boot_image(synthetic_env, tmp_path, profi
     boot = next(e["data"] for e in entries if e["name"] == "overlay.d/sbin/f50pro-root-onboot.sh")
     assert f'TARGET_USB="{expected}"'.encode() in boot
     assert b"/data/adb/f50pro-usb-net.conf" in boot
+
+
+def test_live_rndis_pid_disabled_never_reads_as_a_working_windows_adapter():
+    from gui.diagnostics import parse_pnp_usb_devices
+    import host_network as hn
+
+    dev = r"USB\VID_19D2&PID_1373"
+    nic = dev + r"&MI_00\test"
+    rows = [
+        {"PNPDeviceID": dev + r"\test", "Service": "usbccgp", "ConfigManagerErrorCode": 0},
+        {"PNPDeviceID": nic, "Service": "usbrndis6", "ConfigManagerErrorCode": 22},
+        {"PNPDeviceID": dev + r"&MI_02\test", "Service": "WINUSB", "ConfigManagerErrorCode": 0},
+    ]
+    live = parse_pnp_usb_devices(rows)
+    assert live["state"] == "stock_android"
+    assert live["error_codes"] == [22]
+    assert any(i["code"] == "STOCK_RNDIS_DRIVER_ERROR" and "禁用" in i["message"] for i in live["issues"])
+    assert not live["webui_usb_correlated"]
+    assert hn._is_f50_usb_vid_pid("19d2", "1373")
+    valid = {"pnp_id": nic, "name": "USB"}
+    assert hn.select_target_usb_adapters([valid])["targets"] == []
+    assert hn.select_target_usb_adapters([valid], zte_android_only=True)["targets"] == [valid]
+
+
+@pytest.mark.parametrize("pid", ["13730", "1352", "1405", "1374"])
+def test_only_exact_live_rndis_pid_is_newly_recognised(pid):
+    from gui.diagnostics import parse_pnp_usb_devices
+    import host_network as hn
+
+    nic = f"USB\\VID_19D2&PID_{pid}&MI_00\\test"
+    assert parse_pnp_usb_devices([{"PNPDeviceID": nic}])["state"] != "stock_android"
+    assert not hn._is_f50_usb_vid_pid("19d2", pid)
+    assert not hn.select_target_usb_adapters([{"pnp_id": nic, "name": "USB"}], zte_android_only=True)["targets"]
+
+
+@pytest.mark.parametrize("problem,state", [(0, "present"), (22, "disabled"), (10, "error")])
+def test_real_windows_adapter_state_requires_the_network_interface(problem, state):
+    from gui.diagnostics import parse_pnp_usb_devices
+
+    composite = {"PNPDeviceID": r"USB\VID_19D2&PID_1373\fixture", "Service": "usbccgp"}
+    adb = {"PNPDeviceID": r"USB\VID_19D2&PID_1373&MI_02\fixture", "Service": "WINUSB"}
+    assert parse_pnp_usb_devices([composite, adb])["android_rndis"] == "unknown"
+    net = {"PNPDeviceID": r"USB\VID_19D2&PID_1373&MI_00\fixture",
+           "Service": "usbrndis6", "ConfigManagerErrorCode": problem}
+    info = parse_pnp_usb_devices([composite, net, adb])
+    assert info["android_rndis"] == state
+    assert not info["webui_usb_correlated"]

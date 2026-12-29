@@ -1146,6 +1146,11 @@ def _wrong_model_issue(model: str) -> dict[str, str]:
     }
 
 
+def _zte_android_usb_id(pnp_id: str) -> bool:
+    # MU3356 with Android's rndis,adb composition uses a different PID from stock.
+    return bool(re.search(r"VID_19D2&PID_(?:024[0-9A-F]|1373)(?=&|\\|$)", pnp_id, re.I))
+
+
 def parse_pnp_usb_devices(
     devices: list[dict[str, Any]],
     *,
@@ -1164,7 +1169,7 @@ def parse_pnp_usb_devices(
         pnp_u = dev["pnp_upper"]
         if "VID_1782&PID_4D00" in pnp_u or "VID_1782&PID_4D03" in pnp_u:
             brom_devs.append(dev)
-        elif "VID_19D2&PID_0246" in pnp_u or "VID_19D2&PID_024" in pnp_u:
+        elif _zte_android_usb_id(pnp_u):
             stock_devs.append(dev)
         elif "VID_1D6B&PID_0104" in pnp_u:
             openwrt_devs.append(dev)
@@ -1241,6 +1246,8 @@ def parse_pnp_usb_devices(
         }
 
     if stock_devs:
+        nics = [d for d in stock_devs if "&MI_00" in d["pnp_upper"] or "rndis" in d["service"]]
+        disabled = any(d["error_code"] == 22 for d in nics)
         rndis_err = [d for d in stock_devs if d["error_code"] != 0]
         if rndis_err:
             codes = ",".join(str(d["error_code"]) for d in rndis_err)
@@ -1248,7 +1255,10 @@ def parse_pnp_usb_devices(
                 {
                     "code": "STOCK_RNDIS_DRIVER_ERROR",
                     "severity": "error",
-                    "message": f"检测到 F50 Pro 原厂设备 (19D2:0246)，但 Windows RNDIS 网卡驱动异常（错误码 {codes}），请换主板后置口或点击「修复 USB 网卡」。",
+                    "message": (
+                        "Windows 已禁用安卓 RNDIS 网卡（代码 22）。请在设备管理器的「网络适配器」中启用对应网卡。"
+                        if disabled else f"安卓 USB 网卡驱动异常（错误码 {codes}），请检查驱动或数据线。"
+                    ),
                 }
             )
         safe_web = _sanitize_webui_identity(webui_info)
@@ -1270,7 +1280,7 @@ def parse_pnp_usb_devices(
                     "code": "WEBUI_NOT_REACHABLE_YET",
                     "severity": "warn",
                     "message": (
-                        "已检测到 USB 设备 19D2:0246，但暂未连上原厂管理后台"
+                        "已检测到安卓 USB 设备，但暂未连上原厂管理后台"
                         "（若刚通电请等待约 20 秒；若你修改过原厂后台 IP 且未自动识别，可在「② 方案与密码设置」手动填入实际 IP；"
                         "同时检查代理软件/VPN 是否拦截局域网地址）。"
                     ),
@@ -1289,6 +1299,7 @@ def parse_pnp_usb_devices(
             "webui_usb_correlated": webui_usb_correlated,
             "stock_adapter_name": stock_adapter_name,
             "stock_adapter_pnp_id": stock_adapter_pnp_id,
+            "android_rndis": "disabled" if disabled else "error" if rndis_err else "present" if len(nics) == 1 else "unknown",
             "stock_pnp_ids": sorted({d["pnp_upper"] for d in stock_devs if d.get("pnp_upper")}),
             "device_count": len(stock_devs),
             "error_codes": sorted({d["error_code"] for d in stock_devs if d["error_code"] != 0}),
@@ -1529,7 +1540,7 @@ def repair_usb_network_via_worker(
                 "correlated_stock_adapters": 0,
                 "notes": notes,
                 "error": (
-                    f"原厂 19D2:0246 网卡驱动异常、未通过 USB 路由关联确认唯一原厂网卡，或 {used_host} 后台（MU3356）身份未确认，已停止修改网卡配置。"
+                    f"安卓 RNDIS 网卡驱动异常、未通过 USB 路由关联确认唯一原厂网卡，或 {used_host} 后台（MU3356）身份未确认，已停止修改网卡配置。"
                     "请更换主板后置 USB 口/数据线，或在「② 方案与密码设置」确认自定义原厂后台 IP，并确保仅连接一台目标 F50 Pro。"
                 ),
             }
@@ -1571,7 +1582,7 @@ def repair_usb_network_via_worker(
         stock_up = [
             a for a in adapters
             if isinstance(a, dict)
-            and "VID_19D2&PID_024" in str(a.get("PnpDeviceID") or a.get("pnp_id") or "").upper()
+            and _zte_android_usb_id(str(a.get("PnpDeviceID") or a.get("pnp_id") or ""))
             and str(a.get("Status") or a.get("status") or "").lower() == "up"
             and (not target_pnp or str(a.get("PnpDeviceID") or a.get("pnp_id") or "").upper() == target_pnp.upper())
             and (not stock_iface_name or str(a.get("Name") or a.get("name") or "") == stock_iface_name)
@@ -1594,7 +1605,7 @@ def repair_usb_network_via_worker(
                 "isolated_count": iso_targets,
                 "correlated_stock_adapters": len(stock_up),
                 "notes": notes,
-                "message": f"原厂 F50 Pro (MU3356 / 19D2:0246) RNDIS 网卡已隔离并关联在线（{stock_ip}/24 无默认网关/DNS/IPv6），{used_host} 后台与路由审计通过。",
+                "message": f"F50 Pro (MU3356) 安卓 RNDIS 网卡已隔离并关联在线（{stock_ip}/24 无默认网关/DNS/IPv6），{used_host} 后台与路由审计通过。",
             }
         return {
             "ok": False,
@@ -1604,7 +1615,7 @@ def repair_usb_network_via_worker(
             "correlated_stock_adapters": len(stock_up),
             "notes": notes,
             "error": (
-                f"原厂 19D2:0246 网卡防断网隔离、{used_host} 后台（MU3356）或路由审计尚未全部通过。"
+                f"安卓 RNDIS 网卡防断网隔离、{used_host} 后台（MU3356）或路由审计尚未全部通过。"
                 "请更换主板后置 USB 口/数据线，或在「② 方案与密码设置」确认自定义原厂后台 IP，或在设备管理器中更新为「Microsoft -> 基于远程 NDIS 的 Internet 共享设备」。"
             ),
         }
@@ -1675,7 +1686,7 @@ def repair_usb_network_via_worker(
         "ok": False,
         "mode": str(state or "disconnected"),
         "notes": notes,
-        "error": "当前未检测到处于原厂安卓 (19D2:0246) 或 OpenWrt (1D6B:0104) 模式的 F50 Pro USB 网卡，请先检查数据线与主板后置 USB 口。",
+        "error": "当前未检测到处于安卓 (19D2:024x / 1373) 或 OpenWrt (1D6B:0104) 模式的 F50 Pro USB 网卡，请先检查数据线与主板后置 USB 口。",
     }
 
 

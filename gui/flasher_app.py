@@ -4957,7 +4957,18 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     state = "切换中或配置未生效"
                 saved = {"on": "开启", "off": "关闭", "default": "跟随刷机方案"}[result["saved"]]
                 self._post_ui("call", self._trigger_radar_now)
-                return f"安卓 USB 网卡{state}\n当前模式　{result['state']}\n开机选择　{saved}"
+                message = f"安卓 USB 网卡{state}\n当前模式　{result['state']}\n开机选择　{saved}"
+                if result["enabled"]:
+                    pc = detect_usb_device_state(probe_network=False)
+                    host_note = {
+                        "disabled": "Windows 已禁用网卡（代码 22）。请在设备管理器中启用对应的 RNDIS 网卡。",
+                        "error": "Windows 网卡驱动异常，请检查设备管理器。",
+                        "present": "Windows 已识别网卡，尚未核验网络连通性。",
+                    }.get(pc.get("android_rndis"), "尚未确认 Windows 识别到网卡，请稍后重新读取状态。")
+                    message += "\n" + host_note
+                elif result["saved"] == "on":
+                    message += "\n已保存开启。旧版安卓启动完成约 50 秒后再应用，请稍后复查。"
+                return message
 
             self._launch_bg_task(title, task, on_success=lambda msg: messagebox.showinfo(title, msg))
 

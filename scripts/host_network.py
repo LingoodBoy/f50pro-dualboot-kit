@@ -120,6 +120,9 @@ def _run_priv_posix(cmd: list[str], *, check: bool = True) -> subprocess.Complet
     return _run_cmd(cmd, check=check)
 
 
+_ANDROID_NET_PNP = r"VID_19D2&PID_(?:024[0-9A-F]|1373)(?=&|\\|$)"
+
+
 def select_target_usb_adapters(
     candidates: list[dict[str, Any]],
     *,
@@ -157,7 +160,8 @@ def select_target_usb_adapters(
             (vid == "1d6b" and pid == "0104") or ("VID_1D6B&PID_0104" in pnp_id.upper())
         )
         is_f50_zte_vid = (include_zte_android or zte_android_only) and (
-            (vid == "19d2" and pid.startswith("024")) or ("VID_19D2&PID_024" in pnp_id.upper())
+            (vid == "19d2" and (pid.startswith("024") or pid == "1373"))
+            or re.search(_ANDROID_NET_PNP, pnp_id, re.I)
         )
         if not (is_f50_openwrt_vid or is_f50_zte_vid):
             # Explicitly refuse matching solely on broad strings like RNDIS / USB Ethernet / CDC NCM / usb0
@@ -494,7 +498,7 @@ _LINUX_PROC_NET_IPV6_CONF = Path("/proc/sys/net/ipv6/conf")
 def _is_f50_usb_vid_pid(vid: str, pid: str) -> bool:
     v = vid.strip().lower().removeprefix("0x").zfill(4)
     p = pid.strip().lower().removeprefix("0x").zfill(4)
-    return (v == "1d6b" and p == "0104") or (v == "19d2" and p.startswith("024"))
+    return (v == "1d6b" and p == "0104") or (v == "19d2" and (p.startswith("024") or p == "1373"))
 
 
 def _check_linux_f50_usb_disconnected(usb_root: Path | None = None) -> dict[str, Any]:
@@ -519,7 +523,7 @@ def _check_linux_f50_usb_disconnected(usb_root: Path | None = None) -> dict[str,
 
 
 def _parse_macos_ioreg_f50_usb_count(plist_bytes: bytes) -> int:
-    """Count connected F50 Pro USB devices (1D6B:0104 or 19D2:024*) from `ioreg -r -c IOUSBHostDevice -a` plist."""
+    """Count connected F50 Pro USB devices (1D6B:0104 or 19D2:024x / 1373) from `ioreg -r -c IOUSBHostDevice -a` plist."""
     data = plistlib.loads(plist_bytes)
     found: dict[Any, tuple[str, str]] = {}
 
@@ -713,7 +717,7 @@ def _check_windows_f50_usb_disconnected() -> dict[str, Any]:
     live_usb_raw = _ps(
         "$ok = $true; $hits = @(); "
         "try { $hits = @(Get-CimInstance Win32_PnPEntity -ErrorAction Stop | "
-        "Where-Object { $_.PNPDeviceID -match 'VID_1D6B&PID_0104|VID_19D2&PID_024' } | "
+        f"Where-Object {{ $_.PNPDeviceID -match 'VID_1D6B&PID_0104|{_ANDROID_NET_PNP}' }} | "
         "Select-Object -ExpandProperty PNPDeviceID) } catch { $ok = $false }; "
         "@{ query_ok = $ok; connected_count = $hits.Count } | ConvertTo-Json -Compress"
     )
@@ -1588,9 +1592,9 @@ def audit_default_routes(
     """Read-only verification that 0.0.0.0/0 and ::/0 do not route via correlated F50 Pro USB interface(s)."""
     if sys.platform == "win32":
         pnp_regex = (
-            "VID_19D2&PID_024"
+            _ANDROID_NET_PNP
             if zte_android_only
-            else ("VID_1D6B&PID_0104|VID_19D2&PID_024" if include_zte_android else "VID_1D6B&PID_0104")
+            else ("VID_1D6B&PID_0104|" + _ANDROID_NET_PNP if include_zte_android else "VID_1D6B&PID_0104")
         )
         raw = _ps(
             "$qErrs = @();"
@@ -1746,8 +1750,8 @@ def main() -> int:
     p_aud = sub.add_parser("audit", help="Verify host default gateway does not traverse correlated F50 Pro USB interface")
     p_aud.add_argument("--target-iface")
     p_aud.add_argument("--target-pnp-id")
-    p_aud.add_argument("--include-zte-android", action="store_true", help="Also inspect stock ZTE Android 19D2:024* adapters")
-    p_aud.add_argument("--zte-android-only", action="store_true", help="Inspect ONLY stock ZTE Android 19D2:024* adapters")
+    p_aud.add_argument("--include-zte-android", action="store_true", help="Also inspect stock ZTE Android 19D2:024x / 1373 adapters")
+    p_aud.add_argument("--zte-android-only", action="store_true", help="Inspect ONLY stock ZTE Android 19D2:024x / 1373 adapters")
     sub.add_parser("bind-rndis", help="Bind Windows RNDIS6 driver (no-op on POSIX)")
     p_iso = sub.add_parser("isolate", help="Isolate correlated F50 Pro USB adapter to static management IP only")
     p_iso.add_argument("--ip", default="192.168.77.12")
@@ -1755,8 +1759,8 @@ def main() -> int:
     p_iso.add_argument("--allow-host-route-hijack", action="store_true", help="Explicit override required to use internet-exit on Windows")
     p_iso.add_argument("--target-iface")
     p_iso.add_argument("--target-pnp-id")
-    p_iso.add_argument("--include-zte-android", action="store_true", help="Also isolate stock ZTE Android 19D2:024* adapter")
-    p_iso.add_argument("--zte-android-only", action="store_true", help="Isolate ONLY stock ZTE Android 19D2:024* adapters (never OpenWrt 1D6B:0104)")
+    p_iso.add_argument("--include-zte-android", action="store_true", help="Also isolate stock ZTE Android 19D2:024x / 1373 adapter")
+    p_iso.add_argument("--zte-android-only", action="store_true", help="Isolate ONLY stock ZTE Android 19D2:024x / 1373 adapters (never OpenWrt 1D6B:0104)")
     p_iso.add_argument("--snapshot", type=Path)
     p_res = sub.add_parser("restore", help="Restore saved network snapshot after unplugging F50 Pro USB")
     p_res.add_argument("--snapshot", type=Path, required=True)
