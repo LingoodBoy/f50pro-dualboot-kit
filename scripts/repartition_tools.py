@@ -23,6 +23,7 @@ from brom_backup import (
     SPD_ERR_MARKERS,
     _parse_sha256sums,
     erase_partition_fenced,
+    readable_size,
     parse_partition_xml,
     verify_backup_dir,
 )
@@ -1328,7 +1329,9 @@ def _snapshot_prefix(sess: Any, plan: dict, run: Path) -> dict[str, str]:
         name = row["partition"]
         if name == "super":
             break
-        result[name] = _digest_live(sess, name, row["before_mib"] * MIB, run)
+        size = readable_size(name, row["before_mib"] * MIB)
+        if size:  # otherwise its second copy is on this list as well
+            result[name] = _digest_live(sess, name, size, run)
     return result
 
 

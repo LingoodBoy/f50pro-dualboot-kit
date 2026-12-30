@@ -93,6 +93,21 @@ _IN_MEMORY_READBACK_MAX = 64 << 20
 _READ_FILE_WINDOW = 128 << 20
 
 
+NV_UNREAD_BYTES = 512
+
+
+def _nv_reads_short(part: str) -> bool:
+    """spd_dump always leaves out the last sector it is asked for on these partitions, in a full backup too."""
+    return "downloadnv" in part or "factorynv" in part
+
+
+def readable_size(part: str, capacity: int) -> int:
+    """Bytes of a whole partition spd_dump can return. 0: it silently reads the second copy (``..nv2``) instead."""
+    if "nv1" in part:
+        return 0
+    return capacity - NV_UNREAD_BYTES if _nv_reads_short(part) else capacity
+
+
 def bsp_tail_reread_offset(trimmed_len: int) -> int:
     """Page-aligned (512 B for tiny images) re-read offset strictly below a chsize trim point (>= 1 overlapping byte)."""
     for align in (4096, 512):
@@ -2706,7 +2721,7 @@ class SpdSession:
 
     def _run_read_part_cmd(self, part: str, offset: int, size: int, fname: str, *, timeout: int) -> int | None:
         """Run one fenced ``read_part`` and return the ``chsize bsp image`` length spd_dump trimmed ``fname`` to (if any)."""
-        args: list[object] = ["read_part", part, str(offset), size, fname]
+        args: list[object] = ["read_part", part, str(offset), size + NV_UNREAD_BYTES * _nv_reads_short(part), fname]
         ok = f"Read Part Done: {part}+"
         seen: list[str] = []
         if part == "userdata":

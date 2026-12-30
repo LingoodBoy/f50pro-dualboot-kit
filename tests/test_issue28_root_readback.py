@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import queue
 import shlex
@@ -109,6 +110,8 @@ class _FakeSpdProc:
             part, off_s, size_s, fname = tokens[1], tokens[2], tokens[3], tokens[4]
             offset = int(off_s, 0)
             size = int(size_s, 0)
+            if "downloadnv" in part or "factorynv" in part:
+                size -= 512  # what every spd_dump does, whatever length is asked for
             data = self.partitions[part][offset : offset + size]
             assert len(data) == size, f"Fixture partition {part} too short for {offset}+{size}"
             if self.tail_mutator is not None and offset > 0:
@@ -386,5 +389,26 @@ def test_a_read_shorter_than_the_signed_image_keeps_the_requested_bytes(tmp_path
         assert sorted(p.name for p in work_dir.iterdir() if p.name.startswith(".")) == []
         reads = [c for c in proc.commands if c[0] == "read_part"]
         assert len(reads) == (3 if empties else 1)
+    finally:
+        sess.close(reboot=False)
+
+
+def test_nv_partitions_are_read_as_far_as_spd_dump_can(tmp_path: Path) -> None:
+    """MU3356 restore stopped at nr_factorynv: 35 MiB asked, 35 MiB - 512 B returned, before the table was changed."""
+    import repartition_tools as rp
+
+    capacity = 1 << 20
+    parts = {n: _pattern_bytes(capacity, i) for i, n in enumerate(("misc", "nr_factorynv", "nr_runtimenv2", "nr_downloadnv_a"))}
+    sess, work_dir, proc = _open_fake_session(tmp_path, parts, readonly_outputs=False)
+    names = ["misc", "nr_factorynv", "nr_runtimenv1", "nr_runtimenv2", "nr_downloadnv_a", "super"]
+    plan = {"partition_table": [{"partition": n, "before_mib": 1} for n in names]}
+    try:
+        got = rp._snapshot_prefix(sess, plan, work_dir)
+        assert got == {n: hashlib.sha256(d[: capacity - (512 if "factory" in n or "download" in n else 0)]).hexdigest()
+                       for n, d in parts.items()}
+        asked = {c[1]: int(c[3]) for c in proc.commands if c[0] == "read_part"}
+        assert max(asked.values()) == capacity, "never past the end of the partition"
+        # The file of a full backup is 512 B short as well and must read back in full.
+        assert sess.read_part("nr_factorynv", capacity - 512, "n.bin") == parts["nr_factorynv"][:-512]
     finally:
         sess.close(reboot=False)
