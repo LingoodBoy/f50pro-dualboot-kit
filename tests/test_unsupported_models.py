@@ -843,6 +843,72 @@ def test_same_port_reboot_to_download_still_works_and_binds_final_instance(monke
         gate.check_download()
 
 
+_ONLINE = ("port", 0x1D6B, 0x0104, "os")
+_BOOT_DIAG = ("port", 0x1782, 0x4D00, "usb:100")
+_DL_DIAG = ("port", 0x1782, 0x4D00, "usb:200")
+
+
+def _switching_gate(monkeypatch, later):
+    """OpenWrt -> 4D00 boot_diag, as recorded on MU3356. ``later`` is what the handshake loop sees next."""
+    snapshots = iter([[_ONLINE], [_ONLINE], [], [_BOOT_DIAG], [_BOOT_DIAG], *later])
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
+    monkeypatch.setattr(bb, "trigger_online_reboot_once", lambda **kw: {"method": "mock"})
+    gate = bb._DownloadGate(webui_host="auto")
+    gate.wait("direct", 2)
+    assert gate.download == _BOOT_DIAG
+    return gate
+
+
+@pytest.mark.parametrize("gap_seen", [True, False])
+def test_mu3356_switch_between_two_4d00_instances_is_accepted_once(monkeypatch, gap_seen):
+    gate = _switching_gate(monkeypatch, [*([[]] if gap_seen else []), [_DL_DIAG], [_DL_DIAG], [("port", 0x1782, 0x4D00, "usb:300")]])
+    if gap_seen:
+        gate.check_download(allow_gap=True)
+    gate.check_download(allow_gap=True)
+    gate.check_download()
+    assert gate.download == _DL_DIAG
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        gate.check_download(allow_gap=True)
+
+
+@pytest.mark.parametrize("bad", ["other_port", "two_devices", "unreadable", "back_to_system", "lost_after_switch"])
+def test_mu3356_switch_still_rejects_anything_else(monkeypatch, bad):
+    other = ("port-b", 0x1782, 0x4D00, "usb:200")
+    gate = _switching_gate(monkeypatch, {
+        "other_port": [[], [other]],
+        "two_devices": [[], [_DL_DIAG, other]],
+        "unreadable": [[], None],
+        "back_to_system": [[], [_ONLINE]],
+        "lost_after_switch": [[_DL_DIAG], []],
+    }[bad])
+    gate.check_download(allow_gap=True)
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        gate.check_download(allow_gap=True)
+
+
+def test_mu3356_switch_gap_is_bounded(monkeypatch):
+    gate = _switching_gate(monkeypatch, [[], [], []])
+    clock = [100.0]
+    monkeypatch.setattr(bb.time, "monotonic", lambda: clock[0])
+    gate.check_download(allow_gap=True)
+    clock[0] += bb.DOWNLOAD_SWITCH_GAP_SEC - 0.1
+    gate.check_download(allow_gap=True)
+    clock[0] += 0.2
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        gate.check_download(allow_gap=True)
+
+
+def test_download_already_running_at_start_may_not_re_enumerate(monkeypatch):
+    # Nothing was rebooted by this run, so a second instance on the port is not the expected switch.
+    snapshots = iter([[_BOOT_DIAG], [_BOOT_DIAG], [_BOOT_DIAG], [], [_DL_DIAG]])
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
+    gate = bb._DownloadGate(webui_host="auto")
+    gate.wait("direct", 2)
+    gate.check_download(allow_gap=True)
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        gate.check_download(allow_gap=True)
+
+
 def test_windows_replug_same_pnp_id_gets_distinct_arrival_stamp(monkeypatch):
     import ctypes
     import uuid

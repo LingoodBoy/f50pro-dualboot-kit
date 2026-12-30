@@ -1569,6 +1569,10 @@ def _usb_port_snapshot() -> list[_UsbTarget] | None:
         return None
 
 
+# Longest accepted absence while boot_diag turns into dl_diag. Measured on MU3356: 0.33 s.
+DOWNLOAD_SWITCH_GAP_SEC = 5.0
+
+
 class _DownloadGate:
     """Do the long wait in Python, before the native tool can kick an arbitrary download port."""
 
@@ -1580,6 +1584,8 @@ class _DownloadGate:
         self.trigger_args = trigger_args
         self.reboot_info: dict[str, Any] | None = None
         self.fd_only = False
+        self.switched = False
+        self.gap_since: float | None = None
 
     def _current(self) -> _UsbTarget | None:
         now = _usb_port_snapshot()
@@ -1661,13 +1667,20 @@ class _DownloadGate:
         if self.fd_only:
             return
         device = self._current()
-        # Only the native boot_diag -> dl_diag transition may re-enumerate.
-        if self.download and self.download[2] == 0x4D03:
+        # The native --kickto 2 request re-enumerates the port exactly once (boot_diag -> dl_diag). boot_diag is
+        # 4D03 on some boots, but MU3356 normally shows 4D00 both before and after (0.3 s apart), so the product
+        # ID cannot tell the two apart. One short gap on the same port is allowed, then the instance is pinned.
+        if self.download and not self.switched:
             if not device and allow_gap:
-                return
-            if device and device[1:3] == (0x1782, 0x4D00):
+                now = time.monotonic()
+                if self.gap_since is None:
+                    self.gap_since = now
+                if now - self.gap_since < DOWNLOAD_SWITCH_GAP_SEC:
+                    return
+            if device and device != self.download and device[1:3] == (0x1782, 0x4D00):
                 self.download = device
                 self.disconnected = False
+                self.switched = True
         if not device or self.disconnected or device != self.download:
             raise UnsupportedDeviceModel("原 USB 下载端口已断开或设备已改变，已停止。")
 
