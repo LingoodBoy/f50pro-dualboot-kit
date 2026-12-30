@@ -404,11 +404,50 @@ def test_nv_partitions_are_read_as_far_as_spd_dump_can(tmp_path: Path) -> None:
     plan = {"partition_table": [{"partition": n, "before_mib": 1} for n in names]}
     try:
         got = rp._snapshot_prefix(sess, plan, work_dir)
-        assert got == {n: hashlib.sha256(d[: capacity - (512 if "factory" in n or "download" in n else 0)]).hexdigest()
+        assert got == {n + ("#compared" if "factory" in n else ""):
+                       hashlib.sha256(d[: capacity - (512 if "factory" in n or "download" in n else 0)]).hexdigest()
                        for n, d in parts.items()}
         asked = {c[1]: int(c[3]) for c in proc.commands if c[0] == "read_part"}
         assert max(asked.values()) == capacity, "never past the end of the partition"
         # The file of a full backup is 512 B short as well and must read back in full.
         assert sess.read_part("nr_factorynv", capacity - 512, "n.bin") == parts["nr_factorynv"][:-512]
+    finally:
+        sess.close(reboot=False)
+
+
+def test_what_flashing_changes_by_itself_is_no_damage(tmp_path: Path) -> None:
+    """MU3356 restore stopped after super and 27 more partitions had verified: only these three had 'changed'."""
+    import repartition_tools as rp
+
+    mib = 1 << 20
+    parts = {"persist": _pattern_bytes(mib, 1), "miscdata": _pattern_bytes(mib, 2), "uboot_log": _pattern_bytes(mib, 3),
+             "nr_factorynv": _pattern_bytes(10 * mib, 4)}
+    sess, work_dir, _ = _open_fake_session(tmp_path, parts, readonly_outputs=False)
+    plan = {"partition_table": [{"partition": n, "before_mib": len(d) // mib} for n, d in parts.items()]
+            + [{"partition": "super", "before_mib": 1}]}
+
+    def flip(name: str, at: int) -> None:
+        data = bytearray(parts[name])
+        data[at] ^= 0xFF
+        parts[name] = bytes(data)
+
+    try:
+        before = rp._snapshot_prefix(sess, plan, work_dir)
+        # The journal of a run that stopped before this fix: whole digests, compared as far as possible.
+        old = {n: "0" * 64 for n in parts} | {"persist": before["persist"]}
+        for name, at in (("miscdata", 0x2800), ("miscdata", 0x821FF), ("uboot_log", 5), ("nr_factorynv", 9 * mib)):
+            flip(name, at)
+        now = rp._snapshot_prefix(sess, plan, work_dir)
+        assert rp._prefix_changes(before, now) == rp._prefix_changes(old, now) == []
+        for name, at in (("miscdata", 0x27FF), ("miscdata", 0x2A00), ("nr_factorynv", 8 * mib - 1), ("persist", 0)):
+            flip(name, at)
+            assert rp._prefix_changes(before, rp._snapshot_prefix(sess, plan, work_dir)) == [name]
+            flip(name, at)
+        flip("persist", 0)
+        now = rp._snapshot_prefix(sess, plan, work_dir)
+        assert rp._prefix_changes(old, now) == ["persist"]
+        assert rp._prefix_changes({}, now) == ["persist", "miscdata", "nr_factorynv"], "an empty journal proves nothing"
+        with pytest.raises(RuntimeError, match="persist"):
+            rp._require_same_prefix(sess, plan, work_dir, {"prefix": before}, "x")
     finally:
         sess.close(reboot=False)

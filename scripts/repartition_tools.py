@@ -978,6 +978,13 @@ WARNING = "安卓将恢复出厂，应用和数据全部清空。本工具的备
 NEXT_STEP = "未发送重启。保持下载模式和 USB 连接，保留原工作目录与备份，重新预览并确认同一计划后续跑。"
 READ_WINDOW = 128 * MIB
 USERDATA_HEAD = 4 * MIB
+# Writing partitions changes parts of the protected area by itself (measured on MU3356, FDL2 unchanged throughout):
+# the boot log grows, FDL2 keeps its record of the flash run in two miscdata sectors, and behind the stored values
+# (0xf60600 B) a read of the factory NV returns whatever FDL2 last held in RAM.
+BOOT_LOG_PARTITION = "uboot_log"
+MISCDATA_FLASH_RECORDS = ((0x2800, 0x2A00), (0x82000, 0x82200))
+FACTORY_NV_COMPARED = 8 * MIB
+PARTIAL_DIGEST = "#compared"
 ERASE_EDGE = 64 * MIB
 ALLOWED_TAIL = frozenset((*SHIFTED_VOLATILE_PARTITIONS, "fulldumpdb",
                           *(f"{base}_{slot}" for base in SHIFTED_VBMETA_BASES for slot in ("a", "b")),
@@ -1330,9 +1337,31 @@ def _snapshot_prefix(sess: Any, plan: dict, run: Path) -> dict[str, str]:
         if name == "super":
             break
         size = readable_size(name, row["before_mib"] * MIB)
-        if size:  # otherwise its second copy is on this list as well
+        if not size or name == BOOT_LOG_PARTITION:  # a size of 0: its second copy is on this list as well
+            continue
+        if name == "miscdata":
+            data = bytearray(_read_live(sess, name, size, "prefix"))
+            for start, end in MISCDATA_FLASH_RECORDS:
+                data[start:end] = bytes(len(data[start:end]))
+            result[name + PARTIAL_DIGEST] = sha256_bytes(bytes(data))
+        elif name == "nr_factorynv":
+            result[name + PARTIAL_DIGEST] = _digest_live(sess, name, min(size, FACTORY_NV_COMPARED), run)
+        else:
             result[name] = _digest_live(sess, name, size, run)
     return result
+
+
+def _prefix_changes(before: dict[str, str], now: dict[str, str]) -> list[str]:
+    """Protected partitions that differ. A journal written before the partial digests existed has whole ones in their
+    place. Those cannot be compared, everything else still is."""
+    return [name.removesuffix(PARTIAL_DIGEST) for name, digest in now.items()
+            if before.get(name) != digest
+            and not (name.endswith(PARTIAL_DIGEST) and name not in before and name.removesuffix(PARTIAL_DIGEST) in before)]
+
+
+def _require_same_prefix(sess: Any, plan: dict, run: Path, state: dict, message: str) -> None:
+    if changed := _prefix_changes(state["prefix"], _snapshot_prefix(sess, plan, run)):
+        raise RuntimeError(f"{message}（{', '.join(changed)}）")
 
 
 def _journal(out_dir: Path) -> Path:
@@ -1489,8 +1518,8 @@ def _apply_partition_plan(sess: Any, backup: Path, out_dir: Path, plan: dict, ar
             if _digest_live(sess, name, (backup / name).stat().st_size, run) != old_sums[name]:
                 raise RuntimeError(f"备份后 {name} 内容已变化，拒绝改分区")
         prefix = _snapshot_prefix(sess, plan, run)
-        if state.get("prefix", prefix) != prefix:
-            raise RuntimeError("受保护分区内容变化")
+        if changed := _prefix_changes(state.get("prefix", prefix), prefix):
+            raise RuntimeError(f"受保护分区内容变化（{', '.join(changed)}）")
         _seq_cmd(sess, ["skip_confirm", "1"], timeout=30)
         if sha256_file(post / "partition_list.xml") != plan["new_xml_sha256"]:
             raise RuntimeError("分区表在写入前被替换")
@@ -1503,8 +1532,7 @@ def _apply_partition_plan(sess: Any, backup: Path, out_dir: Path, plan: dict, ar
     # fulldumpdb. Never repartition, reset userdata or undo that flash here.
     handed_off = state.get("phase") == "flashing"
     if not handed_off:
-        if _snapshot_prefix(sess, plan, run) != state["prefix"]:
-            raise RuntimeError("分区表写入后受保护分区 SHA-256 不符")
+        _require_same_prefix(sess, plan, run, state, "分区表写入后受保护分区 SHA-256 不符")
         if live == target:
             # A new download process has no settings from the previous
             # connection. Restore its transport mode only after revalidation.
@@ -1556,8 +1584,8 @@ def _apply_partition_plan(sess: Any, backup: Path, out_dir: Path, plan: dict, ar
             state["verified"][name] = expected
             checkpoint("verified_" + name)
 
-    if not handed_off and _snapshot_prefix(sess, plan, run) != state["prefix"]:
-        raise RuntimeError("受保护分区读回不一致，禁止切槽")
+    if not handed_off:
+        _require_same_prefix(sess, plan, run, state, "受保护分区读回不一致，禁止切槽")
     if _table(sess, "final", plan, rewritten=live == original) != target:
         raise RuntimeError("最终分区表不一致，禁止切槽")
     _verify_identity(sess, backup, "after")
