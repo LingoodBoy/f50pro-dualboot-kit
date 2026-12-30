@@ -59,9 +59,9 @@ See [docs/profiles.md](docs/profiles.md) for full details and flag customization
 
 ---
 
-## Supported Host OSes & Selectable Downloads (`v1.4.1`)
+## Supported Host OSes & Selectable Downloads (`v1.4.2`)
 
-Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.4.1`):
+Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.4.2`):
 
 ### Quick Bootstrap per Host Platform
 
@@ -72,7 +72,7 @@ Pick only the host tool bundle + firmware/APK packs you actually need (via inter
 | **macOS (Apple Silicon / Intel)** | `bash scripts/bootstrap.sh --platform macos` | Universal Mach-O binaries; run `backup` / `flash` / `auto --execute` entirely under `sudo`; `networksetup` isolation | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 | **Android OTG (Termux `arm64`)** | `bash scripts/bootstrap.sh --platform android-arm64` | **Rooted (`su`)**: full `--spd-mode su` (`--kickto 2`). **Non-Root**: `--spd-mode termux-usb` (`--usb-fd`, pre-entered `1782:4d00` only) + wireless ADB / `termux-adb` | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 
-### Selectable Release Packs (`v1.4.1`)
+### Selectable Release Packs (`v1.4.2`)
 
 List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-assets --list-packs`
 
@@ -83,9 +83,9 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 | `host_tools_linux_arm64` | `f50pro-host-tools-linux-arm64.tar.gz` | 0.75 MiB | Linux `aarch64` hosts | `61af85e98990` |
 | `host_tools_macos` | `f50pro-host-tools-macos-universal.tar.gz` | 11.18 MiB | macOS M1–M4 & Intel hosts | `f7cfe8a5dc02` |
 | `host_tools_android_arm64` | `f50pro-host-tools-android-arm64.tar.gz` | 1.30 MiB | Android Termux OTG hosts | `b3a8ae891a73` |
-| `openwrt_base` | `f50pro-base-openwrt-25.12.6-pack.tar.xz` | 33.77 MiB | Profiles `2`, `3` | `d32470e6f5ea` |
+| `openwrt_base` | `f50pro-base-openwrt-25.12.6-pack.tar.xz` | 37.48 MiB | Profiles `2`, `3` | `ae77304d2d22` |
 | `android_pkgs` | `f50pro-android-pkgs-pack.zip` | 30.29 MiB | Profiles `1`, `3` | `242f09e3911f` |
-| `openclash_offline` | `f50pro-openclash-offline-25.12.5-arm64.tar.gz` | 35.78 MiB | Optional (`--openclash`) | `c1b0a739aafe` |
+| `openclash_offline` | `f50pro-openclash-offline-25.12.5-arm64.tar.gz` | 35.78 MiB | Optional (`--openclash`) | `1feb369d20df` |
 
 > **问题反馈（`v1.3.0`）**：图形版失败后可点「反馈问题」，程序会先查新版本和已有问题，再把清理过的报错填进 GitHub issue，由你检查后自己提交；命令行版失败时会打印同样的报告和链接。程序不会自动上传内容。导出的诊断报告也会写明报错类型和出错位置。F50 Pro 有 `MU3356` 和 `MU3353` 两种型号，目前只支持 `MU3356`。同时修复：热更新后备份报 `Discovery deadline expired`（#19）、中断后续跑 OpenWrt 配置被误拦（#14）；扩展 `keys-led 1.2.22`（扫卡等待 15 秒且不把搜网中的卡判为无效 #10、双出口模式断网自动重拨 #5、切回双出口残留路由 #16）、`repeater 1.1.8`（仅蜂窝下热点补开 #15）、`cellular-core 1.0.21` / `cellular-ui 1.1.20`（短信「本地 + SIM」删除 #6）。已刷机设备在 LuCI「扩展热拔插 → 检查在线更新」即可更新扩展。
 
@@ -100,8 +100,8 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 ### 1. Pinned Clone, Python `.venv`, Dependencies & Selected Packs
 
 ```powershell
-# Windows: pin explicit release tag v1.4.1 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.4.1
-git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Windows: pin explicit release tag v1.4.2 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.4.2
+git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 .\scripts\bootstrap.ps1
 # First time on Windows (Run PowerShell as Administrator): pre-install & verify 1782:4D00/4D03 WinUSB drivers
@@ -109,8 +109,8 @@ cd f50pro-dualboot-kit
 ```
 
 ```bash
-# Linux / macOS / Android Termux: pin tag v1.4.1, then auto-detect OS/arch or pass --interactive / --profile
-git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Linux / macOS / Android Termux: pin tag v1.4.2, then auto-detect OS/arch or pass --interactive / --profile
+git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 bash scripts/bootstrap.sh --interactive
 ```
@@ -119,13 +119,13 @@ This creates `.venv`, installs `paramiko`, `pyserial`, and `pytest`, downloads &
 
 ### 2. Strict Preflight, Read-Only Probe, Explicit Backup & Offline Plan Boundaries
 
-**OpenWrt updates on the v1.4.1 source tag**. For profiles 2 and 3, compare the key below with the Release `pubkey.usign` before using it. Set it in the same shell before step 5a, step 5b or `provision-openwrt`. If you omit in-device updates with `--skip-openwrt-updater`, you can skip this step.
+**OpenWrt updates**. The v1.4.2 source already contains the release public key, so profiles 2 and 3 need no extra setting. To pin the key yourself, compare it with the Release `pubkey.usign` and set it in the same shell before step 5a, step 5b or `provision-openwrt`. Empty or malformed values are rejected. `--skip-openwrt-updater` leaves in-device updates out.
 
 ```bash
 export F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058
 ```
 
-In PowerShell, use the assignment in [step A3](docs/beginner-guide.md). When a command needs `sudo`, use `sudo env F50PRO_PATCH_PUBKEY_HEX="$F50PRO_PATCH_PUBKEY_HEX" .venv/bin/python scripts/kit.py …` so only the specified key needs forwarding. See the [Mac backup instructions](docs/multi-platform-host.md) for password input and USB model checks. Source revisions with the later fix include this default key and reject empty or malformed overrides.
+In PowerShell, use the assignment in [step A3](docs/beginner-guide.md). When a command needs `sudo`, use `sudo env F50PRO_PATCH_PUBKEY_HEX="$F50PRO_PATCH_PUBKEY_HEX" .venv/bin/python scripts/kit.py …` so only the specified key needs forwarding. See the [Mac backup instructions](docs/multi-platform-host.md) for password input and USB model checks.
 
 ```bash
 # 1. Host tools + modules strict preflight (zero device contact; exits non-zero if missing)

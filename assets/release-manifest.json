@@ -1,12 +1,12 @@
 {
-  "release_tag": "v1.4.1",
+  "release_tag": "v1.4.2",
   "github_repo": "tanjiu90/f50pro-dualboot-kit",
-  "base_url": "https://github.com/tanjiu90/f50pro-dualboot-kit/releases/download/v1.4.1",
+  "base_url": "https://github.com/tanjiu90/f50pro-dualboot-kit/releases/download/v1.4.2",
   "packs": {
     "openwrt_base": {
       "filename": "f50pro-base-openwrt-25.12.6-pack.tar.xz",
-      "bytes": 35414840,
-      "sha256": "d32470e6f5eaa54854a974d38f44a7cfa1e98d1d0e45716bfaaab11b81bdc0d0",
+      "bytes": 39302516,
+      "sha256": "ae77304d2d22480af65a04345465fd348878ce40aeb92124cc42afe556a215e9",
       "platforms": [
         "all"
       ],
@@ -14,7 +14,7 @@
         "2-dual-stock-openwrt",
         "3-dual-full"
       ],
-      "description": "OpenWrt 25.12.6 modular base ext4 rootfs (6 core addons pre-enabled), Linux 6.12.94 kernel, initramfs, and mu300-keys",
+      "description": "OpenWrt 25.12.6 modular base ext4 rootfs (13 enabled addons, 22 official security updates from 25.12.7), Linux 6.12.94 kernel, initramfs, and mu300-keys",
       "contains": [
         "openwrt-f50pro-25.12.6-base-rootfs.ext4",
         "Image-6.12.94-u30pro-p1.wrapped",
@@ -41,8 +41,8 @@
     },
     "openclash_offline": {
       "filename": "f50pro-openclash-offline-25.12.5-arm64.tar.gz",
-      "bytes": 37517425,
-      "sha256": "c1b0a739aafe9216df8fb08d2535cae5c4650bd8ce6f760c2692ff5fcb1d9f45",
+      "bytes": 37519007,
+      "sha256": "1feb369d20dfd6f712aebc94ee0148e5784b4e7c0e616e64c0b48659fb2ac2d0",
       "platforms": [
         "all"
       ],

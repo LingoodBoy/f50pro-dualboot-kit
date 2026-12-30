@@ -282,7 +282,7 @@ def from_args(args) -> list[Package]:
     if getattr(args, "skip_openwrt_updater", False):
         raise ValueError("可选扩展需要可信商店公钥，不能同时跳过更新器")
     if not getattr(args, "addon_dir", None):
-        raise ValueError("请用 --addon-dir 指定离线签名包目录。v1.4.1 未随附这些独立扩展。")
+        raise ValueError("请用 --addon-dir 指定离线签名包目录。正式发布包未随附这些独立扩展。")
     root = Path(os.path.abspath(args.addon_dir))
     packages = [load_package(root, name) for name in selected]
     if any(name in STAGE3 for name in selected):

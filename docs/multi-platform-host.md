@@ -11,7 +11,7 @@
 
 ---
 
-## 1. 按需自主选择下载 (`v1.4.1`)
+## 1. 按需自主选择下载 (`v1.4.2`)
 
 不必下载全量 150+ MB 资源包；可通过以下 **3 种方式**任意组合下载：
 
@@ -64,7 +64,7 @@ Linux 和 macOS 的方案 1、3 会把构建时指定的 ADB 公钥写入安卓�
    ```
 2. **一键引导与按需下载（固定克隆 Release 标签，不要用会变动的 `main`）**：
    ```bash
-   git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+   git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
    cd f50pro-dualboot-kit
    bash scripts/bootstrap.sh            # 自动识别 linux-x64 或 linux-arm64
    ```
@@ -91,7 +91,7 @@ Linux 和 macOS 的方案 1、3 会把构建时指定的 ADB 公钥写入安卓�
 1. **前置依赖**：系统需有 Python 3.11+（`brew install python@3.11` 或 Xcode Command Line Tools 自带 Python3；`bin/spd_dump` 与 `platform-tools/adb` 均已自带原生 **Universal arm64 + x86_64** 通用二进制）。
 2. **一键引导与按需下载（固定克隆 Release 标签，不要用会变动的 `main`）**：
    ```bash
-   git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+   git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
    cd f50pro-dualboot-kit
    bash scripts/bootstrap.sh --platform macos
    ```
@@ -111,13 +111,13 @@ Linux 和 macOS 的方案 1、3 会把构建时指定的 ADB 公钥写入安卓�
    ```
 4. **macOS 网络服务精准关联与隔离**：`host_network.py` 通过 `networksetup -listnetworkserviceorder` 严格分离 `Hardware Port`、`BSD Device` 与用户重命名的 `Network Service` 并结合 `system_profiler SPUSBDataType` 校验 VID/PID，仅隔离真实 F50 Pro USB 接口 (`management` 模式配置 `192.168.77.12` 空网关，`internet-exit` 模式可放行路由)，并在多设备或用户自定义配置下拒绝盲目覆盖。
 5. **macOS 实测注意事项（来自 #14 用户实机反馈）**：
-   - **上面下载的是 v1.4.1**。先确认可以登录 USB 所接设备的原厂后台，必要时连它的原厂 Wi-Fi。备份命令先用 `sudo -v` 确认 Mac 权限，再隐藏输入原厂后台密码，通过 `--secrets-stdin` 传入。v1.4.1 自身不会询问密码或提示手动重启。方案 2、3 配置 OpenWrt 前，请按[入门指南步骤 A3](beginner-guide.md)核对并设置发布公钥。
-   - **仅含后续修复的源码版**在 Mac 交互终端执行独立备份或一键流程首次备份时，未传入密码才会主动询问。若按回车跳过，等程序明确提示手动重启后，确认只有一台能正常启动的 MU3356，保持 USB 连接并通过后台重启一次。
-   - **后续修复版的 SSH 断线处理**。热点重载后可能需要重新连接。先查看工作目录的 `build/openwrt-credentials.pending.json`，设置确认后查看 `build/openwrt-credentials.json`。不要公开凭据。程序最多重连一次，核对 SSH 指纹、设备身份、槽位和启动标识。若重载回执丢失，还要核实完成记录。无法确认时请保留工作目录和设备状态，不要重新刷机。
-   - **后续修复版的扩展商店检查**。如果提示 `store_status` 不可用，请检查扩展盘是否挂载、扩展面板能否正常打开。只有核实为不带商店的旧面板时才会记录 `store_skipped: legacy_panel`。
+   - **备份前的准备**。先确认可以登录 USB 所接设备的原厂后台，必要时连它的原厂 Wi-Fi。备份命令先用 `sudo -v` 确认 Mac 权限，再隐藏输入原厂后台密码，通过 `--secrets-stdin` 传入。发布公钥已经内置，不用另外设置。
+   - **没有传入密码时**，在 Mac 交互终端执行独立备份或一键流程首次备份时，工具会主动询问。若按回车跳过，等程序明确提示手动重启后，确认只有一台能正常启动的 MU3356，保持 USB 连接并通过后台重启一次。
+   - **SSH 断线处理**。热点重载后可能需要重新连接。先查看工作目录的 `build/openwrt-credentials.pending.json`，设置确认后查看 `build/openwrt-credentials.json`。不要公开凭据。程序最多重连一次，核对 SSH 指纹、设备身份、槽位和启动标识。若重载回执丢失，还要核实完成记录。无法确认时请保留工作目录和设备状态，不要重新刷机。
+   - **扩展商店检查**。如果提示 `store_status` 不可用，请检查扩展盘是否挂载、扩展面板能否正常打开。只有核实为不带商店的旧面板时才会记录 `store_skipped: legacy_panel`。
    - **备份和刷写都要整条命令用 `sudo`**：只给 `spd_dump` 提权（`--spd-mode sudo`）时，读回校验文件 `*_rb.bin` 归 `root` 所有，普通用户的 Python 随后读取会报 `Errno 13: Permission denied`。请用 `sudo .venv/bin/python scripts/kit.py ...`，不要加 `--spd-mode sudo`。
    - **备份和刷机前要先读到型号**：工具启动 `spd_dump` 前必须通过 USB 线从原厂安卓后台读到型号是 `MU3356`（`MU3353` / `MU5353` 焕新版一进刷机模式就变砖）。原厂安卓的 USB 网卡是 RNDIS，Mac 没有这个驱动，只插 USB 线读不到，会停在 `the device model is unverified`（#23）。请看机身标签，确认是 `MU3356` 后加 `--confirm-mu3356` 重新运行。让 Mac 连上设备的 Wi-Fi 不能代替这一步：Wi-Fi 上的设备不一定就是 USB 线上的那一台。
-   - **首次连接 OpenWrt 的 USB 网络**。Mac 无法通过 RNDIS 连接时，先连设备的 Wi-Fi。v1.4.1 的 `auto --execute --reuse-backup --resume` 在记录不匹配时可能重新刷写，请勿用它重试配置。先核实刷写和读回已全部通过、启动目标安全。若只剩 OpenWrt 配置，按[第 6 步](../AGENT-FLASH.md#step-6-os-provisioning)使用原计划单独运行 `provision-openwrt`，需要固定 NCM 时加 `--usb-net-mode ncm --usb-net-persist`。无法确认时请保留原工作目录并停止。
+   - **首次连接 OpenWrt 的 USB 网络**。Mac 无法通过 RNDIS 连接时，先连设备的 Wi-Fi。`auto --execute --reuse-backup --resume` 在记录不匹配时会停止，请勿去掉 `--resume` 重试。先核实刷写和读回已全部通过、启动目标安全。若只剩 OpenWrt 配置，按[第 6 步](../AGENT-FLASH.md#step-6-os-provisioning)使用原计划单独运行 `provision-openwrt`，需要固定 NCM 时加 `--usb-net-mode ncm --usb-net-persist`。无法确认时请保留原工作目录并停止。
    - **数据线**：用 USB-A 扩展坞加 A-to-C 线比较稳定，可避开 C-to-C 线重新枚举时的协商延迟。
 
 ---
@@ -141,7 +141,7 @@ pkg update && pkg upgrade -y
 pkg install -y git python python-cryptography python-pip clang rust libffi openssl android-tools termux-api openssh
 
 # 2. 克隆固定发布标签并部署（仅下载 android-arm64 工具链及所需固件包）
-git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 bash scripts/bootstrap.sh --platform android-arm64
 

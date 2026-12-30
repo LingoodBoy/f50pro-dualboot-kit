@@ -21,9 +21,9 @@ This document defines the strict deterministic execution protocol for any AI cod
 - **`MU3353` (F50 Pro 焕新版) and `MU5353` (U30 Pro 焕新版) are never supported.** They use the Unisoc V610, do not run Android, and brick when `spd_dump` kicks them into download mode. Never start `spd_dump` next to one, never relax the model check, and never retry with other flashing tools.
 - If the kit stops with `the device model is unverified`, ask the human to read the model on the device label. The kit accepts only a model read over the USB cable from a device booted into Android; a model read over Wi-Fi or the LAN may belong to another device. The label is the only way on macOS and Termux, and when the device runs OpenWrt or Profile 3 Android, or is already in download mode. A changed WebUI address needs `--webui-host` (HTTP, not HTTPS). Pass `--confirm-mu3356` **only** after they confirm it says `MU3356`; never on your own judgement, and ask again for every command after a device may have been swapped.
 - If it stops with `more than one device it could catch`, have the human unplug every other ZTE / OpenWrt device. There is no flag to skip this.
-- For profiles 2 and 3 with in-device updates enabled, the v1.4.1 tag used in Step 1 requires `F50PRO_PATCH_PUBKEY_HEX`. Verify the key against the Release `pubkey.usign` and follow [step A3](docs/beginner-guide.md) before flashing. Only source revisions with the later fix include the default key.
+- For profiles 2 and 3 with in-device updates enabled, the v1.4.2 tag used in Step 1 already contains the release public key. Set `F50PRO_PATCH_PUBKEY_HEX` only to pin a key you verified against the Release `pubkey.usign`; empty or malformed values are rejected.
 - After a standalone `kit.py backup`, continue with `kit.py auto --reuse-backup` on the same `--work-dir`; `auto` without it refuses to back up into a non-empty directory.
-- Keep the original backup, plan and readback records. On v1.4.1, `auto --execute --reuse-backup --resume` can fall back to flashing if the records do not match. Do not use it to retry configuration. Only after confirming the flash completed, the readback passed and the boot target is safe, continue with the authorized unfinished operation in Step 6 using the original plan. Stop if the evidence is incomplete.
+- Keep the original backup, plan and readback records. `auto --execute --reuse-backup --resume` stops when the records do not match; do not drop `--resume` to get past that. (v1.4.1 and older could flash again instead.) Only after confirming the flash completed, the readback passed and the boot target is safe, continue with the authorized unfinished operation in Step 6 using the original plan. Stop if the evidence is incomplete.
 
 ## Step 1: Pinned Clone, Bootstrap (Per-Platform Selectable) & Strict Preflight
 
@@ -31,7 +31,7 @@ Pin an explicit Release tag (or verified commit SHA) — never pull mutable `mai
 
 - **Windows PC**:
   ```powershell
-  git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+  git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
   cd f50pro-dualboot-kit
   .\scripts\bootstrap.ps1 -Profile <PROFILE_ID>  # add -SkipOpenClash if unused
   .\scripts\install_unisoc_drivers.bat           # Admin once: pre-installs & verifies 1782:4D00 / 1782:4D03 WinUSB (--force --all)
@@ -40,7 +40,7 @@ Pin an explicit Release tag (or verified commit SHA) — never pull mutable `mai
   ```
 - **Linux (`x86_64` / `arm64`) / macOS (`Universal`) / Android Termux (`arm64`)**:
   ```bash
-  git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+  git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
   cd f50pro-dualboot-kit
   bash scripts/bootstrap.sh --profile <PROFILE_ID>  # add --no-openclash if unused
   .venv/bin/python -m pytest -v
@@ -63,7 +63,7 @@ Expected assertions before proceeding:
 Ask the user for:
 - Which profile they want: `1-android-ufi`, `2-dual-stock-openwrt`, or `3-dual-full` (default recommendation: `3-dual-full`)
 - Whether to include clean offline OpenClash (`--openclash`)
-- Have the user enter the stock WebUI password locally via the hidden prompt for automated reboot. The pinned v1.4.1 tag has no manual restart prompt. In a later version offering one, act only on the explicit manual restart instruction with a single verified, bootable MU3356 connected. Never swap devices.
+- Have the user enter the stock WebUI password locally via the hidden prompt for automated reboot. If the automatic reboot does not happen, the kit prompts for a manual restart. Act only on that explicit instruction, with a single verified, bootable MU3356 connected. Never swap devices.
 
 Run read-only BROM dump (on macOS or Linux without udev rules run the whole command under `sudo`; on rooted Android Termux add `--spd-mode su`; on non-root Termux add `--spd-mode termux-usb --usb-dev /dev/bus/usb/XXX/YYY` with target already in `1782:4d00` autodloader):
 
@@ -136,7 +136,7 @@ Confirm output reports `"status": "FLASH_AND_READBACK_VERIFIED"`. Every written 
 
 ### If Profile `2-dual-stock-openwrt` or `3-dual-full` (OpenWrt on `_{openwrt_slot}`):
 
-- To install the updater on the v1.4.1 source tag, pass the verified 64-hex `F50PRO_PATCH_PUBKEY_HEX` to the process running `provision-openwrt` or `auto --execute`. See the [README](README.md) for shell and `sudo` examples. Later revisions with the default key still reject empty or malformed overrides.
+- The updater uses the release public key contained in the source. To pin another verified 64-hex key, pass `F50PRO_PATCH_PUBKEY_HEX` to the process running `provision-openwrt` or `auto --execute`. See the [README](README.md) for shell and `sudo` examples. Empty or malformed overrides are rejected.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py provision-openwrt `
