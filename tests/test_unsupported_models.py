@@ -5,6 +5,7 @@ import io
 import json
 import os
 import plistlib
+import queue
 import sys
 import time
 from pathlib import Path
@@ -796,16 +797,129 @@ def test_no_native_waiter_when_usb_target_changes_during_reboot(monkeypatch, tmp
         "unreadable": None,
     }
     rebooted = []
+    tools = []
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "win64")
     monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: changed[switch] if rebooted else [original], raising=False)
-    monkeypatch.setattr(bb, "trigger_online_reboot_once", lambda **kw: rebooted.append(True) or {"method": "test"})
+    monkeypatch.setattr(bb, "trigger_online_reboot_once",
+                        lambda **kw: rebooted.append([t.poll() for t in tools]) or {"method": "test"})
     monkeypatch.setattr(bb, "build_spd_invocation", lambda *a, **kw: (["fake"], {"mode": "direct"}))
-    monkeypatch.setattr(bb.subprocess, "Popen", _no_spawn)
+    monkeypatch.setattr(bb.subprocess, "Popen", lambda *a, **kw: tools.append(_ScanningTool()) or tools[-1])
     with pytest.raises(bb.UnsupportedDeviceModel):
         if backup:
             bb.run_brom_backup(tmp_path / "bak", authorize_device_reboot=True, wait_sec=2)
         else:
             bb.open_sprd4_session(tmp_path / "fake", tmp_path / "work", wait_sec=2)
-    assert rebooted == [True]
+    # Started once, scanning before the only reboot, and stopped as soon as the port was not the expected one.
+    assert rebooted == [[None]]
+    assert [t.poll() for t in tools] == [1]
+
+
+class _ScanningTool:
+    """spd_dump that looks for the port until it is stopped."""
+
+    def __init__(self, first_line="Waiting for boot_diag/cali_diag/dl_diag connection (120s)\n"):
+        self._lines, self.returncode = queue.Queue(), None
+        self.say(first_line)
+        self.stdin = io.StringIO()
+        self.stdout = self
+
+    def say(self, line):
+        self._lines.put(line)
+
+    def __iter__(self):
+        return iter(self._lines.get, None)
+
+    def readline(self):
+        return self._lines.get() or ""
+
+    def close(self):
+        return None
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.returncode = 1
+        self._lines.put(None)
+
+    kill = terminate
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+def _online_session(monkeypatch, tmp_path, tool, snapshot, reboot, **kw):
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "win64")
+    monkeypatch.setattr(bb, "_usb_port_snapshot", snapshot)
+    monkeypatch.setattr(bb, "trigger_online_reboot_once", reboot)
+    commands = []
+    monkeypatch.setattr(bb.subprocess, "Popen", lambda cmd, **_k: commands.append(cmd) or tool)
+    return commands, lambda: bb.open_sprd4_session(tmp_path / "fake", tmp_path / "work", **kw)
+
+
+def test_the_tool_scans_before_the_device_is_rebooted_and_outlasts_the_wait(monkeypatch, tmp_path):
+    """Packed v251 takes 1.5-2.4 s to start, longer than boot_diag stays: started after 4D00 appeared, it came too late."""
+    tool, state = _ScanningTool(), {"now": [_ONLINE]}
+
+    def reboot(**_kw):
+        assert commands and tool.poll() is None and tool._lines.empty()
+        state["now"] = [_DL_DIAG]
+        tool.say("save dir is work\n")
+        return {"method": "mock"}
+
+    commands, connect = _online_session(monkeypatch, tmp_path, tool, lambda: state["now"], reboot, wait_sec=40)
+    session, event = connect()
+    try:
+        assert event == {"method": "mock"} and len(commands) == 1
+        assert int(commands[0][commands[0].index("--wait") + 1]) > 40
+        assert any("Waiting for boot_diag" in line for line in session.tail)
+    finally:
+        session.close(reboot=False)
+
+
+@pytest.mark.parametrize("fault", ["exits", "silent"])
+def test_a_tool_that_never_scans_leaves_the_device_running(monkeypatch, tmp_path, fault):
+    tool = _ScanningTool("ver:251\n")
+    if fault == "exits":
+        tool.terminate()
+    monkeypatch.setattr(bb, "SPD_READY_TIMEOUT_SEC", 0.2)
+    _, connect = _online_session(monkeypatch, tmp_path, tool, lambda: [_ONLINE], lambda **_k: pytest.fail("rebooted"))
+    with pytest.raises((RuntimeError, TimeoutError), match="before the device was rebooted|was not rebooted"):
+        connect()
+    assert tool.poll() == 1
+
+
+def test_a_wrong_webui_password_stops_the_waiting_tool(monkeypatch, tmp_path):
+    def refused(**_kw):
+        raise bb.WebUIAuthError("WebUI login failed")
+
+    tool = _ScanningTool()
+    commands, connect = _online_session(monkeypatch, tmp_path, tool, lambda: [_ONLINE], refused)
+    with pytest.raises(bb.WebUIAuthError):
+        connect()
+    assert len(commands) == 1 and tool.poll() == 1
+
+
+def test_only_the_slow_windows_tool_is_started_before_the_port_is_known(monkeypatch):
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: [_ONLINE])
+    gate = bb._DownloadGate(webui_host="auto")
+    for platform, mode, first in (("win64", "auto", True), ("macos", "auto", False), ("linux-x64", "direct", False),
+                                  ("android-arm64", "termux-usb", False)):
+        monkeypatch.setattr(bb, "detect_host_platform", lambda p=platform: p)
+        assert gate.reboots_from_system(mode) is first
+
+
+def test_a_tool_that_dies_during_the_reboot_ends_the_wait(monkeypatch, tmp_path):
+    tool, state = _ScanningTool(), {"now": [_ONLINE]}
+
+    def reboot(**_kw):
+        state["now"] = []
+        tool.terminate()
+        return {"method": "mock"}
+
+    _, connect = _online_session(monkeypatch, tmp_path, tool, lambda: state["now"], reboot)
+    with pytest.raises(RuntimeError, match="exited early"):
+        connect()
 
 
 @pytest.mark.parametrize("stage", ["initial", "before_spawn"])
@@ -995,7 +1109,7 @@ def test_backup_refuses_download_mode_change_while_opening_log(monkeypatch, tmp_
 
 @pytest.mark.parametrize("backup", [True, False])
 def test_short_direct_download_window_after_openwrt_reboot(monkeypatch, tmp_path, backup):
-    """Windows can expose 4D00 for only 2110 ms, including native startup."""
+    """Windows can expose 4D00 for only 2110 ms. A tool that needs 2.4 s to start must be running before that."""
     from types import SimpleNamespace
 
     os_device = ("port", 0x1D6B, 0x0104, "online")
@@ -1018,10 +1132,11 @@ def test_short_direct_download_window_after_openwrt_reboot(monkeypatch, tmp_path
         return {"method": "openwrt_ssh_reboot"}
 
     def spawn(*args, **kwargs):
-        assert snapshot() == [download]
+        assert snapshot() == [os_device]
         launches.append(clock)
-        advance(2.070)
-        return SimpleNamespace(stdout=io.StringIO("save dir is test\n"), stdin=None, poll=lambda: 0)
+        advance(2.400)
+        return SimpleNamespace(stdout=io.StringIO("Waiting for boot_diag\nsave dir is test\n"), stdin=None, poll=lambda: None,
+                               terminate=lambda: None, kill=lambda: None, wait=lambda timeout=None: 0)
 
     monkeypatch.setattr(bb, "time", SimpleNamespace(monotonic=lambda: clock, sleep=advance))
     monkeypatch.setattr(bb, "detect_host_platform", lambda: "win64")

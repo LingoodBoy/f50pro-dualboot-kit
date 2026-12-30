@@ -1272,6 +1272,7 @@ def test_multi_transport_reboot_and_delayed_webui_retry(
         return clock["t"]
 
     with (
+        patch("brom_backup.detect_host_platform", return_value="linux-x64"),  # Windows starts the tool first
         patch("brom_backup.build_spd_invocation", return_value=([str(fake_exe)], {"mode": "direct"})),
         patch("brom_backup.subprocess.Popen", side_effect=_spawn_delayed),
         patch("brom_backup._usb_port_snapshot", side_effect=lambda: [
@@ -1300,6 +1301,7 @@ def test_multi_transport_reboot_and_delayed_webui_retry(
     q_auth.put("Waiting for boot_diag/cali_diag/dl_diag connection (120s)\n")
     auth_proc = _DelayedBootProc(q_auth, rc=1)
     with (
+        patch("brom_backup.detect_host_platform", return_value="linux-x64"),
         patch("brom_backup.build_spd_invocation", return_value=([str(fake_exe)], {"mode": "direct"})),
         patch("brom_backup._usb_port_snapshot", return_value=[("port", 0x19D2, 0x0246, "one")]),
         patch("brom_backup.subprocess.Popen", side_effect=AssertionError("spawn before authentication")),

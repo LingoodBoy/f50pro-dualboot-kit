@@ -354,6 +354,7 @@ def mac_backup(monkeypatch, tmp_path):
     monkeypatch.setattr(bb, "_try_adb_reboot_once", lambda **k: None)
     monkeypatch.setattr(kit, "assert_preflight_ready", lambda **kw: None)
     monkeypatch.setattr(kit, "detect_host_platform", lambda: "macos")
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "macos")
     monkeypatch.setattr(kit, "_keep_computer_awake", lambda: None)
     monkeypatch.setenv(bb.CONFIRMED_MODEL_ENV, "")
     monkeypatch.setattr(sys, "stdin", MagicMock(isatty=lambda: True))

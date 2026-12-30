@@ -87,6 +87,7 @@ class _FakeSpdProc:
         self.trim_rules = trim_rules or {}
         self.tail_mutator = tail_mutator
         self.readonly_outputs = readonly_outputs
+        self.empties_short_reads = False
         self.commands: list[list[str]] = []
         self._out_q: queue.Queue[str | None] = queue.Queue()
         self._rc: int | None = None
@@ -114,7 +115,9 @@ class _FakeSpdProc:
                 data = self.tail_mutator(part, offset, data)
             trimmed = self.trim_rules.get((part, offset))
             out_path = self.work_dir / fname
-            if trimmed is not None:
+            if trimmed is not None and trimmed > size and self.empties_short_reads:
+                out_path.write_bytes(b"")
+            elif trimmed is not None:
                 out_path.write_bytes(data[:trimmed])
             else:
                 out_path.write_bytes(data)
@@ -366,5 +369,22 @@ def test_read_part_into_rejects_trimmed_tail_and_cleans_temp_files(tmp_path: Pat
         assert not (work_dir / f".{fname}.tail").exists()
         assert not (work_dir / f".{fname}.joined").exists()
         assert [p.name for p in work_dir.iterdir()] == [fname]
+    finally:
+        sess.close(reboot=False)
+
+
+@pytest.mark.parametrize("empties", [True, False])
+def test_a_read_shorter_than_the_signed_image_keeps_the_requested_bytes(tmp_path: Path, empties: bool) -> None:
+    """MU3356 restore: a 5047960 B read of trustos_b, whose own image says 0x4f4270 B. spd_dump v234 emptied the file."""
+    size, image_len = (1 << 20) - 4096 - 104, (1 << 20) - 512
+    content = _pattern_bytes(2 << 20)
+    sess, work_dir, proc = _open_fake_session(
+        tmp_path, {"trustos_b": content}, trim_rules={("trustos_b", 0): image_len}, readonly_outputs=False)
+    proc.empties_short_reads = empties
+    try:
+        assert sess.read_part("trustos_b", size, "t.bin") == content[:size]
+        assert sorted(p.name for p in work_dir.iterdir() if p.name.startswith(".")) == []
+        reads = [c for c in proc.commands if c[0] == "read_part"]
+        assert len(reads) == (3 if empties else 1)
     finally:
         sess.close(reboot=False)

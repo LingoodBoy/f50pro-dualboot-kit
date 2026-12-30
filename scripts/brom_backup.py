@@ -1571,6 +1571,8 @@ def _usb_port_snapshot() -> list[_UsbTarget] | None:
 
 # Longest accepted absence while boot_diag turns into dl_diag. Measured on MU3356: 0.33 s.
 DOWNLOAD_SWITCH_GAP_SEC = 5.0
+# The packed Windows spd_dump needs 1.5-2.4 s to start scanning, longer than the ~2.1 s boot_diag window it must catch.
+SPD_READY_TIMEOUT_SEC = 30.0
 
 
 class _DownloadGate:
@@ -1606,7 +1608,21 @@ class _DownloadGate:
             raise UnsupportedDeviceModel("等待下载期间 USB 端口或设备发生变化，已停止。请重新核对 MU3356。")
         return device
 
-    def wait(self, mode: str, wait_sec: int, reboot_timeout: float = 90.0) -> None:
+    def reboots_from_system(self, mode: str) -> bool:
+        """True when the tool has to run before the checked device leaves its system. Only the packed Windows build is
+        that slow. The others start within the window, and there nothing scans for a port before one is verified."""
+        return bool(mode in ("auto", "direct") and detect_host_platform() == "win64" and self.download is None
+                    and (self.trigger_args or self.allow_manual_restart)
+                    and self.initial and len(self.initial) == 1 and self.initial[0][1] != 0x1782)
+
+    def wait(self, mode: str, wait_sec: int, reboot_timeout: float = 90.0,
+             arm: Callable[[], Callable[[], None]] | None = None) -> None:
+        """Return once the checked device is in download mode.
+
+        ``arm`` starts the native tool while the checked device is still running its system, before anything reboots
+        it, and returns a check that the tool is still alive. The USB port stays watched all the time: whatever is not
+        the expected transition raises, and the caller then stops the tool.
+        """
         # Non-root Termux passes a single authorized fd, with both kick and discovery disabled.
         self.fd_only = mode == "termux-usb"
         if self.fd_only:
@@ -1615,6 +1631,7 @@ class _DownloadGate:
         next_probe = start
         self.reboot_info = None
         manual_prompted = False
+        check_tool: Callable[[], None] | None = None
         # A direct 4D00 boot can last only ~2 s, most of it spent starting
         # the Windows tool. Poll faster only during the actual reboot gap.
         gap_poll = 0.005 if detect_host_platform() == "win64" else 0.05
@@ -1632,8 +1649,15 @@ class _DownloadGate:
             if device and device[1] == 0x1782:
                 self.download = device
                 self.disconnected = False
-                self.check_before_launch()
+                if check_tool is None:
+                    self.check_before_launch()
                 return
+            if arm is not None and device == original:
+                check_tool, arm = arm(), None
+                start = next_probe = time.monotonic()
+                continue  # the port is checked again before anything is rebooted
+            if check_tool is not None:
+                check_tool()
             now = time.monotonic()
             if now >= start + wait_sec:
                 if self.reboot_info:
@@ -1642,7 +1666,7 @@ class _DownloadGate:
                     detail = "未提供原厂后台密码，也未确认其他方式触发重启。请按教程步骤 A1 检查重启方式。"
                 else:
                     detail = "未确认自动重启。请检查这台设备的原厂后台能否登录，地址改过时请指定 --webui-host。"
-                raise TimeoutError("find port failed: 原 USB 端口未在规定时间内进入下载模式，未启动 spd_dump。" + detail)
+                raise TimeoutError("find port failed: 原 USB 端口未在规定时间内进入下载模式，设备没有被写入。" + detail)
             if (self.allow_manual_restart and device and device[1] == 0x19D2 and not manual_prompted and not self.reboot_info
                     and not self.trigger_args.get("webui_password") and now >= start + reboot_timeout):
                 # Keep the full automatic window for slow ADB starts. No blocking probes during manual restart.
@@ -2451,9 +2475,11 @@ class SpdSession:
         run_cwd = cwd or self.work_dir
         run_cwd.mkdir(parents=True, exist_ok=True)
         self.lines: queue.Queue[str | None] = queue.Queue()
+        # From a running system the tool starts before the reboot, so it has to outlast the wait for the download port.
+        start_first = self.download_gate.reboots_from_system(spd_mode)
         spd_args = [
             "--wait",
-            str(max(1, min(wait_sec, 3))),
+            str(wait_sec + 30 if start_first else max(1, min(wait_sec, 3))),
             "--kickto",
             "2",
             "--verbose",
@@ -2478,11 +2504,19 @@ class SpdSession:
         self._backup_only = spd_dump is None
         self._webui_host = webui_host
         self._exclusive_log = log_path if log_mode == "x" else None
-        # Prepare the log before requesting a reboot. Once the download port
-        # appears, only the final port/instance checks should precede spawn.
+        # Prepare the log before requesting a reboot.
         self.log = _open_tool_log(log_path or (self.work_dir / log_name), log_mode)
-        try:
-            self.download_gate.wait(self.launch_meta.get("mode", "direct"), wait_sec, reboot_timeout)
+        self.tail: list[str] = []
+        self.handshake_seen = False
+        self._reset_written = False
+        self._closed = False
+        self._keepalive_active = False
+        self._last_usb_cmd_ts: float | None = None
+        self.keepalive_pings = 0
+        self.on_reset_written: Callable[[], None] | None = None
+        self.proc: Any = None
+
+        def launch() -> None:
             self.proc = spawn(
                 cmd,
                 cwd=run_cwd,
@@ -2495,26 +2529,46 @@ class SpdSession:
                 bufsize=1,
                 **win_no_window_kwargs(),
             )
+            self._reader_thread = threading.Thread(target=self._reader, daemon=True)
+            self._reader_thread.start()
+
+        def arm() -> Callable[[], None]:
+            launch()
+            self._wait_until_scanning()
+            return self._check_still_scanning
+
+        try:
+            self.download_gate.wait(self.launch_meta.get("mode", "direct"), wait_sec, reboot_timeout,
+                                    arm=arm if start_first else None)
+            if self.proc is None:
+                launch()
         except BaseException:
-            if self._exclusive_log:
+            if self.proc is not None:
+                self.close(reboot=False)
+            elif self._exclusive_log:
                 _discard_empty_backup_log(self._exclusive_log, self.log)
             else:
                 self.log.close()
             raise
-        self.tail: list[str] = []
-        self.handshake_seen = False
-        self._reset_written = False
-        self._closed = False
-        self._keepalive_active = False
-        self._last_usb_cmd_ts: float | None = None
-        self.keepalive_pings = 0
-        self.on_reset_written: Callable[[], None] | None = None
-        try:
-            self._reader_thread = threading.Thread(target=self._reader, daemon=True)
-            self._reader_thread.start()
-        except BaseException:
-            self.close(reboot=False)
-            raise
+
+    def _wait_until_scanning(self) -> None:
+        """Until spd_dump reports that it is looking for the port. The device is still running its system."""
+        deadline = time.monotonic() + SPD_READY_TIMEOUT_SEC
+        while time.monotonic() < deadline:
+            try:
+                line = self.lines.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if line is None:
+                raise RuntimeError(f"spd_dump exited before the device was rebooted; tail={self.tail[-8:]}")
+            self.tail = (self.tail + [line.strip()])[-25:]
+            if "Waiting for" in line:
+                return
+        raise TimeoutError(f"spd_dump did not start scanning in time, the device was not rebooted; tail={self.tail[-8:]}")
+
+    def _check_still_scanning(self) -> None:
+        if self.proc.poll() is not None:
+            raise RuntimeError(f"spd_dump exited early; tail={self.tail[-8:]}")
 
     def _reader(self) -> None:
         assert self.proc.stdout
@@ -2693,6 +2747,9 @@ class SpdSession:
         if p.exists():
             raise RuntimeError(f"Cannot remove the previous readback file {p}; its old content could pass for a new read")
         chsize_len = self._run_read_part_cmd(part, offset, size, fname, timeout=timeout)
+        if (allow_bsp_tail and chsize_len is not None and size < chsize_len <= _IN_MEMORY_READBACK_MAX
+                and p.is_file() and p.stat().st_size != size):
+            return self._read_longer_and_cut(part, offset, size, chsize_len, fname, timeout=timeout)
         trimmed = chsize_len if (chsize_len is not None and chsize_len < size) else None
         self._wait_file_size(p, size if trimmed is None else trimmed, f"{part} (+{offset})")
         if trimmed is None:
@@ -2719,6 +2776,26 @@ class SpdSession:
             self.safe_unlink(joined.name)
         self._wait_file_size(p, size, f"{part} (+{offset}, BSP tail restored)")
         return p
+
+    def _read_longer_and_cut(self, part: str, offset: int, size: int, image_len: int, fname: str, *, timeout: int) -> Path:
+        """Some spd_dump builds empty the file when the signed image on the device is longer than the read. Read past
+        that length (whole MiB, as the partition itself) and keep the first ``size`` bytes."""
+        whole_len = -(-image_len // (1 << 20)) * (1 << 20)
+        whole_name, cut = f".{fname}.whole", self.work_dir / f".{fname}.cut"
+        self.safe_unlink(cut.name)
+        try:
+            whole = self._read_part_into(part, offset, whole_len, whole_name, timeout=timeout)
+            with whole.open("rb") as src, cut.open("xb") as dst:
+                left = size
+                while left and (block := src.read(min(left, 1 << 20))):
+                    dst.write(block)
+                    left -= len(block)
+            replace_retrying(cut, self.work_dir / fname)
+        finally:
+            self.safe_unlink(whole_name)
+            self.safe_unlink(cut.name)
+        self._wait_file_size(self.work_dir / fname, size, f"{part} (+{offset}, cut to length)")
+        return self.work_dir / fname
 
     def read_part(self, part: str, size: int, fname: str) -> bytes:
         p = self._read_part_into(part, 0, size, fname, timeout=300)
