@@ -1,4 +1,4 @@
-"""OpenWrt provisioning over SSH: 2 GiB rootfs grow, board_id=6, capacity UI, LEDs, 5s button, Wi-Fi repeater UI, optional OpenClash."""
+"""OpenWrt provisioning over SSH: 2–24 GiB rootfs grow, board_id=6, capacity UI, LEDs, 5s button, Wi-Fi repeater UI, optional OpenClash."""
 from __future__ import annotations
 
 import argparse

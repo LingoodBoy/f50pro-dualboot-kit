@@ -369,7 +369,7 @@ def _new_snapshot_file(run_dir: Path, part: str) -> Path:
 
 
 def _capture_large_snapshot(sess: Any, run_dir: Path, part: str, size: int) -> dict[str, Any]:
-    """The same for a partition of 2 GiB: straight to disk, with the FDL2 link kept alive while the copy is checked."""
+    """For large OpenWrt partitions, stream straight to disk, with the FDL2 link kept alive while the copy is checked."""
     if size <= _IN_MEMORY_READBACK_MAX or not hasattr(sess, "read_part_to_file"):
         data = sess.read_part(part, size, f"{part}_pre_snapshot.bin")
         sess.safe_unlink(f"{part}_pre_snapshot.bin")
@@ -1379,6 +1379,7 @@ def execute_flash(
     expected_plan_sha256: str | None = None,
     wait_sec: int = 90,
     on_wait_brom: Callable[[], None] | None = None,
+    resize_request: tuple[Any, Path] | None = None,
 ) -> dict[str, Any]:
     """Execute or dry-run a verified flash_plan.json with full readback verification and safe failure handling.
 
@@ -1448,6 +1449,18 @@ def execute_flash(
         if not backup_dir_raw:
             raise ValueError("Flash plan missing backup_dir")
         backup_dir = Path(backup_dir_raw)
+        import repartition_tools as rp
+
+        partition_state = rp.pending(plan_path.parent)
+        if resize_request is None and (partition_state or backup_dir.parent.name == rp.RUN_DIR_NAME):
+            raise ValueError("分区计划需要独立确认。" + rp.NEXT_STEP)
+        if resize_request is not None:
+            resize_args, original_backup = resize_request
+            if (not expected_plan_sha256 or allow_dirty_target or plan["profile"] != rp.PROFILE
+                    or expected_plan_sha256 != resize_args.expected_plan_sha256):
+                raise ValueError("分区与刷机批准信息不一致")
+            rp.require_approval(resize_args, rp.plan_repartition(original_backup, plan_path.parent,
+                                size=rp.request(resize_args), profile=resize_args.profile))
         if _has_unsafe_link(backup_dir):
             raise ValueError(f"Refusing symlink/reparse backup_dir: {backup_dir}")
         sums_path = backup_dir / "SHA256SUMS.txt"
@@ -1692,7 +1705,13 @@ def execute_flash(
                 )
             return data, False, not exp_before or live_sha != exp_before
 
+        resize_result = None
         try:
+            if resize_request is not None:
+                failed_stage = "repartition"
+                resize_result = rp.execute_repartition(sess, original_backup, plan_path.parent, resize_args, plan,
+                                                       board_id=board_id, topology=usb_topology)
+                failed_stage = "precheck_gpt"
             before_tbl = sess.table("before.xml")
             if dict(before_tbl) != expected_xml:
                 raise RuntimeError("Live GPT partition table differs from verified backup")
@@ -2241,7 +2260,7 @@ def execute_flash(
                 unfinished_in_slot(at_risk, active_slot, "android" if active_slot == android_slot else "openwrt")
             )
             safe_abort_reboot = bool(
-                not any_write_attempted
+                resize_request is None and not any_write_attempted
                 and not unsafe_boot_control
                 and not boots_half_written
                 and diag.get("responsive") is True
@@ -2259,7 +2278,10 @@ def execute_flash(
                 diag["note"] = _abort_note(abort_reset_sent, earlier)
             else:
                 abort_reset_sent = False
-                if unsafe_boot_control and not any_write_attempted:
+                if resize_request is not None:
+                    diag["note"] = rp.NEXT_STEP
+                    print("[WARN] " + rp.NEXT_STEP, file=sys.stderr, flush=True)
+                elif unsafe_boot_control and not any_write_attempted:
                     diag["note"] = "未能确认安全的下次启动目标，未写入，也未发送重启命令。"
                     print(f"[WARN] {diag['note']}", file=sys.stderr, flush=True)
                 elif boots_half_written and not any_write_attempted:
@@ -2286,7 +2308,7 @@ def execute_flash(
                 "boots_half_written": boots_half_written,
                 "failed_stage": failed_stage,
                 "error": str(exc),
-                "device_mutated": bool(any_write_attempted or earlier),
+                "device_mutated": bool(any_write_attempted or earlier or (resize_request is not None and rp.pending(plan_path.parent))),
                 "earlier_interruption": None if any_write_attempted else earlier,
                 "safe_abort_reboot": bool(safe_abort_reboot),
                 "reset_sent": bool(abort_reset_sent),
@@ -2297,6 +2319,9 @@ def execute_flash(
                 "diagnostic_channel": diag,
                 "log_path": str(run_dir / ("spd_dump_session.log" if reused_session else "spd_dump_flash.log")),
             }
+            if resize_request is not None:
+                fail_state["resize_in_progress"] = True
+                fail_state["next_step"] = rp.NEXT_STEP
             if any_write_attempted or not finished_before:
                 write_json(run_dir / "flash_state.json", fail_state)
                 unlink_retrying(fr_run_res)
@@ -2323,8 +2348,12 @@ def execute_flash(
             "results": results,
             "log_path": str(run_dir / ("spd_dump_session.log" if reused_session else "spd_dump_flash.log")),
         }
+        if resize_result is not None:
+            summary["repartition"] = resize_result
         write_json(run_dir / "flash_state.json", summary)
         write_json(run_dir / "flash_result.json", summary)
+        if resize_result is not None:
+            rp.finish(plan_path.parent, plan_sha256)
 
         def _persist_reset_sent() -> None:
             summary["reset_sent"] = True

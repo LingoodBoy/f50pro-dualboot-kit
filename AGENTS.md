@@ -12,7 +12,8 @@
    - 严禁把 F50（`MU300` / `UMS9620`）、U30 Air、U30 Pro（`MU5358`）或**另一台实机**转储的 `trustos_*`、`boot_*`、`vendor_boot_*`、`init_boot_*`、`sml_*`、`dtbo_*` 跨设备写入；所有 `_a`/`_b` 启动区和 `trustos` 必须由**当前连接设备的 BROM 原厂备份**实时派生或原样同步。
 2. **严禁无全量备份写入**：
    - 任何写分区操作前，必须先完成 `spd_dump`（`SPRD4:AutoD`）全量只读备份并经 SHA-256 与分区表完整性校验通过。
-   - **绝对禁止修改保护分区**：`splloader`、`prodnv`、`calinv`、`ztecfg`、`ztepersist`、`persist`、`miscdata`、`super`、`userdata`（除非用户另有明确的恢复指令，刷机流程永不写入这些分区）。
+   - **绝对禁止修改保护分区**。刷机流程始终保护 `splloader`、`prodnv`、`calinv`、`ztecfg`、`ztepersist`、`persist`、`miscdata` 和其他身份、校准、NV 分区。普通刷机、回退、救援和修复禁止改分区表或写 `super`、`userdata`。不得从 `FORBIDDEN_PARTITIONS` 移除它们。
+   - **调整容量的唯一例外**。只允许 `scripts/repartition_tools.py` 在方案 3 明确选择改变布局、单独勾选并输入“清空安卓数据”、分别批准分区和刷机计划后操作 GPT、`super` 与 `userdata`。只限 MU3356。先核验本机完整备份、独立保存原始分区表，复核身份、实测容量和表项。调整阶段 `super` 前所有分区的内容与位置不变。逐项核表并完整读回所有移动分区，比对 SHA-256 通过后方可交给普通刷机。失败保持下载模式，不自动重启。续跑重验身份和实际表。
    - **写前核对与读回校验**：每次写操作必须校验写前预期状态、全量读回计算 SHA-256 一致、并按需验证目标外关键分区未被修改。
 3. **防敏感数据入库（脱敏铁律）**：
    - 严禁将任何设备原厂备份、IMEI、USB SN、ICCID、IMSI、MAC、管理员密码、生成的 SSH/Wi-Fi 密钥、ADB 私钥/个人公钥、个人代理节点/订阅配置、备份归档、凭据或临时产物写入 Git 跟踪文件。

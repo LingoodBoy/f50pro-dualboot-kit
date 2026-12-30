@@ -264,6 +264,7 @@ def _audit_finished_zip(output_zip: Path) -> dict[str, object]:
             "F50Pro-Flasher/_internal/gui/patch_manager.py",
             "F50Pro-Flasher/_internal/scripts/kit.py",
             "F50Pro-Flasher/_internal/scripts/build_images.py",
+            "F50Pro-Flasher/_internal/scripts/repartition_tools.py",
             "F50Pro-Flasher/_internal/assets/release-manifest.json",
             "F50Pro-Flasher/_internal/docs/beginner-guide.md",
         )

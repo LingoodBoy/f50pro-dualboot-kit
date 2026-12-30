@@ -90,6 +90,7 @@ SPD_ERR_MARKERS: tuple[str, ...] = ("BSL_REP_", "incompatible", "failed", "Faile
 _CHSIZE_BSP_RE = re.compile(r"chsize bsp image:\s*0x([0-9a-fA-F]+)")
 # Above this size a verification readback streams to disk instead of being buffered in Python RAM.
 _IN_MEMORY_READBACK_MAX = 64 << 20
+_READ_FILE_WINDOW = 128 << 20
 
 
 def bsp_tail_reread_offset(trimmed_len: int) -> int:
@@ -127,7 +128,9 @@ def erase_partition_fenced(sess: Any, part: str, *, timeout: int = 300) -> None:
     signed/coprocessor partitions, so every all-zero target goes through ``e`` instead. ``e userdata`` is refused:
     upstream spd_dump v251 intercepts it to write ``--wipe_data`` into misc and erase persist.
     """
-    if part == "userdata":
+    if part.casefold() == "super":
+        raise ValueError("Refusing to erase super")
+    if part.casefold() == "userdata":
         raise ValueError(
             "Refusing 'e userdata' (upstream spd_dump v251 rewrites misc and erases persist); zero its head with 'w' instead"
         )
@@ -2641,6 +2644,14 @@ class SpdSession:
         raise TimeoutError(f"Timed out waiting for SPRD4 handshake ('save dir is'); tail={buf[-8:]}")
 
     def send_line(self, args: list[object]) -> None:
+        op = str(args[0]).casefold()
+        if op == "repartition" or (
+            op in {"w", "e", "wof", "w_force", "write_part", "erase_part"}
+            and len(args) > 1 and str(args[1]).casefold() in {"super", "userdata"}
+        ):
+            from repartition_tools import authorized_command
+            if not authorized_command(self, args):
+                raise ValueError("Protected GPT/super/userdata operation outside the confirmed resize transaction")
         assert self.proc.stdin
         self.proc.stdin.write(" ".join(_spd_token(a) for a in args) + "\n")
         self.proc.stdin.flush()
@@ -2823,6 +2834,32 @@ class SpdSession:
         """Read ``size`` bytes at ``offset`` of a partition straight to ``dest_path`` (never buffered in Python RAM)."""
         if size <= 0 or offset < 0:
             raise ValueError(f"Invalid read_part_to_file range for {part}: offset={offset} size={size}")
+        if size > _READ_FILE_WINDOW:
+            # A single transfer cannot encode a length of 4 GiB. Preserve the
+            # whole snapshot, with 64-bit byte offsets and bounded scratch space.
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest_path.with_name(".read-" + secrets.token_hex(12))
+            try:
+                with tmp.open("xb") as dst:
+                    for start in range(0, size, _READ_FILE_WINDOW):
+                        take = min(size - start, _READ_FILE_WINDOW)
+                        chunk = f".read-{secrets.token_hex(12)}"
+                        try:
+                            piece = self._read_part_into(part, offset + start, take, chunk, timeout=timeout)
+                            if is_link_or_reparse(piece) or piece.stat().st_size != take:
+                                raise RuntimeError(f"Incomplete read of {part} at {offset + start}")
+                            with piece.open("rb") as src:
+                                shutil.copyfileobj(src, dst, 4 << 20)
+                        finally:
+                            self.safe_unlink(chunk)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                if tmp.stat().st_size != size:
+                    raise RuntimeError(f"Incomplete staged snapshot of {part}")
+                replace_retrying(tmp, dest_path)
+            finally:
+                tmp.unlink(missing_ok=True)
+            return dest_path
         fname = f".{part}_{offset}_{size}.rtf.bin"
         try:
             p = self._read_part_into(part, offset, size, fname, timeout=timeout)
@@ -2842,6 +2879,28 @@ class SpdSession:
 
     def safe_unlink(self, fname: str) -> None:
         unlink_retrying(self.work_dir / fname)
+
+    def read_partition_sizes_mb(self, fname: str = "_sizes_probe.xml") -> dict[str, int]:
+        """Run FDL2 ``partition_list`` and parse its printed table (``83 userdata 52389MB``) into {name: MiB}.
+
+        Unlike partition_list.xml (userdata = 0xffffffff fill), the printed table carries the real userdata size,
+        so the exact flash capacity (32 GB vs 64 GB) is known at runtime.
+        """
+        p = self.work_dir / fname
+        self.safe_unlink(fname)
+        self.send_line(["partition_list", str(p)])
+        _, buf = self.expect_any(("userdata",), timeout=60)
+        out: dict[str, int] = {}
+        for line in buf:
+            m = re.match(r"^\s*(\d+)\s+([A-Za-z0-9_.\-]+)\s+(\d+)\s*(KB|MB|GB)\s*$", line)
+            if not m or m.group(4) == "KB":
+                continue
+            if m.group(2) in out:
+                raise RuntimeError("Ambiguous FDL2 capacity table")
+            out[m.group(2)] = int(m.group(3)) * (1024 if m.group(4) == "GB" else 1)
+        if not out.get("userdata"):
+            raise RuntimeError("FDL2 partition print did not include a userdata size line")
+        return out
 
     def table(self, fname: str) -> list[tuple[str, int]]:
         p = self.work_dir / fname
@@ -2987,6 +3046,24 @@ def _record_backup_operations(output_dir: Path, report: dict[str, Any]) -> None:
     write_json(output_dir / "verification_report.json", safe)
 
 
+R_ALL_BASE_TIMEOUT_SEC = 900
+_R_ALL_FACTORY_BIG_MIB = 3088 + 2048
+_R_ALL_MIB_PER_SEC = 8
+
+
+def compute_r_all_timeout(xml_path: Path | None) -> int:
+    """'r all' timeout scaled by super + fulldumpdb capacity (minimum 900 s, never below the historical budget)."""
+    if xml_path is None or not xml_path.is_file():
+        return R_ALL_BASE_TIMEOUT_SEC
+    try:
+        tbl = parse_partition_xml(xml_path)
+    except Exception:
+        return R_ALL_BASE_TIMEOUT_SEC
+    big_mib = (int(tbl.get("super") or 0) + int(tbl.get("fulldumpdb") or 0)) // (1 << 20)
+    extra = max(0, big_mib - _R_ALL_FACTORY_BIG_MIB) // _R_ALL_MIB_PER_SEC
+    return R_ALL_BASE_TIMEOUT_SEC + int(extra)
+
+
 def run_brom_backup_session(
     output_dir: Path,
     flash_run_dir: Path,
@@ -3045,8 +3122,9 @@ def run_brom_backup_session(
         sess.send_line(["partition_list", str(output_dir / "partition_list.xml")])
         sess.cmd(["path", str(output_dir)], "save dir is", timeout=60)
         # Send 'r all' followed by switching path to flash_run_dir; 'save dir is' confirms r all flushed & closed.
+        timeout = compute_r_all_timeout(output_dir / "partition_list.xml")
         sess.send_line(["r", "all"])
-        sess.cmd(["path", str(flash_run_dir)], "save dir is", timeout=wait_sec + 900)
+        sess.cmd(["path", str(flash_run_dir)], "save dir is", timeout=wait_sec + timeout)
         sess.work_dir = flash_run_dir
         # The session is held for the follow-up flash: keep FDL2 alive through the multi-GiB hashing.
         rep = verify_backup_dir(output_dir, require_complete_table=True, heartbeat_fn=session_heartbeat(sess))

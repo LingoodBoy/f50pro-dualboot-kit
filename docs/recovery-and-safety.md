@@ -46,12 +46,21 @@
 
 ---
 
+## 调整容量时的保护和中断处理
+
+只有方案 3 的 `scripts/repartition_tools.py` 在用户明确改表并完成独立清空确认和双计划核验后才可写 `super`、`userdata`。原始备份独立保存，`build/repartition-run/pre_partition_table.xml` 另存原表。不要用 `prepared-*` 暂存目录代替设备备份。工具备份不含安卓应用和个人数据，改回 2 GiB 也无法找回它们。
+
+1. 改表前复核身份、原始分区表和实际容量。调整阶段完整比对 `super` 前分区的 SHA-256，表项按顺序、大小逐项复核。每个移动分区都完整读回，与预期的 SHA-256 一致后才能交给普通刷写流程。
+2. 重置安卓会清空 `metadata` 和 `userdata` 文件系统头部。为避免误改 `misc` 和 `persist`，禁止执行 `e userdata`。核验覆盖清零头部和其余完整区域。此操作不能用作安全擦除。全量读回耗时长，需稳定供电并为完整镜像、备份和快照保留足够磁盘空间。
+3. 失败时保持供电和下载模式，不拔线、不重启、不切槽。查看 `build/repartition-run/repartition_state.json` 的 `phase`、`verified` 和 `next_step`。保留原备份、原工作目录和两份批准的计划，按相同容量重新预览并确认。重连后会复核身份、实测容量、实际分区表及已核验内容。只接受与中断阶段相符的原表或目标表。证据不符时停止，勿删记录、尝试强制覆盖或换用其他设备的备份。
+4. `--resume` 仅用于普通刷写已完成并核验通过、仍需继续系统配置的情况。改表中断时按上一步续跑。`stock` 需要针对现状另做完整备份和预览，不能用旧布局的备份直接还原新分区表。
+
 ## 3. 可用恢复路径与明确限制（Rollback Boundaries）
 
 **前提边界**：以下恢复命令**仅在设备仍可进入 `SPRD4:AutoD`（即活动槽位 `splloader` 与 `uboot` 尚能启动，或尚能进入 OpenWrt/Android）时成立**。若因外部误写破坏了 `splloader` 或活动槽 `uboot` 导致 `U-Boot` 无法加载，则无法仅凭本工具包内 `spd_dump --kickto 2` 完成裸机 `SPRD3` 救砖（必须另备外部 `UMS9632` 签名 `FDL1`/`FDL2` 或官方 `.pac`）。
 
 正因如此，本工具包强制执行：
-- `FORBIDDEN_PARTITIONS` 永久封锁 `splloader`、`prodnv`、`calinv`、NV/校准分区、`super`、`userdata`；
+- 普通刷机的 `FORBIDDEN_PARTITIONS` 始终封锁 `splloader`、`prodnv`、`calinv`、NV/校准分区、`super`、`userdata`；
 - 刷写槽位 `_b` 同步 `uboot_b <- uboot_a` 时，强制在切换 `misc+2048` 活动槽位**之前**完成全量 SHA-256 读回核验。
 
 ### 场景 A：卡在 OpenWrt 槽位 `<openwrt_slot>`，想切回原厂安卓槽位 `<android_slot>`

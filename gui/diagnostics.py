@@ -1700,6 +1700,40 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
         "在「故障修复与急救中心」只读核查中断记录和启动槽，导出脱敏诊断报告。确认安全启动目标后再操作。",
     ]
 
+    report = failure_report if isinstance(failure_report, dict) else {}
+    if (report.get("failed_stage") == "repartition" or report.get("resize_in_progress") is True
+            or "repartition_state.json" in low or "保持下载模式和 USB 连接" in text):
+        return {
+            "code": "REPARTITION_INTERRUPTED_LOCK",
+            "title": "分区调整尚未完成",
+            "cause": "分区表或镜像可能只写了一部分。请保留原备份及 build/repartition-run 中的续跑记录。",
+            "steps": [
+                keep_power[0],
+                "只读核查中断记录。使用同一台设备、原工作目录和相同的方案 3 容量，重新预览并确认原计划。",
+                "续跑会核对设备身份、容量、实际分区表和已写内容。核对失败时停止，不要删记录或强制切槽。",
+            ],
+            "fix_action": "open_fault_interrupted_lock",
+            "fix_label": "核查中断记录",
+        }
+    if "repartition prefix guard" in low:
+        return {
+            "code": "REPARTITION_PREFIX_MISMATCH",
+            "title": "分区顺序或保护范围不符合要求",
+            "cause": "无法保证 super 前的分区保持原位，已停止调整。",
+            "steps": ["保留原始分区表，核实机型和本机备份，勿手动修改表项。"],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+    if "repartition storage too small" in low:
+        return {
+            "code": "REPARTITION_INSUFFICIENT_STORAGE",
+            "title": "安卓剩余空间不足 8 GiB",
+            "cause": "实测可分配容量无法同时满足所选 OpenWrt 容量和安卓最低空间要求。",
+            "steps": ["选择较小的 OpenWrt 容量或保持当前大小，重新核对分区预览。"],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
     # Tier 1: structured failure_report (including real half-written / uncertain / prewrite states).
     if isinstance(failure_report, dict) and failure_report:
         incomplete = failure_report.get("boots_half_written") is True
