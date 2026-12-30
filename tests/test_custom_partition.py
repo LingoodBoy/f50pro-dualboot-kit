@@ -165,7 +165,7 @@ def test_userdata_resume_verifies_only_zero_header(tmp_path, synthetic_env, monk
             _check_userdata_io(dev.commands[start:], written=False)
             dev.parts["userdata"][-1] = 0
         else:
-            assert not any(c[1:2] == ["userdata"] for c in dev.commands)
+            assert not any(c[1:2] == ["userdata"] and c[0] != "part_size" for c in dev.commands)
         assert not dev.closed and not any(c[0] == "wof" for c in dev.commands)
         # Bytes past the reset header are irrelevant and must never be read.
         dev._write("userdata", 4*MIB, b"tail")

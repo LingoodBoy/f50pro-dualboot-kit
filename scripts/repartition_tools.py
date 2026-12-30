@@ -1348,8 +1348,22 @@ def pending(out_dir: Path) -> dict:
     return data if data.get("phase") != "complete" else {}
 
 
-def _table(sess: Any, suffix: str, plan: dict) -> list[tuple[str, int]]:
+def _measure_moved(sess: Any, rows: list[tuple[str, int]], total_mib: int) -> None:
+    """Ask the device for the sizes a repartition changes. userdata reaches to the end, so its size also proves where it starts."""
+    sizes = dict(rows)
+    sizes["userdata"] = total_mib * MIB - sum(size for name, size in rows if name != "userdata")
+    for name in ("super", "fulldumpdb", "userdata"):
+        found = sess.measure_partition(name)
+        if found != sizes[name]:
+            raise RuntimeError(f"设备实测的 {name} 大小与分区表不一致（{found} != {sizes[name]}）")
+
+
+def _table(sess: Any, suffix: str, plan: dict, *, rewritten: bool = False) -> list[tuple[str, int]]:
     rows = sess.table("rp_" + suffix + ".xml")
+    if rewritten:
+        # spd_dump now prints the table it was given, with a fill-to-end userdata. Only the device can tell.
+        _measure_moved(sess, list(rows), plan["total_usable_mib"])
+        return list(rows)
     printed = sess.read_partition_sizes_mb()
     mib = [(name, value // MIB if name != "userdata" else 0xffffffff) for name, value in rows]
     if _checked_capacity(mib, printed) != plan["total_usable_mib"]:
@@ -1477,9 +1491,10 @@ def _apply_partition_plan(sess: Any, backup: Path, out_dir: Path, plan: dict, ar
         _seq_cmd(sess, ["skip_confirm", "1"], timeout=30)
         if sha256_file(post / "partition_list.xml") != plan["new_xml_sha256"]:
             raise RuntimeError("分区表在写入前被替换")
+        _measure_moved(sess, live, plan["total_usable_mib"])
         checkpoint("about_to_repartition", prefix=prefix)
         _send(sess, ["repartition", str(post / "partition_list.xml")])
-    if _table(sess, "after", plan) != target:
+    if _table(sess, "after", plan, rewritten=live == original) != target:
         raise RuntimeError("Live partition table after repartition 不匹配")
     # Once ordinary flashing has begun it may already have written boot or
     # fulldumpdb. Never repartition, reset userdata or undo that flash here.
@@ -1540,7 +1555,7 @@ def _apply_partition_plan(sess: Any, backup: Path, out_dir: Path, plan: dict, ar
 
     if not handed_off and _snapshot_prefix(sess, plan, run) != state["prefix"]:
         raise RuntimeError("受保护分区读回不一致，禁止切槽")
-    if _table(sess, "final", plan) != target:
+    if _table(sess, "final", plan, rewritten=live == original) != target:
         raise RuntimeError("最终分区表不一致，禁止切槽")
     _verify_identity(sess, backup, "after")
     if set(state["verified"]) != set(order):

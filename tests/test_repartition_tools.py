@@ -262,6 +262,7 @@ class FakeFDL2:
         self.proc = SimpleNamespace(poll=lambda: None)
         self.launch_meta = {"mode": "fake"}
         self.repartition_calls = 0
+        self.prints_given_table = False
         self.skip_confirm = False
 
     # -- geometry
@@ -288,13 +289,20 @@ class FakeFDL2:
 
     # -- session API
     def table(self, fname: str) -> list[tuple[str, int]]:
+        if fname in ("before.xml", "rp_before.xml"):
+            self.prints_given_table = False  # each run opens with this read, on a connection of its own
         self.commands.append(["partition_list", fname])
         return [(n, 0 if raw == 0xFFFFFFFF else raw * MIB) for n, raw in self.rows]
 
     def read_partition_sizes_mb(self) -> dict[str, int]:
         out = {n: raw for n, raw in self.rows if raw != 0xFFFFFFFF}
-        out["userdata"] = self.total_mib - sum(out.values())
+        # Real v251: only the first partition_list asks the device. After repartition it prints the table it was given.
+        out["userdata"] = 0xFFFFFFFF if self.prints_given_table else self.total_mib - sum(out.values())
         return out
+
+    def measure_partition(self, part: str) -> int:
+        self.commands.append(["part_size", part])
+        return self.cap(part)
 
     def read_part(self, part: str, size: int, fname: str) -> bytes:
         self.commands.append(["read_part", part, str(size)])
@@ -337,6 +345,7 @@ class FakeFDL2:
         elif op == "repartition":
             assert self.skip_confirm, "fake FDL2: repartition without skip_confirm 1 would prompt stdin"
             self.repartition_calls += 1
+            self.prints_given_table = True
             new_rows = rp._read_partition_rows(Path(toks[1]))
             names = [n for n, _ in self.rows]
             s_idx = names.index("super")
@@ -361,6 +370,7 @@ class FakeFDL2:
 
     def close(self, reboot: bool = True) -> None:
         self.closed.append(reboot)
+        self.prints_given_table = False  # the next connection asks the device again
         if reboot:
             self._reset_written = True
             if callable(self.on_reset_written):
@@ -459,7 +469,7 @@ def test_erased_fulldumpdb_checks_both_edges_on_write_and_resume(tmp_path, synth
 
 def _check_userdata_io(commands, *, written):
     # Include both inline reads and file transfers, in order, across every window.
-    ops = [c for c in commands if len(c) > 1 and c[1] == "userdata"]
+    ops = [c for c in commands if len(c) > 1 and c[1] == "userdata" and c[0] != "part_size"]
     if written:
         assert ops[0][0] == "w"
         ops = ops[1:]
@@ -1749,3 +1759,33 @@ def test_read_lp_metadata_and_repartition_divergent_ota_slot_b(
     plan = rp.plan_repartition(bdir, tmp_path / "ota_b_plan", size="8")
     assert plan["source_android_slot"] == "b"
     assert plan["status"] == "needs_repartition"
+
+
+def test_table_check_after_repartition_trusts_the_device_not_the_print(tmp_path: Path, synthetic_env: dict[str, Path]) -> None:
+    """v251 sends 0x2d once per connection. After ``repartition`` it prints its own table, whatever the device did."""
+    dev = FakeFDL2(make_backup(tmp_path / "original", synthetic_env), tmp_path / "dev", total_mib=126)
+    plan = {"total_usable_mib": dev.total_mib}
+    dev.prints_given_table = True
+    with pytest.raises((ValueError, RuntimeError)):
+        rp._table(dev, "x", plan)
+    rows = rp._table(dev, "x", plan, rewritten=True)
+    assert rows == dev.table("y") and ["part_size", "userdata"] in dev.commands
+    dev.measure_partition = lambda part: dev.cap(part) + (MIB if part == "userdata" else 0)
+    with pytest.raises(RuntimeError, match="实测"):
+        rp._table(dev, "x", plan, rewritten=True)
+
+
+def test_measured_size_comes_from_the_device_reply(tmp_path: Path) -> None:
+    from brom_backup import SpdSession
+
+    sess = object.__new__(SpdSession)
+    sess.work_dir, sent = tmp_path, []
+    sess.send_line = sent.append
+    reply = ["partition_size_pc: userdata, 0xb0f500000", "47501541376", "FDL2 >save dir is x"]
+    sess.expect_any = lambda *_a, **_k: ("save dir is", reply)
+    assert sess.measure_partition("userdata") == 45301 * MIB
+    assert sent == [["part_size", "userdata"], ["path", str(tmp_path)]]
+    for bad in (["partition_size_pc: super, 0x100"], ["partition_size_pc: userdata, 0x0"], []):
+        reply[:] = bad
+        with pytest.raises(RuntimeError, match="did not report"):
+            sess.measure_partition("userdata")

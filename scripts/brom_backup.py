@@ -2877,6 +2877,17 @@ class SpdSession:
             raise
         return dest_path
 
+    def measure_partition(self, part: str) -> int:
+        """Size in bytes that the device itself accepts for ``part``. ``partition_list`` only asks the device once and
+        prints the tool's own copy afterwards, also right after ``repartition``."""
+        self.send_line(["part_size", part])
+        self.send_line(["path", str(self.work_dir)])
+        _, buf = self.expect_any(("save dir is",), timeout=120)
+        sizes = {int(m[1], 16) for line in buf if (m := re.search(rf"partition_size_pc: {re.escape(part)}, 0x([0-9a-fA-F]+)", line))}
+        if len(sizes) != 1 or not min(sizes):
+            raise RuntimeError(f"The device did not report the size of {part}; tail={buf[-6:]}")
+        return sizes.pop()
+
     def safe_unlink(self, fname: str) -> None:
         unlink_retrying(self.work_dir / fname)
 
