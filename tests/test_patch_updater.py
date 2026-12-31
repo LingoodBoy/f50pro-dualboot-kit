@@ -2546,7 +2546,7 @@ def shlex_quote(s: str) -> str:
     return "'" + s.replace("'", "'\"'\"'") + "'"
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def _isolate_import_state(tmp_path: Path):
     """Snapshot and exactly restore sys.path / sys.modules / sys.meta_path so bundled-root copies in tmp_path cannot leak into later tests."""
     saved_path = list(sys.path)
@@ -2573,7 +2573,6 @@ def _isolate_import_state(tmp_path: Path):
         importlib.invalidate_caches()
 
 
-@pytest.mark.usefixtures("_isolate_import_state")
 def test_pass8_remediations(tmp_path: Path, capsys) -> None:
     """Verify Pass 8 security & spec fixes across host-tools spool/ADB, frozen RAM lex binding, ENOSPC rollback, OpenWrt optional-pack removal, WSL enablement rollback, process-tree timeout, and rescue redirections/heredocs."""
     import ctypes

@@ -6,6 +6,8 @@ import json
 import os
 import plistlib
 import queue
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -16,6 +18,7 @@ import brom_backup as bb
 from brom_backup import refuse_unsupported_model_before_spd_dump as real_guard  # bound before conftest stubs it
 from brom_backup import spd_candidate_usb_devices as _real_usb_devices
 from brom_backup import _usb_port_snapshot as _real_snapshot
+from brom_backup import _usb_probe_route as _real_probe_route
 from gui.diagnostics import diagnose_failure, parse_pnp_usb_devices
 
 
@@ -78,7 +81,54 @@ def _world(
         return {"model_name": model} if model else None
 
     monkeypatch.setattr(bb, "probe_zte_webui_host", answer)
+    # Linux asks its real routing table, which knows none of these adapters; see the two route tests below.
+    monkeypatch.setattr(bb, "_usb_probe_route", lambda adapter, _target: bool(adapter.get("source_ip")))
     monkeypatch.delenv(bb.CONFIRMED_MODEL_ENV, raising=False)
+
+
+@pytest.mark.parametrize(
+    ("answer", "proven"),
+    [
+        ('[{"dst":"192.168.0.1","from":"192.168.0.100","dev":"usb0","flags":[],"cache":[]}]', True),
+        ('[{"dst":"192.168.0.1","from":"192.168.0.100","dev":"wlan0","flags":[],"cache":[]}]', False),
+        ("[]", False),
+        ("RTNETLINK answers: Network is unreachable", False),
+        (None, False),
+    ],
+)
+def test_linux_only_trusts_the_interface_the_route_really_uses(
+    monkeypatch: pytest.MonkeyPatch, answer: str | None, proven: bool
+) -> None:
+    asked: list[list[str]] = []
+
+    def run(cmd: list[str], **_k: object) -> object:
+        asked.append(cmd)
+        if answer is None:
+            raise FileNotFoundError("ip")
+        return bb.subprocess.CompletedProcess(cmd, 0, answer, "")
+
+    monkeypatch.setattr(bb.subprocess, "run", run)
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "linux-x86_64")
+    adapter = {"adapter_id": "usb0", "source_ip": "192.168.0.100"}
+    assert _real_probe_route(adapter, "192.168.0.1") is proven
+    assert asked == [["ip", "-j", "-4", "route", "get", "192.168.0.1", "from", "192.168.0.100"]]
+    assert _real_probe_route({**adapter, "source_ip": None}, "192.168.0.1") is False
+    assert _real_probe_route(adapter, "not an address") is False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("ip"), reason="Linux routing table")
+def test_linux_route_is_read_from_the_real_system() -> None:
+    def ip(*args: str) -> list[dict]:
+        out = subprocess.run(["ip", "-j", "-4", *args], capture_output=True, text=True, timeout=10, check=True).stdout
+        return json.loads(out or "[]")
+
+    default = next((r for r in ip("route", "show", "default") if r.get("gateway") and r.get("dev")), None)
+    if default is None:
+        pytest.skip("no default route")
+    source = next(a["local"] for i in ip("addr", "show", "dev", default["dev"]) for a in i.get("addr_info", []) if a.get("local"))
+    adapter = {"adapter_id": default["dev"], "source_ip": source}
+    assert _real_probe_route(adapter, default["gateway"]) is True
+    assert _real_probe_route({**adapter, "adapter_id": "usb0"}, default["gateway"]) is False
 
 
 def test_a_typed_webui_address_cannot_vouch_for_another_device_on_the_cable(monkeypatch: pytest.MonkeyPatch) -> None:

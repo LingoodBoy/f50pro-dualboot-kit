@@ -7,11 +7,13 @@ import lzma
 import struct
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
 import traceback
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -85,9 +87,12 @@ def _long_paths_off() -> bool:
 if _long_paths_off():
 
     @pytest.fixture()
-    def tmp_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    def tmp_path(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
         """A short name: the patch tests nest 170 characters below their folder."""
-        return tmp_path_factory.mktemp("t")
+        path, failed = tmp_path_factory.mktemp("t"), request.session.testsfailed
+        yield path
+        if request.session.testsfailed == failed:  # same as tmp_path_retention_policy in pytest.ini
+            shutil.rmtree(path, ignore_errors=True)
 
 
 try:

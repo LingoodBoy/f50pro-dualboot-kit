@@ -441,7 +441,8 @@ def test_bootstrap_sh_enforces_python_3_11_4_on_system_and_existing_venv(tmp_pat
     r_bad = subprocess.run(
         [bash, str(fake_root / "scripts" / "bootstrap.sh"), "--list-packs"],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         env=env_3113,
         timeout=30,
     )
@@ -457,7 +458,8 @@ def test_bootstrap_sh_enforces_python_3_11_4_on_system_and_existing_venv(tmp_pat
     r_ok = subprocess.run(
         [bash, str(fake_root / "scripts" / "bootstrap.sh"), "--list-packs"],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         env=env_3114,
         timeout=30,
     )
@@ -470,7 +472,8 @@ def test_bootstrap_sh_enforces_python_3_11_4_on_system_and_existing_venv(tmp_pat
     r_venv_bad = subprocess.run(
         [bash, str(fake_root / "scripts" / "bootstrap.sh"), "--profile", "none"],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         env=env_3114,
         timeout=30,
     )
@@ -483,7 +486,8 @@ def test_bootstrap_sh_enforces_python_3_11_4_on_system_and_existing_venv(tmp_pat
     r_venv_ok = subprocess.run(
         [bash, str(fake_root / "scripts" / "bootstrap.sh"), "--profile", "none"],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         env=env_3114,
         timeout=30,
     )
