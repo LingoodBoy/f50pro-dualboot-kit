@@ -5,8 +5,15 @@ import base64
 import hashlib
 import lzma
 import struct
+import os
+import re
+import shutil
 import sys
+import tempfile
+import time
+import traceback
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -29,6 +36,88 @@ from common import (  # noqa: E402
     encode_newc_cpio,
     zlib,
 )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _deny_frpc_staging():
+    """Fail before Python can create a store staging tree or an FRP client on the host."""
+    active = True
+
+    def guard(event, args):
+        if not active:
+            return
+        if event == "open":
+            path, _, flags = args
+            if not flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+                return
+        elif event in ("os.rename", "os.link", "os.symlink"):
+            path = args[1]
+        elif event == "os.mkdir":
+            path = args[0]
+        else:
+            return
+        if not isinstance(path, (str, bytes)):
+            return
+        name = os.fsdecode(path).replace("\\", "/").lower().rstrip("/ .")
+        if "frpc" in name and (name.rsplit("/", 1)[-1] in ("frpc", "frpc.exe")
+                               or any(part.startswith("packstage_frpc_") for part in name.split("/"))):
+            raise PermissionError("FRP host staging forbidden in offline tests")
+
+    # Audit hooks are interpreter-local and cannot be removed. Leave this
+    # one inactive if the test runner keeps using the same interpreter.
+    sys.addaudithook(guard)
+    try:
+        yield
+    finally:
+        active = False
+
+
+def _long_paths_off() -> bool:
+    """Windows opens nothing beyond 259 characters by default; GitHub's runners and many developers switched that off."""
+    if sys.platform != "win32":
+        return False
+    folder = tempfile.gettempdir()
+    try:
+        with tempfile.NamedTemporaryFile(dir=folder, suffix="p" * min(244, max(1, 262 - len(folder)))):
+            return False
+    except OSError:
+        return True
+
+
+if _long_paths_off():
+
+    @pytest.fixture()
+    def tmp_path(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+        """A short name: the patch tests nest 170 characters below their folder."""
+        path, failed = tmp_path_factory.mktemp("t"), request.session.testsfailed
+        yield path
+        if request.session.testsfailed == failed:  # same as tmp_path_retention_policy in pytest.ini
+            shutil.rmtree(path, ignore_errors=True)
+
+
+try:
+    import tkinter  # noqa: F401
+except ImportError:
+    NO_TKINTER = True
+else:
+    NO_TKINTER = False
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item: pytest.Item) -> object:
+    """The window cannot be tested by a Python without Tcl/Tk. That is no fault of the kit, except on the build machines.
+
+    Only the window and the tests themselves may ask for it: anywhere else in the kit the import is a bug.
+    """
+    try:
+        return (yield)
+    except ModuleNotFoundError as exc:
+        codes = [f.f_code for f, _ in traceback.walk_tb(exc.__traceback__)]
+        where = [c for c in codes if not {"importlib", "tkinter"} & set(re.split(r"[\\/. ]", c.co_filename))][-1]
+        expected = where.co_name == "launch_gui" or Path(where.co_filename).parent.name == "tests"
+        if not NO_TKINTER or not expected or os.environ.get("CI") or "tkinter" not in str(exc.name):
+            raise
+        pytest.skip("这个 Python 没有 tkinter，跳过图形版测试 / this Python has no tkinter (Tcl/Tk)")
 
 
 def make_synthetic_dhtb(payload: bytes, total_size: int = 0x20000) -> bytes:
@@ -103,15 +192,59 @@ def make_synthetic_vendor_boot_v4(dtb: bytes, *, total_size: int = 0x200000) -> 
     return bytes(out)
 
 
+def _make_liblp_super(
+    parts: dict[str, int | tuple[int, int]],
+    *,
+    total_size: int = 1 << 20,
+    geometry_offsets: tuple[int, ...] = (4096, 8192),
+    metadata_max_size: int = 65536,
+) -> bytes:
+    """Build a minimal Android liblp super image: LpMetadataGeometry + primary LpMetadataHeader @12288.
+
+    parts maps logical partition name -> bytes (one LINEAR extent, none when 0) or (bytes, target_type).
+    """
+    buf = bytearray(total_size)
+    geo = bytearray(52)
+    struct.pack_into("<II", geo, 0, 0x616C4467, 52)
+    struct.pack_into("<III", geo, 40, metadata_max_size, 2, 4096)
+    for g_off in geometry_offsets:
+        buf[g_off : g_off + 52] = geo
+    part_tbl = b""
+    ext_tbl = b""
+    n_ext = 0
+    sector = 1024
+    for name, spec in parts.items():
+        size, target_type = spec if isinstance(spec, tuple) else (spec, 0)
+        cnt = 1 if size > 0 else 0
+        part_tbl += name.encode("ascii").ljust(36, b"\x00") + struct.pack("<IIII", 0, n_ext, cnt, 0)
+        if cnt:
+            ext_tbl += struct.pack("<QIQI", size // 512, target_type, sector, 0)
+            sector += size // 512
+            n_ext += 1
+    header_size = 128
+    tables = part_tbl + ext_tbl
+    hdr = bytearray(header_size)
+    struct.pack_into("<IHHI", hdr, 0, 0x414C5030, 10, 0, header_size)
+    struct.pack_into("<I", hdr, 44, len(tables))
+    struct.pack_into("<III", hdr, 80, 0, len(parts), 52)
+    struct.pack_into("<III", hdr, 92, len(part_tbl), n_ext, 24)
+    buf[12288 : 12288 + header_size] = hdr
+    buf[12288 + header_size : 12288 + header_size + len(tables)] = tables
+    return bytes(buf)
+
+
 def make_synthetic_misc(active_slot: str = "_a", total_size: int = 0x100000) -> bytes:
     """Create a 1 MiB misc image with valid CRC32 BCAB at offset 2048."""
     blk = bytearray(32)
     s_b = active_slot.encode("ascii")
     blk[: len(s_b)] = s_b
     blk[4:8] = b"BCAB"
-    blk[8] = 1
-    blk[12] = 0xEF if active_slot == "_a" else 0x6F
-    blk[13] = 0x6F if active_slot == "_a" else 0xEF
+    blk[8], blk[9] = 1, 2  # version 1, two slots
+    # Bytes 12 and 14 hold slots a and b: the active one priority 15 and successful, the other one lower or empty.
+    if active_slot == "_a":
+        blk[12], blk[14] = 0xEF, 0x6E
+    else:
+        blk[12], blk[14] = 0x6E, 0xEF
     struct.pack_into("<I", blk, 28, zlib.crc32(blk[:28]) & 0xFFFFFFFF)
     out = bytearray(total_size)
     out[2048 : 2048 + 32] = blk
@@ -123,7 +256,49 @@ def _no_live_model_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     """Never probe a real stock WebUI before a mocked spd_dump; test_unsupported_models.py covers the real guard."""
     import brom_backup
 
+    monkeypatch.setattr(brom_backup, "_usb_port_snapshot", lambda: [("test-port", 0x1782, 0x4D00, "")])
     monkeypatch.setattr(brom_backup, "refuse_unsupported_model_before_spd_dump", lambda *_a, **_k: "MU3356")
+
+
+@pytest.fixture(autouse=True)
+def _retry_window_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GitHub's Windows runners now and then fail to read Python's own init.tcl; the next try works."""
+    if sys.platform != "win32":
+        return
+    try:
+        import tkinter
+    except ImportError:
+        return
+    real = tkinter.Tk.__init__
+
+    def init(self: tkinter.Tk, *args: object, **kwargs: object) -> None:
+        for _ in range(3):
+            try:
+                return real(self, *args, **kwargs)
+            except tkinter.TclError as exc:
+                if "init.tcl" not in str(exc):
+                    raise
+                time.sleep(1)
+        real(self, *args, **kwargs)
+
+    monkeypatch.setattr(tkinter.Tk, "__init__", init)
+
+
+@pytest.fixture()
+def bootable_stock(synthetic_env: dict[str, Path]) -> None:
+    """Model a stock ramdisk large enough for the rescue scan, with a matching AVB footer and manifest."""
+    from brom_backup import verify_backup_dir
+    from common import decompress_lz4_legacy, parse_newc_cpio
+
+    backup = synthetic_env["backup_dir"]
+    image = backup / "init_boot_a"
+    data = image.read_bytes()
+    size = struct.unpack_from("<I", data, 12)[0]
+    entries = parse_newc_cpio(decompress_lz4_legacy(data[4096:4096 + size]))
+    entries.append({"name": "sample", "mode": 0o100644, "data": bytes(65536)})
+    image.write_bytes(make_synthetic_boot_v4(encode_lz4_legacy_stored(encode_newc_cpio(entries))))
+    (backup / "SHA256SUMS.txt").unlink()
+    verify_backup_dir(backup, require_complete_table=True)
 
 
 @pytest.fixture()
@@ -191,9 +366,11 @@ def synthetic_env(tmp_path: Path) -> dict[str, Path]:
     xml_rows.append(("prodnv", 1))
     (backup_dir / "miscdata").write_bytes((b"SYNTH_UNIT_A_MISC!" * ((mib // 18) + 1))[:mib])
     xml_rows.append(("miscdata", 1))
-    for core_extra in ("calinv", "super"):
-        (backup_dir / core_extra).write_bytes(b"\x00" * mib)
-        xml_rows.append((core_extra, 1))
+    (backup_dir / "calinv").write_bytes(bytes(mib))
+    (backup_dir / "super").write_bytes(_make_liblp_super({
+        "system_a": 65536, "vendor_a": 32768, "system_b": 65536, "vendor_b": 32768,
+    }))
+    xml_rows.extend([("calinv", 1), ("super", 1)])
 
     for src, dst in BSP_SYNC_PAIRS_F50PRO:
         if src == "sml_a":
@@ -223,6 +400,7 @@ def synthetic_env(tmp_path: Path) -> dict[str, Path]:
     # 3. Synthetic tools directory (Magisk APK + OpenWrt base payloads)
     apk_dir = tools_dir / "android-pkgs"
     apk_dir.mkdir(parents=True)
+    (apk_dir / "UFI-TOOLS.apk").write_bytes(b"UFI")
     with zipfile.ZipFile(apk_dir / "Magisk-canary-28103.apk", "w") as zf:
         for arc in (
             "lib/arm64-v8a/libmagisk.so",
@@ -262,7 +440,12 @@ def synthetic_env(tmp_path: Path) -> dict[str, Path]:
             )
         )
     )
-    (ow_dir / "openwrt-f50pro-25.12.6-base-rootfs.ext4").write_bytes(b"EXT4" * 4096)
+    rootfs = bytearray(16 * 1024)
+    rootfs[0x438:0x43A] = b"\x53\xef"
+    struct.pack_into("<I", rootfs, 0x404, 16)
+    rootfs[0x800:] = b"EXT4" * ((len(rootfs) - 0x800) // 4)
+    (ow_dir / "openwrt-f50pro-25.12.6-base-rootfs.ext4").write_bytes(rootfs)
+    (ow_dir / "mu300-keys").write_bytes(b"KEYS")
 
     # 4. Valid synthetic 524-byte ADB RSA-2048 public key
     key_bin = bytearray(524)

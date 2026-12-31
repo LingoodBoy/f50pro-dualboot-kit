@@ -369,8 +369,8 @@ return view.extend({
 		q('btn-android').onclick = function() {
 			return confirmAction(this, '切换到 Android 系统',
 				'下次启动将进入 Android 并立即重启，此管理页面与蜂窝共享都会断开。\n' +
-				'回到 OpenWrt：在 Android 上执行 mu300-next-boot linux 后重启；\n' +
-				'或什么都不做，连续 5 次开机未完成会自动回退。',
+				'方案 2 回到 OpenWrt 需要使用电脑。请先准备好刷机工具和原备份。\n' +
+				'方案 3 可在安卓启动后长按机身按键 5 秒切回 OpenWrt。',
 				{ danger: true, okText: '切换并重启' }, 'os', 'android', '正在武装 Android 引导并重启…');
 		};
 		q('reveal').onclick = function() {

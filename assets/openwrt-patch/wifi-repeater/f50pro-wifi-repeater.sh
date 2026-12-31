@@ -5,6 +5,7 @@
 
 LOCK_DIR="/tmp/f50pro-repeater.lock"
 STATE_FILE="/tmp/run/f50pro-repeater.state"
+RELOAD_FILE="/tmp/run/f50pro-repeater.reload"
 HOSTAPD_SRC="/var/run/hostapd-phy0.conf"
 HOSTAPD_OUT="/var/run/hostapd-phy0-repeater.conf"
 FAIL_TIMEOUT=25
@@ -38,39 +39,58 @@ get_macs() {
 }
 
 acquire_lock() {
-    local tries=0
-    while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-        if [ -f "$LOCK_DIR/pid" ]; then
-            local oldpid
-            oldpid="$(cat "$LOCK_DIR/pid" 2>/dev/null)"
-            if [ -n "$oldpid" ] && ! kill -0 "$oldpid" 2>/dev/null; then
-                rm -rf "$LOCK_DIR" 2>/dev/null || true
+    local tries=0 owner pid
+    while [ "$tries" -lt 30 ]; do
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            # A concurrent cleaner can only rmdir an empty directory. Publish
+            # our PID atomically and back off if another creator got here too.
+            if mkdir "$LOCK_DIR/owner.$$" 2>/dev/null; then
+                set -- "$LOCK_DIR"/owner.*
+                if [ "$#" -eq 1 ] && [ "$1" = "$LOCK_DIR/owner.$$" ] && [ ! -e "$LOCK_DIR/pid" ]; then
+                    return 0
+                fi
+                rmdir "$LOCK_DIR/owner.$$" 2>/dev/null
+            fi
+        elif [ -d "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ]; then
+            # Keep compatibility with the original pid file during upgrades.
+            if [ -f "$LOCK_DIR/pid" ]; then
+                pid="$(cat "$LOCK_DIR/pid" 2>/dev/null)"
+                case "$pid" in
+                    ''|*[!0-9]*) [ "$tries" -lt 2 ] || rm -f "$LOCK_DIR/pid" ;;
+                    *) kill -0 "$pid" 2>/dev/null || rm -f "$LOCK_DIR/pid" ;;
+                esac
+            fi
+            for owner in "$LOCK_DIR"/owner.*; do
+                pid="${owner##*.}"
+                case "$pid" in ''|*[!0-9]*) continue ;; esac
+                kill -0 "$pid" 2>/dev/null || rmdir "$owner" 2>/dev/null
+            done
+            if [ "$tries" -ge 2 ] && rmdir "$LOCK_DIR" 2>/dev/null; then
+                tries=$((tries + 1))
                 continue
             fi
         fi
         tries=$((tries + 1))
-        [ "$tries" -ge 30 ] && return 1
         sleep 1
     done
-    echo "$$" > "$LOCK_DIR/pid"
-    return 0
+    return 1
 }
 
 release_lock() {
-    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    rmdir "$LOCK_DIR/owner.$$" 2>/dev/null && rmdir "$LOCK_DIR" 2>/dev/null || true
 }
 
 write_state() {
     local mode="$1" reason="$2" ssid="$3" ch="$4"
     mkdir -p /tmp/run 2>/dev/null || true
-    cat > "${STATE_FILE}.tmp" <<EOF
+    cat > "${STATE_FILE}.tmp.$$" <<EOF
 MODE=$mode
 REASON=$reason
 STA_SSID=$ssid
 CHANNEL=$ch
 UPDATED=$(date +%s)
 EOF
-    mv -f "${STATE_FILE}.tmp" "$STATE_FILE"
+    mv -f "${STATE_FILE}.tmp.$$" "$STATE_FILE"
 }
 
 find_iface_by_mode() {
@@ -186,31 +206,37 @@ build_hostapd_conf() {
             if matches_sta_80mhz "$ch" "$sta_dev"; then
                 width_filter=''
             fi
-            sed -e '/^start_disabled=/d' \
-                -e '/^acs_/d' \
-                -e "$width_filter" \
-                -e '/^op_class=/d' \
-                -e '/^basic_rates=/d' \
-                -e '/^supported_rates=/d' \
-                -e "s/^channel=.*/channel=$ch/" \
-                -e "s/^hw_mode=.*/hw_mode=a/" \
-                -e "s/^bssid=.*/bssid=$AP_MAC/" \
-                "$HOSTAPD_SRC" > "${out_file}.tmp" || return 1
+            (
+                umask 027
+                sed -e '/^start_disabled=/d' \
+                    -e '/^acs_/d' \
+                    -e "$width_filter" \
+                    -e '/^op_class=/d' \
+                    -e '/^basic_rates=/d' \
+                    -e '/^supported_rates=/d' \
+                    -e "s/^channel=.*/channel=$ch/" \
+                    -e "s/^hw_mode=.*/hw_mode=a/" \
+                    -e "s/^bssid=.*/bssid=$AP_MAC/" \
+                    "$HOSTAPD_SRC" > "${out_file}.tmp"
+            ) || return 1
         else
-            sed -e '/^start_disabled=/d' \
-                -e '/^acs_/d' \
-                -e '/^vht_oper_/d' \
-                -e '/^he_oper_/d' \
-                -e '/^op_class=/d' \
-                -e '/^ieee80211ac=/d' \
-                -e '/^vht_capab=/d' \
-                -e '/^ieee80211ax=/d' \
-                -e '/^he_/d' \
-                -e "s/^channel=.*/channel=$ch/" \
-                -e "s/^hw_mode=.*/hw_mode=g/" \
-                -e 's/^ht_capab=.*/ht_capab=[SHORT-GI-20]/' \
-                -e "s/^bssid=.*/bssid=$AP_MAC/" \
-                "$HOSTAPD_SRC" > "${out_file}.tmp" || return 1
+            (
+                umask 027
+                sed -e '/^start_disabled=/d' \
+                    -e '/^acs_/d' \
+                    -e '/^vht_oper_/d' \
+                    -e '/^he_oper_/d' \
+                    -e '/^op_class=/d' \
+                    -e '/^ieee80211ac=/d' \
+                    -e '/^vht_capab=/d' \
+                    -e '/^ieee80211ax=/d' \
+                    -e '/^he_/d' \
+                    -e "s/^channel=.*/channel=$ch/" \
+                    -e "s/^hw_mode=.*/hw_mode=g/" \
+                    -e 's/^ht_capab=.*/ht_capab=[SHORT-GI-20]/' \
+                    -e "s/^bssid=.*/bssid=$AP_MAC/" \
+                    "$HOSTAPD_SRC" > "${out_file}.tmp"
+            ) || return 1
         fi
         [ -s "${out_file}.tmp" ] || return 1
         chown root:network "${out_file}.tmp" 2>/dev/null || true
@@ -220,13 +246,15 @@ build_hostapd_conf() {
     fi
 
     # Conservative fallback generator directly from UCI (safe minimal HT20 config, never forces unverified HE/LDPC flags)
-    ucode -e '
+    (
+        umask 027
+        ucode -e '
 import * as uci from "uci";
 import * as fs from "fs";
 let c = uci.cursor();
 let ch = ARGV[0], hw = ARGV[1], sec = ARGV[2], bssid = ARGV[3], out = ARGV[4];
 let ssid = c.get("wireless", sec, "ssid") || "F50Pro-OpenWrt";
-let enc = c.get("wireless", sec, "encryption") || "psk2";
+let enc = split(c.get("wireless", sec, "encryption") || "psk2", "+")[0];
 let key = c.get("wireless", sec, "key") || "";
 let country = c.get("wireless", "radio0", "country") || "CN";
 if (enc != "none" && length(key) < 8) {
@@ -267,7 +295,8 @@ if (enc != "none") {
     }
 }
 if (!fs.writefile(out, join("\n", lines) + "\n")) exit(1);
-' "$ch" "$hwmode" "$ap_sec" "$AP_MAC" "${out_file}.tmp" 2>/dev/null || return 1
+' "$ch" "$hwmode" "$ap_sec" "$AP_MAC" "${out_file}.tmp" 2>/dev/null
+    ) || return 1
     [ -s "${out_file}.tmp" ] || return 1
     chown root:network "${out_file}.tmp" 2>/dev/null || true
     chmod 640 "${out_file}.tmp" 2>/dev/null || true
@@ -328,9 +357,9 @@ start_ap_on_channel() {
     if [ -s "${HOSTAPD_OUT}.prev" ]; then
         had_prev=1
     elif [ -s "$HOSTAPD_OUT" ]; then
-        cp -f "$HOSTAPD_OUT" "${HOSTAPD_OUT}.prev" 2>/dev/null && had_prev=1
+        (umask 027; cp -f "$HOSTAPD_OUT" "${HOSTAPD_OUT}.prev" 2>/dev/null) && had_prev=1
     elif [ -s "$HOSTAPD_SRC" ]; then
-        cp -f "$HOSTAPD_SRC" "${HOSTAPD_OUT}.prev" 2>/dev/null && had_prev=1
+        (umask 027; cp -f "$HOSTAPD_SRC" "${HOSTAPD_OUT}.prev" 2>/dev/null) && had_prev=1
     fi
 
     if build_hostapd_conf "$ch" "$hwmode" "$ap_sec" "normal" "${HOSTAPD_OUT}.cand" "$sta_dev" && mv -f "${HOSTAPD_OUT}.cand" "$HOSTAPD_OUT" && _apply_hostapd_conf "$ch"; then
@@ -359,7 +388,7 @@ start_ap_on_channel() {
 }
 
 cmd_ensure_ap() {
-    acquire_lock || return 0
+    acquire_lock || return 2
 
     local ap_sec sta_sec sta_dev ch hwmode cur_ap cur_ch sta_ssid
     ap_sec="$(find_iface_by_mode ap)"
@@ -423,7 +452,7 @@ cmd_ensure_ap() {
 
 cmd_fallback_ap() {
     local reason="${1:-sta_timeout}"
-    acquire_lock || return 0
+    acquire_lock || return 2
 
     local ap_sec sta_sec sta_ssid sta_dev band ch hwmode
     ap_sec="$(find_iface_by_mode ap)"
@@ -440,9 +469,9 @@ cmd_fallback_ap() {
     # Snapshot last active AP config BEFORE generating candidate or tearing down hostapd.
     rm -f "${HOSTAPD_OUT}.prev" "${HOSTAPD_OUT}.cand"
     if [ -s "$HOSTAPD_OUT" ]; then
-        cp -f "$HOSTAPD_OUT" "${HOSTAPD_OUT}.prev" 2>/dev/null || true
+        (umask 027; cp -f "$HOSTAPD_OUT" "${HOSTAPD_OUT}.prev" 2>/dev/null) || true
     elif [ -s "$HOSTAPD_SRC" ]; then
-        cp -f "$HOSTAPD_SRC" "${HOSTAPD_OUT}.prev" 2>/dev/null || true
+        (umask 027; cp -f "$HOSTAPD_SRC" "${HOSTAPD_OUT}.prev" 2>/dev/null) || true
     fi
 
     # Pick concrete non-DFS channel & pre-validate candidate into separate file BEFORE tearing down active hostapd.
@@ -514,11 +543,15 @@ for (let line in split(out, "\n")) {
     }
 }
 exit(1);
-' "$target" 2>/dev/null
+' -- "$target" 2>/dev/null
 }
 
 cmd_trigger_reload() {
     local sta_sec sta_ssid
+    acquire_lock || return 1
+    mkdir -p /tmp/run
+    # A new connection, even to the same SSID, gets its own full association timeout.
+    cat /proc/sys/kernel/random/uuid > "$RELOAD_FILE.tmp.$$" && mv -f "$RELOAD_FILE.tmp.$$" "$RELOAD_FILE"
     sta_sec="$(find_iface_by_mode sta)"
     sta_ssid=""
     [ -n "$sta_sec" ] && sta_ssid="$(uci -q get "wireless.$sta_sec.ssid")"
@@ -530,14 +563,24 @@ cmd_trigger_reload() {
     wifi down >/dev/null 2>&1 || true
     sleep 1
     wifi up >/dev/null 2>&1 || true
+    release_lock
 }
 
 cmd_watchdog() {
     log_msg "Watchdog started (fail_timeout=${FAIL_TIMEOUT}s)"
     local fail_secs=0 fallback_secs=0 retry_backoff=90 ap_missing_secs=0
+    local last_reload="" reload=""
 
     while true; do
         sleep 5
+        reload="$(cat "$RELOAD_FILE" 2>/dev/null)"
+        if [ "$reload" != "$last_reload" ]; then
+            last_reload="$reload"
+            fail_secs=0
+            ap_missing_secs=0
+            fallback_secs=0
+            continue
+        fi
 
         if [ ! -d /sys/class/ieee80211/phy0 ] || [ "$(uci -q get wireless.radio0.disabled)" = "1" ]; then
             fail_secs=0
@@ -571,7 +614,6 @@ cmd_watchdog() {
             continue
         fi
 
-        ap_missing_secs=0
         sta_ssid="$(uci -q get "wireless.$sta_sec.ssid")"
 
         # Case 1: STA is linked
@@ -588,16 +630,27 @@ cmd_watchdog() {
                 ap_mac=""
                 [ -n "$ap_dev" ] && ap_mac="$(iface_mac "$ap_dev")"
                 if [ -z "$ap_dev" ] || [ -z "$ap_ch" ] || [ "$ap_ch" != "$st_ch" ] || [ ! -e "/sys/class/net/br-lan/brif/$ap_dev" ] || { [ -n "$st_mac" ] && [ "$ap_mac" = "$st_mac" ]; }; then
-                    cmd_ensure_ap || true
+                    if cmd_ensure_ap; then
+                        ap_missing_secs=0
+                    else
+                        ap_missing_secs=$((ap_missing_secs + 5))
+                        if [ "$ap_missing_secs" -ge "$FAIL_TIMEOUT" ]; then
+                            ap_missing_secs=0
+                            cmd_fallback_ap "ap_start_failed" || true
+                        fi
+                    fi
                 else
+                    ap_missing_secs=0
                     write_state "repeater" "ok" "$sta_ssid" "$st_ch"
                 fi
             else
+                ap_missing_secs=0
                 write_state "repeater" "sta_only" "$sta_ssid" "$(sta_channel "$sta_dev")"
             fi
             continue
         fi
 
+        ap_missing_secs=0
         # Case 2: Currently in Fail-Safe AP mode (AP is up, STA vif removed)
         if [ -n "$ap_dev" ] && [ -z "$sta_dev" ]; then
             fail_secs=0

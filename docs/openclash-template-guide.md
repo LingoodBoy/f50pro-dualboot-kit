@@ -2,7 +2,7 @@
 
 ## 1. 离线包组成（零个人隐私与代理节点）
 
-Release `v1.0.0` 中的可选扩展包 `f50pro-openclash-offline-25.12.5-arm64.tar.gz` 仅包含公开组件，不包含任何个人订阅链接、账号令牌、落地节点或自定义私有配置：
+Release 中的可选扩展包 `f50pro-openclash-offline-25.12.5-arm64.tar.gz` 仅包含公开组件，不包含任何个人订阅链接、账号令牌、落地节点或自定义私有配置：
 - **OpenWrt `25.12.5` AArch64 `.apk` 依赖与主程序包**：共 `27` 个签名安装包（`luci-app-openclash`、`dnsmasq-full`、`ruby`、`lua`、网络过滤依赖库等）；
 - **Meta 内核**：`mihomo-linux-arm64-v1.19.34.gz`（自动解压安装至 `/etc/openclash/core/clash_meta`）；
 - **地理库**：`GeoSite.dat` 与 `Country.mmdb`（安装至 `/etc/openclash/`）；

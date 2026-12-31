@@ -1,4 +1,4 @@
-"""Offline fault-injection tests for backup-less boot-slot rescue (rescue_tools) and the kit.py rescue / reconcile CLI."""
+"""Offline fault-injection tests for backup-bound boot-slot rescue (rescue_tools) and the kit.py rescue / reconcile CLI."""
 from __future__ import annotations
 
 import json
@@ -70,11 +70,11 @@ def _with_byte(bcab: bytes, idx: int, val: int) -> bytes:
 
 
 def _table() -> dict[str, int]:
-    t = {p: 4 * MIB for p in sorted(set(CORE_PARTITIONS) | set(rt.RESCUE_REQUIRED_PARTITIONS))}
-    t["super"] = 64 * MIB
+    t = {p: MIB for p in sorted(set(CORE_PARTITIONS) | set(rt.RESCUE_REQUIRED_PARTITIONS))}
+    t["super"] = 13 * MIB
     t["misc"] = MIB
     t["userdata"] = 0
-    t.update(ztecfg=8192, persist=8192)  # the unit identity every rescue is bound to
+    t.update(ztecfg=MIB, persist=MIB)  # the unit identity every rescue is bound to
     return t
 
 
@@ -178,7 +178,28 @@ class FakeSess:
                 self.on_reset_written()
 
 
+def _seed_verified_backup(dev: FakeDevice, folder: Path) -> None:
+    from brom_backup import verify_backup_dir
+
+    folder.mkdir(parents=True)
+    rows = []
+    for part, size in dev.table.items():
+        rows.append(f'<Partition id="{part}" size="{size or 0xffffffff}"/>')
+        if size:
+            # Model an earlier, good backup even when live misc is damaged.
+            data = _misc(FACTORY_B_LOOP_BCAB) if part == "misc" else dev.images.get(part, b"")
+            with (folder / part).open("wb") as f:
+                f.write(data)
+                f.truncate(size)
+    (folder / "splloader").write_bytes(bytes(4096))
+    (folder / "partition_list.xml").write_text("<Partitions>" + "".join(rows) + "</Partitions>", encoding="utf8")
+    verify_backup_dir(folder, require_complete_table=True)
+
+
 def _preview(dev: FakeDevice, work: Path, *, target: str = "auto", mode: str = "auto") -> tuple[dict[str, Any], FakeSess]:
+    backup = (work.parent if work.name == "build" else work) / "backup"
+    if not backup.exists():
+        _seed_verified_backup(dev, backup)
     sess = FakeSess(dev)
     return rt.execute_rescue_slot(work, target=target, mode=mode, active_session=sess), sess
 
@@ -222,7 +243,8 @@ def test_classify_live_slots_factory_unit_empty_super_b_zero_writes(tmp_path: Pa
     sess = FakeSess(dev)
     rep = rt.classify_live_slots(work, active_session=sess)
 
-    assert rep["device_mutated"] is False and rep["reset_sent"] is True and sess.closed_reboot is True
+    assert rep["device_mutated"] is False and rep["reset_blocked"] and not rep["reset_sent"]
+    assert sess.closed_reboot is False
     assert rep["f50pro_compatible"] is True and rep["partition_count"] == len(dev.table)
     a, b = rep["slots"]["a"], rep["slots"]["b"]
     assert a["os"] == "android" and a["bootable"] is True
@@ -245,13 +267,13 @@ def test_classify_live_slots_factory_unit_empty_super_b_zero_writes(tmp_path: Pa
     rep_open = rt.classify_live_slots(work, active_session=sess_open, reset_after=False)
     assert rep_open["reset_sent"] is False and sess_open.closed_reboot is None
 
-    # Non-F50 Pro GPT layout is refused before any head read; session is reset back to its untouched OS.
+    # An unrecognized GPT does not establish a safe boot target.
     alien = _factory_device()
     del alien.table["prodnv"]
     sess_alien = FakeSess(alien)
     with pytest.raises(RuntimeError, match="not an F50 Pro"):
         rt.classify_live_slots(work, active_session=sess_alien)
-    assert alien.reads == [] and sess_alien.closed_reboot is True
+    assert alien.reads == [] and sess_alien.closed_reboot is False
 
 
 def test_classify_slot_rules_openwrt_rootfs_and_android_init_boot() -> None:
@@ -358,7 +380,7 @@ def test_factory_unit_empty_super_b_preview_refusals_and_32_byte_rescue(tmp_path
 
     prev, psess = _preview(dev, work)
     assert prev["status"] == "RESCUE_PREVIEW_READY" and prev["dry_run"] is True and prev["device_mutated"] is False
-    assert psess.closed_reboot is True and prev["reset_sent"] is True and dev.writes == []
+    assert psess.closed_reboot is False and prev["reset_blocked"] and not prev["reset_sent"] and dev.writes == []
     assert [(t["slot"], t["effective_mode"]) for t in prev["targets"]] == [("a", "android_permanent")]
     assert prev["targets"][0]["recommended"] is True and "槽位 _a · 原厂安卓（有效，推荐）" in prev["targets"][0]["label_zh"]
     assert [u["slot"] for u in prev["unbootable_slots"]] == ["b"]
@@ -392,13 +414,13 @@ def test_factory_unit_empty_super_b_preview_refusals_and_32_byte_rescue(tmp_path
     assert res["target_slot"] == "a" and res["mode"] == "android_permanent" and res["data_partitions_written"] == []
     assert dev.writes == [("misc", 2048, want)]
     assert [c[:3] for c in sess.cmds if c[0] == "wof"] == [["wof", "misc", 2048]]
-    assert dev.reads[-1] == ("misc", 4096)  # full 4 KiB readback after the write
+    assert dev.reads[-1] == ("misc", MIB)  # the whole partition is read back after the write
     assert dev.images["misc"] == before["misc"][:2048] + want + before["misc"][2080:]
     assert all(dev.images[p] == before[p] for p in before if p != "misc")
     assert sess.closed_reboot is True
 
     run = work / "rescue-run"
-    assert (run / "pre_rescue_misc.bin").read_bytes() == before["misc"]
+    assert (run / "pre_rescue_misc.bin").read_bytes() == before["misc"].ljust(MIB, b"\x00")
     assert (run / "rescue_target_bcab.bin").read_bytes() == want
     assert list((run / "pre_overwrite_snapshots").glob("misc.*.pre_overwrite.img"))
     state = json.loads((run / "rescue_state.json").read_text(encoding="utf-8"))
@@ -437,6 +459,35 @@ def test_execute_digest_and_argument_gates(tmp_path: Path) -> None:
 # ----------------------------------------------------------------------------------------------------------------------
 # Dual-boot unit and OpenWrt with empty Android
 # ----------------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("damaged,healthy", [("a", "b"), ("b", "a")])
+def test_rescue_never_offers_verity_corrupted_slot_as_target_or_fallback(tmp_path, damaged, healthy):
+    dev = _dual_boot_device()
+    block = bytearray(DUAL_BOOT_BCAB)
+    block[13 if damaged == "a" else 15] |= 1
+    struct.pack_into("<I", block, 28, zlib.crc32(block[:28]))
+    dev.images["misc"] = _misc(bytes(block))
+    work = tmp_path / "build"
+    prev, sess = _preview(dev, work)
+    assert [t["slot"] for t in prev["targets"]] == [healthy]
+    assert sess.closed_reboot is False
+    target_block = bytes.fromhex(prev["targets"][0]["bcab_hex"])
+    target = parse_boot_control(_misc(target_block))
+    assert target["slots"][healthy]["successful"]
+    assert target["slots"][damaged]["raw_byte"] == 0x0F
+    assert target["slots"][damaged]["verity_corrupted"]
+    assert "verity_corrupted" in prev["unbootable_slots"][0]["reason"]
+    with pytest.raises(ValueError):
+        _preview(dev, work, target=healthy, mode="trial")
+    with pytest.raises(ValueError):
+        _preview(dev, work, target=damaged, mode="permanent")
+    assert not dev.writes
+    _execute(dev, work, prev, target=healthy)
+    assert dev.writes == [("misc", 2048, target_block)]
+    repeated, _ = _preview(dev, work)
+    assert [t["slot"] for t in repeated["targets"]] == [healthy]
+    assert "verity_corrupted" in repeated["unbootable_slots"][0]["reason"]
+
+
 def test_dual_boot_preview_lists_all_targets_and_rescues_only_misc(tmp_path: Path) -> None:
     dev = _dual_boot_device()
     work = tmp_path / "build"
@@ -545,7 +596,7 @@ def test_unexpected_misc_drift_refused_with_zero_writes(tmp_path: Path, drift: A
     assert dev.writes == []
     rep = json.loads((work / "rescue-run" / "rescue_failure_report.json").read_text(encoding="utf-8"))
     assert rep["status"] == "RESCUE_FAILED" and rep["device_mutated"] is False
-    assert rep["failed_stage"] == "verify_misc_preimage" and rep["safe_abort_reboot"] is True and rep["reset_sent"] is True
+    assert rep["failed_stage"] == "verify_misc_preimage" and not rep["safe_abort_reboot"] and not rep["reset_sent"]
 
 
 def test_target_no_longer_bootable_on_live_unit_refused(tmp_path: Path) -> None:
@@ -601,6 +652,7 @@ def test_corrupted_misc_crc_still_rescues_to_verified_slot(tmp_path: Path) -> No
     work = tmp_path / "build"
     prev, _ = _preview(dev, work)
     assert prev["misc"]["bcab_valid"] is False and "CRC32 mismatch" in prev["misc"]["bcab_error"]
+    assert prev["reset_blocked"] and not prev["reset_sent"]
     assert prev["preimage_bcab_hex"] == bytes(broken).hex() and prev["misc_info"] is None
     res, _ = _execute(dev, work, prev, target="a")
     assert res["status"] == "RESCUE_SLOT_VERIFIED" and res["live_misc_state"] == "exact_match"
@@ -887,23 +939,28 @@ def test_an_unfinished_android_slot_is_never_offered_as_the_way_out(tmp_path: Pa
     assert rep["recommended_fault_scenario"] is None and rep["alternative_fault_scenarios"] == []
     assert "不要切换到安卓" in rep["recommended_action"] and "不要用「故障 5" in rep["recommended_action"]
 
-    with pytest.raises(ValueError, match="Refusing to switch to Android"):
-        _execute(dev, build, prev, target="a", mode="auto")
+    for slot in ("a", "b"):  # previewed before the write was cut off: _b would fall back to the half-written slot
+        with pytest.raises(ValueError, match="Refusing to switch to Android"):
+            _execute(dev, build, prev, target=slot, mode="auto")
     # `rescue-slot --work-dir` also takes the session directory, one level above.
-    prev_session, _ = _preview(dev, tmp_path)
-    with pytest.raises(ValueError, match="Refusing to switch to Android"):
-        _execute(dev, tmp_path, prev_session, target="a", mode="auto")
+    for work in (build, tmp_path):
+        fresh, _ = _preview(dev, work)
+        assert {t["slot"] for t in fresh["targets"]} == {"b"}
+        assert fresh["slots"]["a"]["detected_role"] == "android_write_unfinished"
     assert dev.writes == []
-    res, _ = _execute(dev, build, prev, target="b", mode="auto")
+    res, _ = _execute(dev, tmp_path, fresh, target="b", mode="auto")
     assert res["status"] == "RESCUE_SLOT_VERIFIED", "going back to OpenWrt stays possible"
+    assert res["mode"] == "openwrt_permanent_no_empty_fallback"
 
-    # The OpenWrt slot itself was cut off as well: the boot slot repair is offered, still without Android.
+    # The OpenWrt slot itself was cut off as well: there is no system left that could be started.
     fail = {"status": "FLASH_FAILED", "device_mutated": True, "failed_stage": "write:boot_b"}
     write_json(build / "flash-run" / "flash_state.json", fail)
     write_json(build / "flash-run" / "flash_failure_report.json", fail)
     both = rt.reconcile_workspace_state(tmp_path)
-    assert both["recommended_fault_scenario"] == "usb_bootloop" and both["alternative_fault_scenarios"] == []
-    assert "安卓槽也没有写完" in both["summary_zh"] and "只选 OpenWrt 槽" in both["recommended_action"]
+    assert both["recommended_fault_scenario"] is None and both["alternative_fault_scenarios"] == []
+    assert "安卓槽也没有写完" in both["summary_zh"] and "没有能安全启动的系统" in both["recommended_action"]
+    dead, _ = _preview(dev, tmp_path)
+    assert dead["targets"] == [] and dead["slots"]["b"]["detected_role"] == "openwrt_write_unfinished"
 
 
 def test_rescue_needs_a_unit_identity_before_it_touches_the_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1007,3 +1064,29 @@ def test_unlocking_compares_the_digest_only_after_it_holds_the_lock(tmp_path: Pa
     with pytest.raises(ValueError, match="mismatch"):
         rt.reconcile_workspace_state(tmp_path, clear_locks=True, expected_report_sha256=rep["report_sha256"])
     assert (run / "active_write_intent.json").is_file()
+
+
+@pytest.mark.parametrize("fault", ["absent", "missing_manifest", "tampered", "foreign_unit", "changed_gpt"])
+def test_rescue_read_only_without_backup_but_write_needs_verified_matching_backup(tmp_path, fault):
+    dev = _factory_device()
+    work = tmp_path / "build"
+    prev = rt.execute_rescue_slot(work, active_session=FakeSess(dev))
+    assert prev["targets"] and not dev.writes
+    folder = tmp_path / "backup"
+    if fault != "absent":
+        source = _factory_device()
+        if fault == "foreign_unit":
+            source.images["persist"] = b"another"
+        _seed_verified_backup(source, folder)
+        if fault == "missing_manifest":
+            (folder / "SHA256SUMS.txt").unlink()
+        elif fault == "tampered":
+            (folder / "boot_a").write_bytes(b"changed")
+        elif fault == "changed_gpt":
+            dev.table["calinv"] += MIB
+    dev.reads.clear()
+    with pytest.raises((ValueError, RuntimeError), match="备份|Backup|GPT"):
+        _execute(dev, work, prev, target="a")
+    assert not dev.writes and not dev.reads
+    if fault == "missing_manifest":
+        assert not (folder / "SHA256SUMS.txt").exists()

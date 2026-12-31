@@ -8,6 +8,9 @@ on:
     paths:
       - '.github/workflows/build-macos-spd-dump.yml'
 
+permissions:
+  contents: read
+
 jobs:
   build-macos-universal:
     runs-on: macos-latest
@@ -19,8 +22,10 @@ jobs:
         run: |
           curl -fL --retry 3 -o libusb.tar.gz "https://github.com/libusb/libusb/archive/refs/tags/v1.0.30.tar.gz"
           curl -fL --retry 3 -o libxml2.tar.gz "https://github.com/GNOME/libxml2/archive/refs/tags/v2.13.8.tar.gz"
+          echo "2ae28adb0bb9558c86135c4e1c11b320b0805461e207a64a6e520a114094bf07  libusb.tar.gz" | shasum -a 256 -c -
+          echo "f33a6353a80ccdb483abc3f895d4283f799b8ee9fae778da7a97b73604929138  libxml2.tar.gz" | shasum -a 256 -c -
           git clone https://github.com/TomKing062/spreadtrum_flash.git
-          (cd spreadtrum_flash && git checkout 607f701)
+          (cd spreadtrum_flash && git checkout 607f70147763c878e46d7b6eeccc2a6cd34b8f61)
 
       - name: Build Universal (arm64 + x86_64) static spd_dump targeting macOS 11.0+
         run: |
@@ -84,11 +89,11 @@ jobs:
           otool -L out/spd_dump
           vtool -show-build out/spd_dump | head -n 30 || true
           out/spd_dump -h >/dev/null
-          shasum -a 256 out/spd_dump > out/SHA256SUMS.txt
+          (cd out && shasum -a 256 spd_dump > SHA256SUMS.txt)
           cat out/SHA256SUMS.txt
 
       - name: Upload macOS Universal artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: spd_dump-macos-universal
           path: out/

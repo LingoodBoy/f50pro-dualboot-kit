@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
-import json
 import lzma
 import re
 import secrets
@@ -27,6 +26,7 @@ from common import (
     TRUSTOS_ORIG_OPCODE,
     TRUSTOS_PATCH_OPCODE,
     allowed_brom_ops_for_slots,
+    android_return_hashes,
     bsp_sync_pairs,
     build_slot_bcab_block,
     build_trial_bcab,
@@ -35,23 +35,28 @@ from common import (
     dhtb_data_size,
     encode_lz4_legacy_stored,
     encode_newc_cpio,
-    is_link_or_reparse,
+    file_is_all_zero,
+    keep_unfinished_partitions,
     opposite_slot,
     parse_avb_footer,
     parse_boot_control,
+    require_android_fallback,
     parse_dhtb_header,
     parse_newc_cpio,
     parse_simghdr,
     read_json,
     read_verified_asset_bytes,
+    android_rndis_functions,
     repack_boot_v4_with_avb,
     repack_vendor_boot_v4,
     sha256_bytes,
     sha256_file,
+    validate_openwrt_bcab,
+    verify_tool_pack,
     write_json,
     xz_compress_crc32,
 )
-from inspect_backup import inspect_backup_dir
+from inspect_backup import inspect_backup_dir, require_bootable_super
 
 MAGISK_ENV_SOURCES = {
     "magisk": ("lib/arm64-v8a/libmagisk.so", "0755"),
@@ -107,9 +112,13 @@ def derive_own_trustos_noavb(
 
     sml_rest = bytearray(sml_trim[0x200:])
     tr_rel = sml_dhtb["trailer_offset"] - 0x200
-    for field_off in (0x18, 0x28):
+    # The trustos code goes in front of everything the trailer points at. The last two segments are empty on known devices.
+    for field_off in (0x18, 0x28, 0x38, 0x58):
+        if tr_rel + field_off + 8 > len(sml_rest):
+            break
         val = struct.unpack_from("<Q", sml_rest, tr_rel + field_off)[0]
-        struct.pack_into("<Q", sml_rest, tr_rel + field_off, val + tos_pay_sz)
+        if val or field_off in (0x18, 0x28):
+            struct.pack_into("<Q", sml_rest, tr_rel + field_off, val + tos_pay_sz)
 
     wrapped = bytes(hdr) + bytes(tos_code) + bytes(sml_rest)
     if pad_to_size is not None:
@@ -121,9 +130,29 @@ def derive_own_trustos_noavb(
 
 def _render_template(path: Path, replacements: dict[str, str]) -> bytes:
     text = read_verified_asset_bytes(path).decode("utf-8")
+    if path.name == "overlay-onboot.sh.tpl":
+        text = text.replace("# __RNDIS_LAN_FUNCTIONS__", android_rndis_functions())
     for k, v in replacements.items():
         text = text.replace(k, v)
     return text.replace("\r\n", "\n").encode("utf-8")
+
+
+def _render_return_script(android_slot: str, token: str, known_good: bytes | None) -> bytes:
+    """Pin the recovery payload and every permitted trial preimage in the verified overlay."""
+    if token:
+        validate_openwrt_bcab(known_good or b"", opposite_slot(android_slot))
+    hashes = android_return_hashes(android_slot)
+    return _render_template(
+        ASSETS_DIR / "android-scripts" / "overlay-return-b.sh.tpl",
+        {
+            "__ENABLE_RETURN_B_TIMER__": "1" if token else "0",
+            "__ROLLBACK_TOKEN__": token,
+            "__ANDROID_SLOT_SUFFIX__": f"_{android_slot}",
+            "__TRIAL_HASHES__": "|".join(hashes),
+            "__RETURN_BASE64__": base64.b64encode(known_good or b"").decode("ascii"),
+            "__RETURN_SHA256__": sha256_bytes(known_good or b""),
+        },
+    )
 
 
 def retarget_openwrt_initramfs_for_slots(
@@ -1380,7 +1409,7 @@ def build_magisk_init_boot_pure_python(
     if not re.fullmatch(r"[A-Za-z0-9_,.-]{1,64}", str(usb_mode or "")):
         raise ValueError(f"Unsafe or invalid usb_mode for boot script injection: {usb_mode!r}")
     effective_token = (
-        (rollback_token if rollback_token is not None else secrets.token_hex(16))
+        (rollback_token or secrets.token_hex(16))
         if enable_return_b_timer
         else ""
     )
@@ -1412,7 +1441,7 @@ def build_magisk_init_boot_pure_python(
                 strip_names.add(nm)
     for k in list(dedup):
         if (
-            k in strip_names
+            (k in strip_names and k != "init")
             or k == ".backup"
             or k.startswith(".backup/")
             or k == "overlay.d"
@@ -1439,14 +1468,7 @@ def build_magisk_init_boot_pure_python(
         scripts_dir / "overlay-onboot.sh.tpl",
         {"__USB_MODE__": usb_mode, "__ANDROID_SLOT_SUFFIX__": android_slot_suffix},
     )
-    return_b_bytes = _render_template(
-        scripts_dir / "overlay-return-b.sh.tpl",
-        {
-            "__ENABLE_RETURN_B_TIMER__": "1" if enable_return_b_timer else "0",
-            "__ROLLBACK_TOKEN__": effective_token,
-            "__ANDROID_SLOT_SUFFIX__": android_slot_suffix,
-        },
-    )
+    return_b_bytes = _render_return_script(android_slot, effective_token, known_good_b_bcab)
 
     new_items = [
         {"name": "overlay.d", "mode": 0o040750, "data": b""},
@@ -1531,6 +1553,24 @@ def _op(
     return item
 
 
+def _refuse_short_rootfs(path: Path) -> None:
+    """An ext4 image states its own size. A copy that broke off still starts with a perfectly good header."""
+    with path.open("rb") as fh:
+        head = fh.read(0x800)
+    if len(head) < 0x800 or head[0x438:0x43A] != b"\x53\xef":
+        raise ValueError("OpenWrt 根文件系统镜像缺少有效的 ext4 超级块，请重新下载。")
+    low, log_size, high = (struct.unpack_from("<I", head, off)[0] for off in (0x404, 0x418, 0x550))
+    has_high = struct.unpack_from("<I", head, 0x460)[0] & 0x80
+    want = ((high << 32 if has_high else 0) | low) * (1024 << min(log_size, 6))
+    if not want or log_size > 6:
+        raise ValueError("Invalid ext4 block count or block size")
+    if path.stat().st_size < want:
+        raise ValueError(
+            f"OpenWrt 根文件系统镜像不完整（{path.stat().st_size} 字节，应为 {want} 字节），请删除它后重新下载 / "
+            f"Truncated root filesystem image: {path.name}; delete it and run `kit.py fetch-assets` again."
+        )
+
+
 def verify_magisk_runtime(plan: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
     """Check the exact runtime staged by the approved plan before any device writes."""
     runtime = plan.get("magisk_runtime") or {}
@@ -1597,21 +1637,8 @@ def build_profile(
         raise ValueError(f"Invalid android_slot {android_slot!r}; expected 'auto', 'a', or 'b'")
     effective_openwrt_slot = opposite_slot(effective_android_slot)
 
-    # Never target an Android slot whose super (liblp) system/vendor logical partitions are empty (0 extents):
-    # it cannot mount system/vendor and boot-loops forever (endless USB re-enumeration).
     super_slots = hw.get("super_slots") or {}
-    if super_slots.get("lp_parsed") and not (super_slots.get("slots") or {}).get(effective_android_slot, {}).get("bootable"):
-        s = effective_android_slot
-        slot_meta = (super_slots.get("slots") or {}).get(s) or {}
-        bootable_slots = list(super_slots.get("bootable_slots") or [])
-        raise ValueError(
-            f"Refusing build: super dynamic partition (liblp) has an empty target Android slot _{s}: "
-            f"system_{s}={int(slot_meta.get('system_bytes') or 0)} B, vendor_{s}={int(slot_meta.get('vendor_bytes') or 0)} B "
-            f"(super_bootable_slots={bootable_slots}). Flashing would make Android fail to mount system/vendor at boot "
-            f"and reboot endlessly (USB bouncing). "
-            f"拒绝构建：super 动态分区在目标安卓 _{s} 槽缺失 system_{s} / vendor_{s}（0 字节，"
-            f"可用的 super 槽位：{bootable_slots or '无'}），继续刷机必然导致安卓开机挂载失败并无限重启（疯狂跳 USB）。"
-        )
+    require_bootable_super(super_slots, effective_android_slot)
 
     stage3 = out_dir / "stage3"
     stage3.mkdir(parents=True, exist_ok=True)
@@ -1654,36 +1681,9 @@ def build_profile(
 
     misc_live = (backup_dir / "misc").read_bytes()[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
     misc_live_info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + misc_live)
-    canonical_and_bcab = build_slot_bcab_block(effective_android_slot, trial=False)
-    and_slot_bootable = bool(
-        misc_live_info["slots"][effective_android_slot]["successful"]
-        or misc_live_info["slots"][effective_android_slot]["tries_remaining"]
-    )
+    require_android_fallback(misc_live_info, effective_android_slot)
     rollback_bcab = derive_expected_rollback_bcab(misc_live, effective_android_slot)
-    trial_base = (
-        misc_live
-        if (misc_live_info.get("suffix") in (f"_{effective_android_slot}", f"_{effective_openwrt_slot}") and and_slot_bootable)
-        else canonical_and_bcab
-    )
-
-    def _assert_pack_dir_safe(pack_dir: Path) -> None:
-        if is_link_or_reparse(pack_dir):
-            raise ValueError(f"Refusing symlink/reparse tool pack directory: {pack_dir}")
-        vman_p = pack_dir / ".verified.manifest.json"
-        if is_link_or_reparse(vman_p):
-            raise ValueError(f"Refusing symlink/reparse verified manifest: {vman_p}")
-        if vman_p.is_file():
-            vman = json.loads(vman_p.read_text(encoding="utf-8"))
-            files_map = vman.get("files") if isinstance(vman, dict) else None
-            if not isinstance(files_map, dict) or not files_map:
-                raise ValueError(f"Invalid verified pack manifest: {vman_p}")
-            for rel_name, fmeta in files_map.items():
-                fp = pack_dir / str(rel_name)
-                if not fp.is_file() or is_link_or_reparse(fp):
-                    raise FileNotFoundError(f"Missing verified pack asset: {fp}")
-                exp_sha = str((fmeta or {}).get("sha256") or "").lower()
-                if not exp_sha or sha256_file(fp) != exp_sha:
-                    raise ValueError(f"Verified pack asset SHA-256 mismatch: {fp}")
+    trial_base = misc_live
 
     rollback_path: Path | None = None
     initramfs_retargeted = False
@@ -1692,13 +1692,11 @@ def build_profile(
     l_agdsp_zeroed_for_openwrt = False
     if profile["openwrt"]:
         owrt_pack = tools_dir / "openwrt-base"
-        _assert_pack_dir_safe(owrt_pack)
         k_path = owrt_pack / "Image-6.12.94-u30pro-p1.wrapped"
         ram_path = owrt_pack / "initramfs-f50pro-generic.cpio.lz4"
         rootfs_path = owrt_pack / "openwrt-f50pro-25.12.6-base-rootfs.ext4"
-        for req in (k_path, ram_path, rootfs_path):
-            if is_link_or_reparse(req) or not req.is_file():
-                raise FileNotFoundError(f"Missing or unsafe OpenWrt base asset: {req}. Run fetch_assets.py first.")
+        verify_tool_pack(owrt_pack, [p.name for p in (k_path, ram_path, rootfs_path)], whole=True)
+        _refuse_short_rootfs(rootfs_path)
 
         for src_p, dst_p in bsp_sync_pairs(effective_android_slot, effective_openwrt_slot):
             sf = backup_dir / src_p
@@ -1709,6 +1707,11 @@ def build_profile(
             if sf.stat().st_size == 0 or sf.stat().st_size > dst_cap:
                 raise ValueError(
                     f"Source {src_p} ({sf.stat().st_size} B) exceeds target {dst_p} capacity ({dst_cap} B)"
+                )
+            if src_p.startswith(("uboot_", "sml_")) and file_is_all_zero(sf):  # an empty logo partition is normal
+                raise ValueError(
+                    f"拒绝构建：备份里正在使用的 {src_p} 全是零，用它写 {dst_p} 会让设备无法开机，请重新备份 / "
+                    f"Refusing to copy an all-zero {src_p}: a slot without it cannot boot"
                 )
             ops.append(_op(dst_p, sf, backup_dir=backup_dir))
 
@@ -1785,10 +1788,8 @@ def build_profile(
 
     if profile["android_root"]:
         apk_pack = tools_dir / "android-pkgs"
-        _assert_pack_dir_safe(apk_pack)
         apk_path = apk_pack / "Magisk-canary-28103.apk"
-        if is_link_or_reparse(apk_path) or not apk_path.is_file():
-            raise FileNotFoundError(f"Missing or unsafe {apk_path}; run fetch_assets.py first.")
+        verify_tool_pack(apk_pack, [apk_path.name], whole=True)
         if adb_pubkey_path is None:
             adb_pubkey_path = Path.home() / ".android" / "adbkey.pub"
         key_line, key_sha = validate_adb_pubkey(adb_pubkey_path)
@@ -1976,6 +1977,7 @@ def build_profile(
         "android_a_stage": android_stage,
         "magisk_runtime": magisk_runtime,
     }
+    keep_unfinished_partitions(out_dir / "flash-run")  # with a damaged record, only the old plan says what was being written
     write_json(out_dir / "flash_plan.json", plan)
     return plan
 

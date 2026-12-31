@@ -11,6 +11,7 @@ c.foreach("wireless", "wifi-iface", (s) => {
     if (s.device == "radio0" && s.mode == "sta" && s.disabled != "1")
         net = s.network || "wwan";
 });
+if (type(net) == "array") net = net[0] || "wwan";
 print(net);
 ' 2>/dev/null)"
 

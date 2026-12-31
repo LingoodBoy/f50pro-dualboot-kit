@@ -4,8 +4,7 @@
 		"read": {
 			"ubus": {
 				"f50pro-updater": [
-					"status",
-					"check"
+					"status"
 				]
 			}
 		},
@@ -16,6 +15,7 @@
 			},
 			"ubus": {
 				"f50pro-updater": [
+					"check",
 					"set_config",
 					"apply",
 					"apply_upload",

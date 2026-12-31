@@ -10,7 +10,7 @@ from pathlib import Path
 from common import MANIFEST_PATH, REPO_ROOT, sha256_file
 
 FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("private_key_header", re.compile(r"BEGIN (?:RSA|EC|DSA|OPENSSH|PGP|PRIVATE) KEY")),
+    ("private_key_header", re.compile(r"BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY|untrusted comment: (?:private|secret) key")),
     ("raw_ed25519_private_hex", re.compile(r'"private_hex"\s*:\s*"[0-9a-fA-F]{64}"')),
     (
         "github_or_cloud_token",
@@ -30,7 +30,7 @@ FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "proxy_subscription_uri",
-        re.compile(r"\b(?:vmess|vless|trojan|ssr|hysteria2?|tuic)://[^\s\"'<>`]+", re.I),
+        re.compile(r"\b(?:vmess|vless|trojan|ss|ssr|hysteria2?|tuic)://[^\s\"'<>`]+", re.I),
     ),
     (
         "local_windows_user_path",
@@ -53,6 +53,8 @@ FORBIDDEN_TRACKED_FILENAMES: frozenset[str] = frozenset(
         "persist",
         "partition_list.xml",
         "openwrt-credentials.json",
+        "openwrt-credentials.pending.json",
+        "openwrt-host-key.json",
         "android-ttyd-credentials.json",
         "adbkey",
         "adbkey.pub",

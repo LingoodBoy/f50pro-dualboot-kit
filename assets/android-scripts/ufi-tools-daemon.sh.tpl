@@ -7,19 +7,25 @@ echo "=== UFI-TOOLS daemon start $(date) ==="
 rm -f /cache/.f50pro-switch-linux
 
 # Optional 45s USB isolation guard when configured for USB-only ADB (charging,adb)
-if [ "$(getprop persist.sys.usb.config)" = "charging,adb" ]; then
+usb_isolated() {
+  [ ! -d /dev/.f50pro-usb-net-switch ] &&
+  [ "$(getprop persist.sys.usb.config)" = "charging,adb" ] &&
+    [ "$(cat /data/adb/f50pro-usb-net.conf 2>/dev/null)" != "on" ]
+}
+if usb_isolated; then
   (
     u=0
-    while [ "$u" -lt 45 ]; do
+    while [ "$u" -lt 45 ] && usb_isolated; do
       st="$(getprop sys.usb.state)"
       cfg="$(getprop sys.usb.config)"
       if [ "$st" != "charging,adb" ] || [ "$cfg" != "charging,adb" ]; then
         echo "[$(date +%T)] guard restore charging,adb (was state=$st config=$cfg)" >>/cache/ufi-tools-usb-guard.log 2>&1
         setprop persist.adb.tcp.port -1
         setprop service.adb.tcp.port -1
-        setprop persist.sys.usb.config charging,adb
+        usb_isolated || break
         setprop sys.usb.config none
         sleep 1
+        usb_isolated || break
         setprop sys.usb.config charging,adb
         start adbd
       fi
@@ -49,21 +55,33 @@ cmd app_hibernation set-state com.minikano.f50_sms false >/dev/null 2>&1 || true
 appops set com.minikano.f50_sms AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore >/dev/null 2>&1 || true
 settings put global settings_enable_monitor_phantom_procs false >/dev/null 2>&1 || true
 
+# drop_from <iptables|ip6tables> <interface> <port>. netd holds the lock now and then while the network comes up: wait for it.
+drop_from() {
+  for w in "-w 5" ""; do
+    "$1" $w -C INPUT -i "$2" -p tcp --dport "$3" -j DROP >/dev/null 2>&1 && return 0
+    "$1" $w -I INPUT 1 -i "$2" -p tcp --dport "$3" -j DROP >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+
 FW_OK=1
-for port in 2333 1146 5201 5555; do
-  if ! iptables -C INPUT -i sipa+ -p tcp --dport "$port" -j DROP >/dev/null 2>&1; then
-    iptables -I INPUT 1 -i sipa+ -p tcp --dport "$port" -j DROP >/dev/null 2>&1 || FW_OK=0
-  fi
-  if command -v ip6tables >/dev/null 2>&1; then
-    if ! ip6tables -C INPUT -i sipa+ -p tcp --dport "$port" -j DROP >/dev/null 2>&1; then
-      ip6tables -I INPUT 1 -i sipa+ -p tcp --dport "$port" -j DROP >/dev/null 2>&1 || FW_OK=0
+# v4-sipa*: the IPv4 side of an IPv6-only mobile network (464XLAT).
+for iface in sipa+ v4-sipa+; do
+  for port in 2333 1146 5201 5555; do
+    drop_from iptables "$iface" "$port" || FW_OK=0
+    if command -v ip6tables >/dev/null 2>&1; then
+      drop_from ip6tables "$iface" "$port" || FW_OK=0
+    elif [ -f /proc/net/if_inet6 ]; then
+      FW_OK=0
     fi
-  elif [ -f /proc/net/if_inet6 ]; then
-    FW_OK=0
-  fi
+  done
 done
 
 k=0
+if [ "$FW_OK" != "1" ]; then
+  echo "ERROR: cellular firewall DROP rule setup failed; refusing to start UFI-TOOLS or ttyd"
+  exit 1
+fi
 while [ "$k" -lt 12 ]; do
   if ss -tln 2>/dev/null | grep -q ":2333 " && [ -x "$FILES_DIR/socat" ] && [ -x "$FILES_DIR/ttyd" ]; then
     break
@@ -82,7 +100,11 @@ UFI_OWNER="$(stat -c '%u:%g' "$FILES_DIR" 2>/dev/null || true)"
 if [ -x "$FILES_DIR/socat" ] && ! pgrep -f "$SOCK" >/dev/null 2>&1; then
   rm -f "$SOCK"
   setsid "$FILES_DIR/socat" -d UNIX-LISTEN:"$SOCK",fork,reuseaddr,unlink-early,mode=0600 EXEC:/system/bin/sh </dev/null >>/cache/ufi-tools-socat.log 2>&1 &
-  sleep 1
+  s=0
+  while [ ! -S "$SOCK" ] && [ "$s" -lt 10 ]; do
+    sleep 1
+    s=$((s + 1))
+  done
 fi
 if [ -S "$SOCK" ]; then
   if [ -z "$UFI_OWNER" ] || ! chown "$UFI_OWNER" "$SOCK" 2>/dev/null || ! chmod 0600 "$SOCK" 2>/dev/null; then
@@ -143,9 +165,7 @@ if [ -s /data/adb/ufi-ttyd.sha256 ] && head -n 1 /data/adb/ufi-ttyd.sha256 | tr 
 elif grep -Eq '<string name="login_token">[0-9a-fA-F]{64}</string>' /data/data/com.minikano.f50_sms/shared_prefs/kano_ZTE_store.xml 2>/dev/null; then
   HAS_TTYD_HASH=1
 fi
-if [ "$FW_OK" != "1" ]; then
-  echo "ERROR: cellular firewall DROP rule setup failed; refusing to start ttyd on port 1146"
-elif [ -z "$TTYD_BIND_IFACE" ]; then
+if [ -z "$TTYD_BIND_IFACE" ]; then
   echo "ERROR: no safe non-cellular bind interface available; refusing to start unbound ttyd on port 1146"
 elif [ ! -x "$LOGIN_SCRIPT" ]; then
   echo "ERROR: hardened login script $LOGIN_SCRIPT missing; refusing to invoke APK login.sh with hardcoded fallback password"
@@ -164,13 +184,15 @@ elif [ -x "$FILES_DIR/ttyd" ] && [ "$TTYD_RUNNING" != "1" ]; then
 fi
 
 sleep 5
-if [ "$(getprop persist.sys.usb.config)" = "charging,adb" ] && [ "$(getprop sys.usb.state)" != "charging,adb" ]; then
+if usb_isolated && [ "$(getprop sys.usb.state)" != "charging,adb" ]; then
   setprop persist.adb.tcp.port -1
   setprop service.adb.tcp.port -1
   setprop sys.usb.config none
   sleep 1
-  setprop sys.usb.config charging,adb
-  start adbd
+  if usb_isolated; then
+    setprop sys.usb.config charging,adb
+    start adbd
+  fi
 fi
 
 echo "--- status $(date) ---"

@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zlib
@@ -449,8 +450,17 @@ def _normalize_mirror_prefix(mirror: str) -> str:
     m = (mirror or "").strip()
     if not m:
         return ""
-    if not m.startswith("https://") or any(c.isspace() or ord(c) < 32 for c in m):
-        raise ValueError(f"镜像地址无效（必须为 https:// 开头且不含空白字符）: {m!r}")
+    if any(c.isspace() or ord(c) < 32 for c in m):
+        raise ValueError("镜像地址无效：不能包含空白或控制字符")
+    try:
+        parts = urllib.parse.urlsplit(m)
+        _ = parts.port
+    except ValueError:
+        raise ValueError("镜像地址无效：URL 或端口格式不合法") from None
+    if parts.scheme != "https" or not m.startswith("https://") or not parts.hostname:
+        raise ValueError("镜像地址必须以 https:// 开头且包含有效主机名")
+    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        raise ValueError("镜像地址不能包含凭据、查询参数或片段")
     return m.rstrip("/") + "/"
 
 
@@ -1158,13 +1168,23 @@ def _default_mode_for_rel(rel_path: str, declared: str | None = None) -> int:
     return 0o644
 
 
+def _require_free_space(where: Path, need: int) -> None:
+    """Refuse before the first write instead of running out of space half way through."""
+    if not hasattr(os, "statvfs"):
+        return
+    st = os.statvfs(where)
+    free = st.f_bavail * st.f_frsize
+    if free < need + (1 << 20):
+        raise RuntimeError(f"系统分区空间不足：需要约 {(need >> 20) + 2} MB，剩余 {free >> 20} MB。请先卸载不用的插件或删除旧文件再更新。")
+
+
 def _reload_services_if_live(services: list[str], *, synchronous_rpcd: bool = False) -> None:
     if not _is_live_system():
         return
     sh_bin = shutil.which("sh")
     if not sh_bin:
         raise RuntimeError("Missing /bin/sh for live service reload")
-    cmds: list[str] = []
+    cmds: list[str] = ["rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache"]
     clean_svcs: list[str] = []
     for svc in services:
         if svc in ALLOWED_RELOAD_SERVICES and svc not in clean_svcs:
@@ -1384,10 +1404,11 @@ def _restore_backup_tar(
     pack = str(meta.get("pack") or "core").strip()
     overwritten_set = {rel for rel, _, _ in staged_restore}
 
-    for rel, blob, mode in staged_restore:
-        _safe_atomic_write_nofollow(rel, blob, mode=mode)
+    # Delete first: a rollback after a full disk needs the room the new files took.
     for rel in staged_unlink:
         _safe_unlink_nofollow(rel)
+    for rel, blob, mode in staged_restore:
+        _safe_atomic_write_nofollow(rel, blob, mode=mode)
 
     prev_state = meta.get("previous_version_state")
     prev_ver = str(meta.get("previous_version") or "").strip()
@@ -1678,6 +1699,8 @@ def apply_patch_archive(
         if len(gz_bak) > MAX_PATCH_BYTES:
             raise ValueError("Pre-apply full-pack backup exceeds maximum size limit")
         bdir = _ensure_dir_nofollow("etc/f50pro-updater/backups", mode=0o755)
+        # Every file is written next to the old one before it replaces it; the same again covers a rollback.
+        _require_free_space(bdir, len(gz_bak) + 2 * sum(len(raw) for _, _, raw, _ in staged_meta) + len(tar_bytes))
         _safe_atomic_write_nofollow(f"etc/f50pro-updater/backups/{backup_name}", gz_bak, mode=0o600)
         _prune_backups(bdir, keep=5, protect_names={backup_name})
 
@@ -1812,6 +1835,10 @@ def rollback_backup(backup_name: str = "") -> dict[str, Any]:
             if _is_allowed_relpath(tracked_rel, pack=pack):
                 snap_paths.add(tracked_rel)
     pre_existing, pre_absent = _collect_live_pack_snapshot(sorted(snap_paths))
+    # A failed service check must leave room to put back the running version too.
+    restore_bytes = sum(len(blob) for _, blob, _ in staged_restore)
+    recovery_bytes = sum(len(blob) for _, blob, _ in pre_existing)
+    _require_free_space(bdir, restore_bytes + recovery_bytes)
 
     try:
         meta = _restore_backup_tar(
@@ -2522,17 +2549,21 @@ def _cmd_status() -> dict[str, Any]:
 def _run_daemon() -> int:
     _ensure_private_runtime_dir()
     time.sleep(45)
-    last_check = 0.0
+    last_attempt = None
+    retry_delay = 0
     while True:
         cfg = load_config()
         if cfg["auto_check"]:
-            now = time.monotonic()
-            if last_check == 0.0 or (now - last_check) >= cfg["check_interval_hours"] * 3600.0:
-                last_check = now
+            interval = cfg["check_interval_hours"] * 3600
+            if last_attempt is None or time.monotonic() - last_attempt >= (retry_delay or interval):
                 try:
                     check_for_updates()
                 except Exception:
-                    pass
+                    # Back off during sustained outages, but never wait longer than the normal interval.
+                    retry_delay = min(3600, retry_delay * 2 or 300)
+                else:
+                    retry_delay = 0
+                last_attempt = time.monotonic()
         time.sleep(300)
 
 

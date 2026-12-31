@@ -13,6 +13,10 @@ import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from common import FORBIDDEN_PARTITIONS  # noqa: E402
 
 # Explicitly include every stdlib & third-party module needed when running kit.py via --run-kit.
 HIDDEN_IMPORTS: tuple[str, ...] = (
@@ -78,25 +82,23 @@ HIDDEN_IMPORTS: tuple[str, ...] = (
 )
 
 SANITIZE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("private_key_header", re.compile(r"BEGIN (?:RSA|EC|DSA|OPENSSH|PGP|PRIVATE) KEY")),
+    ("private_key_header", re.compile(r"BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY|untrusted comment: (?:private|secret) key")),
     ("raw_ed25519_private_hex", re.compile(r'"private_hex"\s*:\s*"[0-9a-fA-F]{64}"')),
     ("github_or_cloud_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{10,}\b|\b(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{20,})\b")),
     ("ssh_public_key_material", re.compile(r"\b(?:ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp256)\s+[A-Za-z0-9+/=]{32,}")),
     ("raw_imei_15_digits", re.compile(r"(?<![0-9a-fA-F])86\d{13}(?![0-9a-fA-F])")),
     ("raw_iccid_or_imsi", re.compile(r"(?<![0-9a-fA-F])(?:8986\d{14,16}|460\d{12})(?![0-9a-fA-F])")),
-    ("proxy_subscription_uri", re.compile(r"\b(?:vmess|vless|trojan|ssr|hysteria2?|tuic)://[^\s\"'<>`]+", re.I)),
+    ("proxy_subscription_uri", re.compile(r"\b(?:vmess|vless|trojan|ss|ssr|hysteria2?|tuic)://[^\s\"'<>`]+", re.I)),
     ("local_windows_user_path", re.compile(r"[A-Za-z]:[/\\]+Users[/\\]+(?!(?:Public|Default|runneradmin)\b|<)[A-Za-z0-9._-]+", re.I)),
     ("local_unix_user_path", re.compile(r"(?:/Users|/home)/(?!(?:runner|ubuntu|user|admin)\b|<)[a-z_][a-z0-9._-]*(?=/|$)")),
 )
 
-FORBIDDEN_BUNDLE_FILENAMES: frozenset[str] = frozenset(
+FORBIDDEN_BUNDLE_FILENAMES: frozenset[str] = FORBIDDEN_PARTITIONS | frozenset(
     {
-        "prodnv",
-        "calinv",
-        "miscdata",
-        "persist",
         "partition_list.xml",
         "openwrt-credentials.json",
+        "openwrt-credentials.pending.json",
+        "openwrt-host-key.json",
         "android-ttyd-credentials.json",
         "adbkey",
         "adbkey.pub",
@@ -115,6 +117,7 @@ QUICKSTART_TXT = """============================================================
    不要直接在压缩软件里双击运行，避免中文或编码问题影响底层驱动/刷机工具。
 2. 双击 F50Pro-Flasher.exe 启动（系统弹出 UAC 管理员确认框时请点「是」）。
 3. 仅支持中兴 F50 Pro（型号 MU3356；已实机验证插卡版 B28 [board_id=6] 与双 eSIM 版 B15 [board_id=1]）。
+   先核对机身标签。MU3353 / MU5353 焕新版严禁连接下载工具，尝试备份也可能变砖。
    B16 等同代 MU3356 固件目前仅完成备份与干跑兼容支持，实机写入前请先完成只读全量备份与干跑清单核验；严禁用于普通 F50 (MU300)、U30 Air 或 U30 Pro。
 
 【稳妥 3 步】
@@ -212,7 +215,7 @@ def _list_tracked_bundle_files(
 def _scan_bytes_sanitization(rel_label: str, raw: bytes) -> list[str]:
     violations: list[str] = []
     fname = Path(rel_label).name.lower()
-    if fname in FORBIDDEN_BUNDLE_FILENAMES or fname.endswith((".pem", ".key")):
+    if fname in FORBIDDEN_BUNDLE_FILENAMES or fname.endswith((".pem", ".key", ".sec")):
         violations.append(f"{rel_label}: forbidden raw backup or secret filename")
     try:
         txt = raw.decode("utf-8")
@@ -261,6 +264,7 @@ def _audit_finished_zip(output_zip: Path) -> dict[str, object]:
             "F50Pro-Flasher/_internal/gui/patch_manager.py",
             "F50Pro-Flasher/_internal/scripts/kit.py",
             "F50Pro-Flasher/_internal/scripts/build_images.py",
+            "F50Pro-Flasher/_internal/scripts/repartition_tools.py",
             "F50Pro-Flasher/_internal/assets/release-manifest.json",
             "F50Pro-Flasher/_internal/docs/beginner-guide.md",
         )

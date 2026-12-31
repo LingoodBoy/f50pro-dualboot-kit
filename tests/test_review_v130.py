@@ -10,24 +10,32 @@ import provision_openwrt as po
 from provision_openwrt import _apply_usb_net_mode_transition, resolve_host_usb_net_plan
 
 USB_GET_TPL = '{{"ok":1,"net_current":"{cur}","net_mode":"rndis","net_scope":"once","net_next":"{nxt}","net_policy_error":{err}}}'
+USB_BOOT_IDS = ("11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222")
 
 
-def _once_switch(tmp_path: Path, *, live_after_set: str, saved_next: str, policy_error: int = 0, post_mode: str = "rndis"):
+def _once_switch(
+    tmp_path: Path, *, live_after_set: str, saved_next: str, policy_error: int = 0, post_mode: str = "rndis",
+    boot_ids: tuple[str, str] = USB_BOOT_IDS, calls: list[tuple[str, str]] | None = None, scope: str = "once",
+):
     """Run a once-only ncm -> rndis switch against a firmware that applies modes at the next boot."""
     plan = resolve_host_usb_net_plan(host_platform="win64", current_mode="ncm", requested_mode="rndis", persist_mode=False)
     ssh_pre, ssh_post = MagicMock(name="pre"), MagicMock(name="post")
-    calls: list[tuple[str, str]] = []
+    if calls is None:
+        calls = []
 
     def fake(client, cmd, *, check=True, timeout=60.0):
         who = "post" if client is ssh_post else "pre"
         calls.append((who, cmd))
+        if cmd.startswith("cat /proc/sys/kernel/random/boot_id"):
+            return 0, boot_ids[1 if who == "post" else 0], ""
         if "device-usb set-net" in cmd:
             return 0, "", ""
         if "usb_get=" in cmd:
             cur = post_mode if who == "post" else live_after_set
             return 0, f"board_id=6\nusb_get={USB_GET_TPL.format(cur=cur, nxt=saved_next, err=policy_error)}\nhost_hash=h1\n", ""
         if "device-usb get" in cmd:
-            return 0, USB_GET_TPL.format(cur=live_after_set, nxt=saved_next, err=policy_error) + "\n", ""
+            data = USB_GET_TPL.format(cur=live_after_set, nxt=saved_next, err=policy_error)
+            return 0, data.replace('"once"', f'"{scope}"') + "\n", ""
         return 0, "", ""
 
     with (
@@ -53,19 +61,34 @@ def test_once_only_usb_mode_is_applied_by_a_reboot(tmp_path: Path) -> None:
     """Review item 03: set-net only saves the mode for the next boot, so the once-only switch needs a reboot."""
     intent, calls = _once_switch(tmp_path, live_after_set="ncm", saved_next="rndis")
     assert intent["scope"] == "once" and intent["applied_on_reboot"] is True
+    assert intent["device_rebooted"] is True
     assert intent["reconnected"] is True and intent["post_usb_mode"] == "rndis"
     assert any(w == "pre" and "reboot" in c and "setsid" in c for w, c in calls)
     assert not any("uci set u30pro.usb.mode" in c for _w, c in calls), "a once-only mode is never persisted"
 
 
+@pytest.mark.parametrize("old_id", ["", "malformed"])
+def test_usb_mode_switch_never_requests_a_reboot_without_a_boot_id(tmp_path: Path, old_id: str) -> None:
+    calls = []
+    with pytest.raises(RuntimeError, match="boot_id"):
+        _once_switch(tmp_path, live_after_set="ncm", saved_next="rndis", boot_ids=(old_id, USB_BOOT_IDS[1]), calls=calls)
+    assert not any("reboot" in cmd for _, cmd in calls)
+
+
+def test_usb_mode_switch_rejects_a_reconnect_to_the_same_boot(tmp_path: Path) -> None:
+    with pytest.raises(po.UsbNetModeSwitchTimeoutError):
+        _once_switch(tmp_path, live_after_set="ncm", saved_next="rndis", boot_ids=(USB_BOOT_IDS[0],) * 2)
+
+
 def test_once_only_usb_mode_never_reboots_when_it_was_not_saved(tmp_path: Path) -> None:
-    for kwargs in ({"saved_next": "ncm"}, {"saved_next": "rndis", "policy_error": 1}):
+    for kwargs in ({"saved_next": "ncm"}, {"saved_next": "rndis", "policy_error": 1},
+                   {"saved_next": "rndis", "scope": "permanent"}):
         with pytest.raises(RuntimeError, match="was not saved for the next boot"):
             _once_switch(tmp_path, live_after_set="ncm", **kwargs)
 
 
 def test_once_only_usb_mode_that_switched_at_once_needs_no_reboot(tmp_path: Path) -> None:
-    intent, calls = _once_switch(tmp_path, live_after_set="rndis", saved_next="rndis")
+    intent, calls = _once_switch(tmp_path, live_after_set="rndis", saved_next="rndis", boot_ids=("", ""))
     assert "applied_on_reboot" not in intent and intent["post_usb_mode"] == "rndis"
     assert not any("reboot" in c for _w, c in calls)
 

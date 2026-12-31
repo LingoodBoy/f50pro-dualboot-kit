@@ -63,12 +63,24 @@ detect_plat() {
   esac
 }
 
+check_python_version() {
+  local py="$1"
+  local label="$2"
+  local ver=""
+  if ! ver="$("$py" -c 'import sys; print(".".join(map(str, sys.version_info[:3]))); raise SystemExit(0 if sys.version_info >= (3, 11, 4) else 1)' 2>/dev/null)"; then
+    echo "ERROR: ${label} must be Python >= 3.11.4 (found ${ver:-unknown} at ${py})." >&2
+    return 1
+  fi
+}
+
 DETECTED="$(detect_plat)"
+REQUIREMENTS_FILE="$ROOT/requirements-host.txt"
 PY_BIN="$(command -v python3 || command -v python || true)"
 if [[ -z "$PY_BIN" ]]; then
-  echo "ERROR: python3 is required (Python 3.10+)." >&2
+  echo "ERROR: python3 is required (Python >= 3.11.4)." >&2
   exit 1
 fi
+check_python_version "$PY_BIN" "system python3"
 
 if [[ "$LIST_PACKS" -eq 1 ]]; then
   exec "$PY_BIN" "$ROOT/scripts/fetch_assets.py" --list-packs
@@ -86,9 +98,13 @@ else
     fi
   fi
   VENV_PY="$VENV_DIR/bin/python"
+  if ! check_python_version "$VENV_PY" "existing .venv Python"; then
+    echo "Remove $VENV_DIR and re-run scripts/bootstrap.sh with Python >= 3.11.4." >&2
+    exit 1
+  fi
   if ! "$VENV_PY" -c "import paramiko, serial, pytest" >/dev/null 2>&1; then
     "$VENV_PY" -m pip install --upgrade pip >/dev/null 2>&1 || true
-    if ! "$VENV_PY" -m pip install paramiko pyserial pytest; then
+    if ! "$VENV_PY" -m pip install -r "$REQUIREMENTS_FILE"; then
       if [[ "$DETECTED" == "android-arm64" ]]; then
         echo "" >&2
         echo "Termux pip install hint: install prebuilt crypto packages first:" >&2
@@ -117,7 +133,7 @@ fi
 
 ADB_KEY_DIR="$HOME/.android"
 ADB_PUB="$ADB_KEY_DIR/adbkey.pub"
-if [[ ! -f "$ADB_PUB" ]]; then
+if [[ ! -s "$ADB_PUB" ]]; then
   ADB_BIN=""
   PLAT_ADB=""
   case "$DETECTED" in
@@ -138,7 +154,10 @@ if [[ ! -f "$ADB_PUB" ]]; then
   if [[ -n "$ADB_BIN" ]]; then
     mkdir -p "$ADB_KEY_DIR"
     if [[ -f "$ADB_KEY_DIR/adbkey" ]]; then
-      "$ADB_BIN" pubkey "$ADB_KEY_DIR/adbkey" > "$ADB_PUB"
+      # Never leave an empty/partial public key when derivation fails.
+      pubkey="$("$ADB_BIN" pubkey "$ADB_KEY_DIR/adbkey")"
+      [[ -n "$pubkey" ]] || { echo "Failed to derive adbkey.pub" >&2; exit 1; }
+      printf '%s\n' "$pubkey" > "$ADB_PUB"
     else
       "$ADB_BIN" keygen "$ADB_KEY_DIR/adbkey"
     fi
@@ -157,7 +176,8 @@ case "$DETECTED" in
     ;;
   macos)
     echo "macOS tip: macOS raw USB BootROM/AutoD claiming requires root (sudo). Example:"
-    echo "  sudo .venv/bin/python scripts/kit.py backup --output-dir build/device-session/backup --authorize-device-reboot"
+    echo "  sudo .venv/bin/python scripts/kit.py backup --output-dir build/device-session/backup --authorize-device-reboot --confirm-mu3356"
+    echo "  Read the label on the device first: only MU3356 may go on (MU3353 / MU5353 brick in download mode)."
     ;;
   android-arm64)
     echo "Android Termux note:"

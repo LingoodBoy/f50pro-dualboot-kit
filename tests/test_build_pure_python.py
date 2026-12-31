@@ -13,6 +13,7 @@ from common import (
     AVB_FOOTER_MAGIC,
     PROFILES,
     TRUSTOS_PATCH_OPCODE,
+    build_slot_bcab_block,
     build_trial_bcab,
     decompress_lz4_legacy,
     parse_avb_footer,
@@ -63,11 +64,10 @@ def test_arm64_dis_avb_ast_locator() -> None:
 
 def test_bcab_crc_roundtrip() -> None:
     """Validate Android misc+2048 bootloader_control encoding & CRC32 check."""
-    stock = bytearray(32)
-    stock[:2] = b"_a"
-    stock[4:8] = b"BCAB"
-    stock[8] = 1
-    trial_b = build_trial_bcab(bytes(stock), "b", tries=3)
+    stock = build_slot_bcab_block("a")
+    with pytest.raises(ValueError, match="CRC"):
+        build_trial_bcab(stock[:28] + bytes(4), "b", tries=3)
+    trial_b = build_trial_bcab(stock, "b", tries=3)
     parsed = parse_boot_control(b"\x00" * 2048 + trial_b)
     assert parsed["suffix"] == "_b"
     assert parsed["slots"]["b"]["tries_remaining"] == 3

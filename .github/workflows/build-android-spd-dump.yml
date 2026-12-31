@@ -8,6 +8,9 @@ on:
     paths:
       - '.github/workflows/build-android-spd-dump.yml'
 
+permissions:
+  contents: read
+
 jobs:
   build-android-arm64:
     runs-on: ubuntu-latest
@@ -37,6 +40,7 @@ jobs:
       - name: Build static libusb for aarch64-linux-android28
         run: |
           curl -fL --retry 3 -o libusb.tar.gz "https://github.com/libusb/libusb/archive/refs/tags/v1.0.30.tar.gz"
+          echo "2ae28adb0bb9558c86135c4e1c11b320b0805461e207a64a6e520a114094bf07  libusb.tar.gz" | sha256sum -c -
           tar -xzf libusb.tar.gz
           cd libusb-1.0.30
           NOCONFIGURE=1 ./autogen.sh
@@ -51,6 +55,7 @@ jobs:
       - name: Build static libxml2 for aarch64-linux-android28
         run: |
           curl -fL --retry 3 -o libxml2.tar.gz "https://github.com/GNOME/libxml2/archive/refs/tags/v2.13.8.tar.gz"
+          echo "f33a6353a80ccdb483abc3f895d4283f799b8ee9fae778da7a97b73604929138  libxml2.tar.gz" | sha256sum -c -
           tar -xzf libxml2.tar.gz
           cd libxml2-2.13.8
           NOCONFIGURE=1 ./autogen.sh
@@ -67,7 +72,7 @@ jobs:
         run: |
           git clone https://github.com/TomKing062/spreadtrum_flash.git
           cd spreadtrum_flash
-          git checkout 607f701
+          git checkout 607f70147763c878e46d7b6eeccc2a6cd34b8f61
           echo "#define GIT_VER \"$(git rev-list HEAD --count)\"" > GITVER.h
           echo "#define GIT_SHA1 \"$(git rev-parse HEAD)\"" >> GITVER.h
           LIBUSB_CFLAGS=$(PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --static --cflags libusb-1.0)
@@ -90,11 +95,11 @@ jobs:
           cp spreadtrum_flash/spd_dump-termux-usb out/
           cp spreadtrum_flash/README.md out/README_spreadtrum_flash.md
           cp spreadtrum_flash/README_zh.md out/README_spreadtrum_flash_zh.md
-          sha256sum out/spd_dump-termux-usb > out/SHA256SUMS.txt
+          (cd out && sha256sum spd_dump-termux-usb > SHA256SUMS.txt)
           cat out/SHA256SUMS.txt
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: spd_dump-android-arm64-termux-usb
           path: out/

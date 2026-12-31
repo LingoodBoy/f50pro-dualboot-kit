@@ -30,7 +30,10 @@ case $action in
             echo 255 > /sys/class/leds/wifi_blue/brightness 2>/dev/null || true
             echo 255 > /sys/class/leds/net_blue/brightness 2>/dev/null || true
         fi
-        "$BIN/mu300-next-boot" android || exit 1
+        if ! "$BIN/mu300-next-boot" android; then
+            [ -n "${MU300_SYSROOT:-}" ] || /etc/init.d/f50pro-leds start >/dev/null 2>&1 || true
+            exit 1
+        fi
         sync
         if [ -n "${MU300_REBOOT:-}" ]; then
             exec "$REBOOT_BIN"

@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zlib
@@ -27,7 +28,7 @@ GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest
 KIT_MIN_PROTOCOL_VERSION = 2
 KIT_MAX_PROTOCOL_VERSION = 2
 EXPECTED_OPENWRT_ROOTFS = "openwrt-f50pro-25.12.6-base-rootfs.ext4"
-PINNED_PUBLIC_OPENWRT_BASE_SHA256 = "d32470e6f5eaa54854a974d38f44a7cfa1e98d1d0e45716bfaaab11b81bdc0d0"
+PINNED_PUBLIC_OPENWRT_BASE_SHA256 = "ae77304d2d22480af65a04345465fd348878ce40aeb92124cc42afe556a215e9"
 FORBIDDEN_PERSONAL_MARKERS: tuple[str, ...] = ("theme-f50v3", "vowifi")
 
 PRESET_MIRRORS: tuple[tuple[str, str], ...] = (
@@ -271,12 +272,21 @@ def _decompress_gzip_bounded(gz_bytes: bytes, *, max_uncompressed_bytes: int) ->
 
 
 def normalize_mirror_prefix(mirror: str) -> str:
-    """Validate and normalize an optional HTTPS GitHub mirror prefix."""
+    """Validate and normalize an optional HTTPS GitHub mirror prefix (never echoes rejected URLs)."""
     m = (mirror or "").strip()
     if not m or m == "__OFFLINE__":
         return m
-    if not m.startswith("https://"):
-        raise ValueError(f"镜像地址必须以 https:// 开头：{m}")
+    if any(c.isspace() or ord(c) < 32 for c in m):
+        raise ValueError("镜像地址无效：不能包含空白或控制字符")
+    try:
+        parts = urllib.parse.urlsplit(m)
+        _ = parts.port
+    except ValueError:
+        raise ValueError("镜像地址无效：URL 或端口格式不合法") from None
+    if parts.scheme != "https" or not m.startswith("https://") or not parts.hostname:
+        raise ValueError("镜像地址必须以 https:// 开头且包含有效主机名")
+    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        raise ValueError("镜像地址不能包含凭据、查询参数或片段")
     return m.rstrip("/") + "/"
 
 
@@ -322,6 +332,8 @@ def _http_get_bytes(
             chunks.append(buf)
             if progress_cb:
                 progress_cb(done, total)
+        if cl_hdr and cl_hdr.isdigit() and done != total:
+            raise ValueError(f"下载长度不符，预期 {total} B，实际 {done} B")
         return b"".join(chunks)
 
 
@@ -409,7 +421,7 @@ def _validate_tar_member_path(name: str) -> tuple[str, ...]:
     return tuple(parts)
 
 
-def _safe_extract_tar_gz(archive: Path, dst_dir: Path) -> Path:
+def _safe_extract_tar_gz(archive: Path | bytes, dst_dir: Path) -> Path:
     """Safely stream-extract release source tarball: regular files & dirs ONLY, pre-bounded gzip, data filter required."""
     if dst_dir.exists():
         shutil.rmtree(dst_dir)
@@ -421,7 +433,9 @@ def _safe_extract_tar_gz(archive: Path, dst_dir: Path) -> Path:
     total_files = 0
     total_bytes = 0
 
-    gz_bytes = _read_bounded_file_bytes(archive, max_bytes=MAX_ARCHIVE_BYTES)
+    gz_bytes = archive if isinstance(archive, bytes) else _read_bounded_file_bytes(archive, max_bytes=MAX_ARCHIVE_BYTES)
+    if len(gz_bytes) > MAX_ARCHIVE_BYTES:
+        raise ValueError("Archive exceeds safety limit")
     raw_tar = _decompress_gzip_bounded(gz_bytes, max_uncompressed_bytes=MAX_EXTRACTED_BYTES)
     with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
         while (member := tf.next()) is not None:
@@ -740,6 +754,7 @@ def verify_cached_kit_tree(
     pubkey_hex: str | None = None,
     require_ed25519: bool | None = None,
     include_verified_blobs: bool = False,
+    report_io_error: bool = False,
 ) -> dict[str, Any] | None:
     """Verify cached kit directly against its signed `.f50patch` (or caller-anchored archive digest), zero links/extras."""
     marker = tag_dir / ".kit_verified.json"
@@ -787,6 +802,7 @@ def verify_cached_kit_tree(
                 expected_tag=tag,
                 expected_archive_sha256=expected_src_sha256,
                 pubkey_hex=pubkey_hex,
+                report_io_error=report_io_error,
             )
             if verified_arc is None:
                 return None
@@ -847,6 +863,12 @@ def verify_cached_kit_tree(
         if include_verified_blobs:
             out_res["verified_blobs"] = archive_blobs
         return out_res
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if report_io_error:
+            raise
+        return None
     except Exception:
         return None
 

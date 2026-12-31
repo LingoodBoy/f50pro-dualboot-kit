@@ -70,7 +70,7 @@ def _build_compat_kit_tar_bytes(
     *,
     protocol_version: int = 2,
     rootfs_name: str = "openwrt-f50pro-25.12.6-base-rootfs.ext4",
-    openwrt_base_sha: str = "d32470e6f5eaa54854a974d38f44a7cfa1e98d1d0e45716bfaaab11b81bdc0d0",
+    openwrt_base_sha: str = "ae77304d2d22480af65a04345465fd348878ce40aeb92124cc42afe556a215e9",
     extra_kit_text: str = "",
 ) -> bytes:
     buf = io.BytesIO()
@@ -81,7 +81,7 @@ def _build_compat_kit_tar_bytes(
     ).encode("utf-8")
     build_body = f'ROOTFS = "{rootfs_name}"\n'.encode("utf-8")
     manifest_body = json.dumps(
-        {"release_tag": "v1.4.1", "packs": {"openwrt_base": {"sha256": openwrt_base_sha}}}
+        {"release_tag": "v1.4.2", "packs": {"openwrt_base": {"sha256": openwrt_base_sha}}}
     ).encode("utf-8")
     flasher_body = b"def main(argv=None):\n    return 0\n"
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
@@ -406,7 +406,9 @@ def test_github_updater_anchors_cache_to_direct_digest_blocks_downgrade_and_bad_
             }
         },
     }
-    with patch("gui.github_updater._http_get_bytes", return_value=poisoned_tar):
+    # Bootstrap tests may have reloaded the module. Stub the exact namespace used by the imported function.
+    updater_globals = download_and_verify_kit_release.__globals__
+    with patch.dict(updater_globals, {"_http_get_bytes": lambda *_a, **_kw: poisoned_tar}):
         r_old = download_and_verify_kit_release(rel_poison, kit_store_dir=store, min_tag="v1.1.4")
         assert r_old["src_sha256"] == poisoned_sha
 
@@ -431,7 +433,7 @@ def test_github_updater_anchors_cache_to_direct_digest_blocks_downgrade_and_bad_
             return b"TAMPERED_MIRROR_TAR"
         return tar_v2
 
-    with patch("gui.github_updater._http_get_bytes", side_effect=fake_get):
+    with patch.dict(updater_globals, {"_http_get_bytes": fake_get}):
         r_new = download_and_verify_kit_release(rel_real, kit_store_dir=store, mirror_prefix="https://ghfast.top", min_tag="v1.1.4")
         assert r_new["status"] == "downloaded"
         assert r_new["src_sha256"] == tar_v2_sha
@@ -452,7 +454,7 @@ def test_github_updater_anchors_cache_to_direct_digest_blocks_downgrade_and_bad_
                 }
             },
         }
-        with patch("gui.github_updater._http_get_bytes", return_value=blob):
+        with patch.dict(updater_globals, {"_http_get_bytes": lambda *_a, **_kw: blob}):
             with pytest.raises(ValueError):
                 download_and_verify_kit_release(rel_bad, kit_store_dir=store, min_tag="v1.1.4")
 
@@ -509,6 +511,11 @@ def test_fetch_assets_binds_executables_to_zip_and_falls_back_past_corrupt_local
         assert r1["packs"]["host_tools_win64"]["status"] == "extracted"
         exe_p = tools_d / "host-tools-win64" / "qmk_driver_installer" / "qmk_driver_installer.exe"
         assert verify_win64_driver_installer_integrity(tools_d, manifest_path=mpath, cache_dir=cache_d)["ok"] is True
+
+        companion = exe_p.with_name("unexpected.dll")
+        companion.write_bytes(b"not part of the pack")
+        assert verify_win64_driver_installer_integrity(tools_d, manifest_path=mpath, cache_dir=cache_d)["ok"] is False
+        companion.unlink()
 
         # Attacker tampers BOTH qmk_driver_installer.exe AND .verified.manifest.json in writable tools_d!
         exe_p.write_bytes(b"TROJAN_EXE_PAYLOAD")
@@ -644,7 +651,8 @@ def test_controlled_rollback_a_write_before_guard_digest_binding_and_unconfirmed
             execute=True,
             active_session=weird_sess,
         )
-    assert weird_sess.wrote is False and weird_sess.closed_reboot is True
+    # Slot A has priority 5, below B. Its suffix does not prove it would boot next.
+    assert weird_sess.wrote is False and weird_sess.closed_reboot is False
 
     # 1b. Real live _b BCAB whose tries_remaining decremented (e.g. tries=2) MUST be accepted cleanly!
     dec_b = bytearray((out_dir / "stage3" / "misc_trial_b.bin").read_bytes())
@@ -759,7 +767,7 @@ def test_embedded_run_kit_worker_mode() -> None:
     )
     assert res.returncode == 0, res.stderr
     payload = json.loads(res.stdout)
-    assert payload["release_tag"] == "v1.4.1"
+    assert payload["release_tag"] == "v1.4.2"
     assert len(payload["packs"]) >= 5
 
 
@@ -1398,11 +1406,17 @@ def test_issue1_symmetric_post_ota_android_b_openwrt_a_initramfs_build_rollback_
     )
     assert rb_res["status"] == "ROLLBACK_A_VERIFIED" and rb_res["reset_sent"] is True
 
-    # 7b. Controlled rollback ALSO succeeds after OpenWrt runtime-rearms canonical BCAB even when stock misc had distinct verity/reserved bytes
+    # 7b. A corrupt Android slot cannot be a rollback target. Reserved bits alone are harmless.
     noncanon_bdir = tmp_path / "post_ota_noncanon_backup"
     shutil.copytree(b_active_dir, noncanon_bdir)
     noncanon_stock_bc = bytearray(bcab_b)
-    noncanon_stock_bc[15] = 0x01  # slot_b verity/flags byte differing from canonical 0x00 (keeps slot_b successful=True!)
+    from common import derive_expected_rollback_bcab
+
+    noncanon_stock_bc[15] = 0x01  # verity_corrupted overrides successful_boot.
+    struct.pack_into("<I", noncanon_stock_bc, 28, zlib.crc32(noncanon_stock_bc[:28]) & 0xFFFFFFFF)
+    with pytest.raises(ValueError, match="verity_corrupted"):
+        derive_expected_rollback_bcab(bytes(noncanon_stock_bc), "b")
+    noncanon_stock_bc[15] = 0x02  # Reserved bit only, with verity_corrupted clear.
     noncanon_stock_bc[16] = 0x55  # non-zero stock reserved tail byte
     struct.pack_into("<I", noncanon_stock_bc, 28, zlib.crc32(bytes(noncanon_stock_bc[:28])) & 0xFFFFFFFF)
     nc_misc = bytearray((noncanon_bdir / "misc").read_bytes())
@@ -1416,13 +1430,13 @@ def test_issue1_symmetric_post_ota_android_b_openwrt_a_initramfs_build_rollback_
     (noncanon_bdir / "SHA256SUMS.txt").write_text("\n".join(nc_sums) + "\n", encoding="utf-8")
     out2_nc = tmp_path / "out_p2_noncanon"
     build_profile(backup_dir=noncanon_bdir, profile_id="2-dual-stock-openwrt", out_dir=out2_nc, tools_dir=tools_copy)
-    # Confirm initramfs retarget preserved non-canonical stock slot_b verity byte & reserved tail
+    # Confirm initramfs retarget preserved the stock slot_b reserved bits and tail
     nc_boot_a = (out2_nc / "stage3" / "boot_a.6.12.94.img").read_bytes()
     nc_ksz, nc_rsz = struct.unpack_from("<II", nc_boot_a, 8)
     nc_roff = 4096 + ((nc_ksz + 4095) // 4096) * 4096
     nc_entries = {e["name"]: e["data"] for e in parse_newc_cpio(decompress_lz4_legacy(nc_boot_a[nc_roff : nc_roff + nc_rsz]))}
     assert nc_entries["etc/misc-bc-slot-b.bin"] == bytes(noncanon_stock_bc)
-    assert nc_entries["etc/misc-bc-slot-a-trial.bin"][15] == 0x01 and nc_entries["etc/misc-bc-slot-a-trial.bin"][16] == 0x55
+    assert nc_entries["etc/misc-bc-slot-a-trial.bin"][15] == 0x02 and nc_entries["etc/misc-bc-slot-a-trial.bin"][16] == 0x55
     plan2_nc_p = out2_nc / "flash_plan.json"
     dry_rb_nc = execute_rollback_a(plan2_nc_p, tools_dir=tools_copy, execute=False)
     # Canonical OpenWrt runtime-rearmed slot _a block (tries=4, successful=1, verity=0x00, zero reserved tail)
@@ -1434,6 +1448,17 @@ def test_issue1_symmetric_post_ota_android_b_openwrt_a_initramfs_build_rollback_
     sess_rearmed.read_part = lambda part, sz, _fn: (
         sess_rearmed.live_misc[:sz] if part == "misc" else (noncanon_bdir / part).read_bytes()[:sz]
     )
+    # Even a valid runtime block must not silently discard the approved reserved bits.
+    before = sess_rearmed.live_misc
+    with pytest.raises(RuntimeError, match="reserved bytes"):
+        execute_rollback_a(
+            plan2_nc_p, tools_dir=tools_copy, expected_plan_sha256=dry_rb_nc["plan_sha256"],
+            expected_rollback_sha256=dry_rb_nc["rollback_sha256"], execute=True, active_session=sess_rearmed,
+        )
+    assert sess_rearmed.live_misc == before and not sess_rearmed._reset_written
+    rearmed_a[15:28] = noncanon_stock_bc[15:28]
+    struct.pack_into("<I", rearmed_a, 28, zlib.crc32(bytes(rearmed_a[:28])) & 0xFFFFFFFF)
+    sess_rearmed.live_misc = before[:2048] + bytes(rearmed_a) + before[2080:]
     rb_rearmed = execute_rollback_a(
         plan2_nc_p,
         tools_dir=tools_copy,
@@ -1453,7 +1478,8 @@ def test_issue1_symmetric_post_ota_android_b_openwrt_a_initramfs_build_rollback_
         def __init__(self) -> None:
             super().__init__()
             # Live device switched to _a after backup (backup had _b) -> MUST abort before any partition write!
-            self.live_misc = bytes(stock_misc_b[:2048]) + build_slot_bcab_block("a", trial=False) + bytes(stock_misc_b[2080:])
+            # Keep B bootable to reach the independent unexpected-slot guard.
+            self.live_misc = bytes(stock_misc_b[:2048]) + build_slot_bcab_block("a", trial=True, tries=6) + bytes(stock_misc_b[2080:])
         def cmd(self, args: list[object], _ok: str, **kw: object) -> str:
             written_cmds.append(list(args))
             return "ok"
@@ -2220,7 +2246,7 @@ def test_v1210_diagnostics_super_trial_fallback_usb_bounce_and_super_preview(
     # 1. Empty super target slot: the exact build_profile refusal text -> SUPER_SLOT_EMPTY (export_diag, 0 writes).
     bdir = tmp_path / "super_empty_bdir"
     shutil.copytree(synthetic_env["backup_dir"], bdir)
-    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 0, "vendor_a": 0, "system_b": 4 * mib, "vendor_b": 2 * mib}))
+    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 0, "vendor_a": 0, "system_b": 128 << 10, "vendor_b": 64 << 10}))
     (bdir / "SHA256SUMS.txt").write_text(
         "\n".join(
             f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}"
@@ -2292,7 +2318,7 @@ def test_v1210_diagnostics_super_trial_fallback_usb_bounce_and_super_preview(
     assert "_b system 0.0 MiB / vendor 0.0 MiB（空槽）" in note_ok and "✅ 目标安卓 _a 槽数据完整" in note_ok
     note_bad = _format_super_slot_note(parsed_ok, "b")
     assert "⛔ 目标安卓 _b 槽为空" in note_bad and "疯狂跳 USB" in note_bad
-    assert "已跳过空槽位检测" in _format_super_slot_note({"present": True, "lp_parsed": False, "slots": {}, "bootable_slots": []}, "a")
+    assert "无法确认安卓槽可启动，已禁止构建或刷写" in _format_super_slot_note({"present": True, "lp_parsed": False, "slots": {}, "bootable_slots": []}, "a")
     assert _format_super_slot_note({"present": False, "lp_parsed": False, "slots": {}, "bootable_slots": []}, "a") == ""
     assert _format_super_slot_note(None, "a") == ""
 

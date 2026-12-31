@@ -134,6 +134,7 @@ return view.extend({
 			E('option', { 'value': '2g' }, '2.4 GHz'),
 			E('option', { 'value': '5g' }, '5 GHz')
 		]);
+		this.bandSelect.addEventListener('change', function() { self.channelInput.value = 'auto'; });
 		this.channelInput = E('input', { 'class': 'f50r-input', 'type': 'text', 'placeholder': 'auto（自动）或信道号' });
 		this.encSelect = E('select', { 'class': 'f50r-select' }, [
 			E('option', { 'value': 'psk2' }, 'WPA2-PSK (最常用)'),
@@ -307,10 +308,11 @@ return view.extend({
 			this.ssidInput.value = sta.ssid || '';
 			this.bandSelect.value = (st.radio && st.radio.band === '5g') ? '5g' : '2g';
 			this.channelInput.value = (st.radio && st.radio.channel) ? st.radio.channel : 'auto';
-			this.encSelect.value = sta.encryption || 'psk2';
+			this.encSelect.value = String(sta.encryption || 'psk2').split('+')[0];
 			this.keyInput.disabled = (this.encSelect.value === 'none');
 			this.apSsidInput.value = ap.ssid || 'F50Pro-OpenWrt';
-			this.apEncSelect.value = ap.encryption || 'psk2';
+			// The kit writes 'psk2+ccmp'; the cipher suffix has no entry of its own in the list.
+			this.apEncSelect.value = String(ap.encryption || 'psk2').split('+')[0];
 			this.apKeyInput.disabled = (this.apEncSelect.value === 'none');
 		}
 

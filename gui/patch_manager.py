@@ -55,7 +55,7 @@ def _load_build_embedded_pubkey_meta() -> tuple[str, bool]:
         return "", False
 
 
-def resolve_patch_signing_pubkey(pubkey_hex: str | None = None) -> bytes | None:
+def resolve_patch_signing_pubkey(pubkey_hex: str | None = None, *, source_default: str = "") -> bytes | None:
     """Resolve 32-byte Ed25519 public key. Frozen builds lock strictly to the build-time embedded key."""
     mod_embedded = (PATCH_SIGNING_PUBLIC_KEY_HEX or "").strip()
     build_embedded, frozen_flag = _load_build_embedded_pubkey_meta()
@@ -88,7 +88,7 @@ def resolve_patch_signing_pubkey(pubkey_hex: str | None = None) -> bytes | None:
             raise ValueError("Invalid embedded Ed25519 public key hex")
         return bytes.fromhex(embedded)
 
-    env_val = os.environ.get("F50PRO_PATCH_PUBKEY_HEX", "").strip()
+    env_val = os.environ.get("F50PRO_PATCH_PUBKEY_HEX", source_default).strip()
     if not env_val:
         return None
     if not _HEX64_RE.match(env_val):
@@ -898,6 +898,9 @@ def record_boot_attempt(kit_store_dir: Path, tag: str, *, src_sha256: str = "") 
         cur_sha = str(cur.get("src_sha256") or "").strip().lower() if isinstance(cur, dict) else ""
         if not isinstance(cur, dict) or cur.get("tag") != tag or cur_sha != active_sha:
             attempts = 1
+        elif cur.get("confirmed") is True:
+            # This exact generation already reached the UI. Concurrent launches are not crashes.
+            return 0
         else:
             try:
                 prev_attempts = int(cur.get("attempts") or 0)
@@ -1058,6 +1061,7 @@ def verify_signed_patch_archive_integrity(
     expected_tag: str = "",
     expected_archive_sha256: str | None = None,
     pubkey_hex: str | None = None,
+    report_io_error: bool = False,
 ) -> tuple[dict[str, Any], bytes, str] | None:
     """Verify `.f50patch` Ed25519 signature, tag, shell ABI, and payload digest via a single bounded read."""
     upd = _get_updater_mod()
@@ -1084,6 +1088,10 @@ def verify_signed_patch_archive_integrity(
         if payload_sha != exp_payload_sha:
             return None
         return manifest, payload_bytes, actual_arc_sha
+    except OSError:
+        if report_io_error:
+            raise
+        return None
     except Exception:
         return None
 
@@ -1210,14 +1218,19 @@ def resolve_startup_kit_root(
                 quarantine_bad_patch(kit_store_dir, tag, "unconfirmed_startup_crash", src_sha256=active_sha)
             return {"kit_root": bundled_root, "tag": fallback_tag, "is_patched": False, "reason": "boot_guard_tripped"}
 
-    verified = verify_cached_kit_tree(
-        kit_store_dir / cache_dir_name,
-        expected_src_sha256=active_sha or None,
-        min_tag=floor_tag if parse_semver(floor_tag) else "",
-        pubkey_hex=pubkey_hex,
-        require_ed25519=True,
-        include_verified_blobs=True,
-    )
+    try:
+        verified = verify_cached_kit_tree(
+            kit_store_dir / cache_dir_name,
+            expected_src_sha256=active_sha or None,
+            min_tag=floor_tag if parse_semver(floor_tag) else "",
+            pubkey_hex=pubkey_hex,
+            require_ed25519=True,
+            include_verified_blobs=True,
+            report_io_error=True,
+        )
+    except OSError:
+        # Keep the activation for the next launch, but never run an unreadable tree.
+        return {"kit_root": bundled_root, "tag": fallback_tag, "is_patched": False, "reason": "cache_read_error"}
     if verified is None:
         if not read_only:
             clear_active_patch(kit_store_dir, expected_tag=tag, expected_src_sha256=active_sha)
@@ -1231,6 +1244,31 @@ def resolve_startup_kit_root(
         "src_sha256": verified["src_sha256"],
         "verified_blobs": verified.get("verified_blobs"),
     }
+
+
+def _refuse_too_long_paths(kit_store_dir: Path, target_wrap: Path, payload_arc: Path | bytes) -> None:
+    """Windows opens no path beyond 259 characters unless long paths are switched on, which they are not by default.
+
+    The patch unpacks under a shorter temporary name, so without this check only the files' final place fails: the
+    patch looked damaged, and removing it again failed too.
+    """
+    if sys.platform != "win32":
+        return
+    store = str(kit_store_dir.resolve())  # as the unpacked files are checked: a short name like LONGNA~1 gets longer
+    data = payload_arc if isinstance(payload_arc, bytes) else payload_arc.read_bytes()
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+        places = (os.path.normpath(os.path.join(store, target_wrap.name, name)) for name in tf.getnames())
+        longest = max(map(len, places), default=0)
+    if longest <= 259:
+        return
+    probe = os.path.join(store, "p" * min(255, max(1, 262 - len(store))))
+    try:
+        os.close(os.open(probe, os.O_CREAT | os.O_WRONLY | os.O_TEMPORARY))  # Windows removes it on closing
+    except OSError as exc:
+        raise RuntimeError(
+            f"补丁没有安装：存放补丁的文件夹路径太长（装好后最长 {longest} 个字符，Windows 默认最多 259 个）。"
+            f"请把整个程序文件夹移到短一点的位置（例如 D:\\F50Pro-Flasher）再试：{store} / path too long for Windows"
+        ) from exc
 
 
 def install_signed_patch_archive(
@@ -1255,215 +1293,214 @@ def install_signed_patch_archive(
     if pub is None:
         raise RuntimeError("当前程序未内置发布者 Ed25519 公钥，拒绝导入未验签的离线补丁包。")
 
-    with tempfile.TemporaryDirectory(prefix="f50patch_in_") as td:
-        td_p = Path(td)
-        arc_bytes = upd._read_bounded_file_bytes(patch_file, max_bytes=upd.MAX_ARCHIVE_BYTES)
-        patch_sha = hashlib.sha256(arc_bytes).hexdigest()
-        manifest, sig_hex, payload_bytes = _read_f50patch_envelope_bytes(arc_bytes)
-        if not verify_ed25519(pub, canonical_manifest_bytes(manifest), sig_hex):
-            raise ValueError("补丁签名校验失败（Ed25519 签名无效或文件已被篡改）。")
+    arc_bytes = upd._read_bounded_file_bytes(patch_file, max_bytes=upd.MAX_ARCHIVE_BYTES)
+    patch_sha = hashlib.sha256(arc_bytes).hexdigest()
+    manifest, sig_hex, payload_bytes = _read_f50patch_envelope_bytes(arc_bytes)
+    if not verify_ed25519(pub, canonical_manifest_bytes(manifest), sig_hex):
+        raise ValueError("补丁签名校验失败（Ed25519 签名无效或文件已被篡改）。")
 
-        tag = str(manifest.get("tag") or "").strip()
-        if not _TAG_RE.match(tag):
-            raise ValueError(f"补丁版本标签格式无效：{tag!r}")
-        if expected_tag and tag != expected_tag:
-            raise ValueError(f"补丁版本 {tag} 与所选目标版本 {expected_tag} 不一致，拒绝激活。")
+    tag = str(manifest.get("tag") or "").strip()
+    if not _TAG_RE.match(tag):
+        raise ValueError(f"补丁版本标签格式无效：{tag!r}")
+    if expected_tag and tag != expected_tag:
+        raise ValueError(f"补丁版本 {tag} 与所选目标版本 {expected_tag} 不一致，拒绝激活。")
 
-        min_abi = int(manifest.get("min_shell_abi", 1))
-        max_abi = int(manifest.get("max_shell_abi", min_abi))
-        if not (min_abi <= SHELL_ABI_VERSION <= max_abi):
-            raise RuntimeError(
-                f"补丁 {tag} 需要运行壳 ABI [{min_abi}..{max_abi}]（当前底座 ABI={SHELL_ABI_VERSION}），请下载最新版完整程序。"
+    min_abi = int(manifest.get("min_shell_abi", 1))
+    max_abi = int(manifest.get("max_shell_abi", min_abi))
+    if not (min_abi <= SHELL_ABI_VERSION <= max_abi):
+        raise RuntimeError(
+            f"补丁 {tag} 需要运行壳 ABI [{min_abi}..{max_abi}]（当前底座 ABI={SHELL_ABI_VERSION}），请下载最新版完整程序。"
+        )
+
+    payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+    exp_payload_sha = str(manifest.get("payload_sha256") or "").lower()
+    if payload_sha != exp_payload_sha:
+        raise ValueError("补丁 payload.tar.gz SHA-256 与签名清单不一致。")
+
+    with _cross_process_store_lock(kit_store_dir):
+        _recover_interrupted_activation(kit_store_dir, pubkey_hex=pubkey_hex)
+        tx_rem = kit_store_dir / ".activation_tx.json"
+        if tx_rem.exists() or _is_link_or_reparse(tx_rem):
+            raise RuntimeError("上次安装补丁时中断了，留下的记录还没恢复。请重启本程序后重试；仍不行就点「回退内置基线」清除它。")
+        floor_tag = effective_min_tag(kit_store_dir, min_tag)
+        if floor_tag and parse_semver(floor_tag) is not None:
+            cur_sv = parse_semver(tag)
+            min_sv = parse_semver(floor_tag)
+            if cur_sv is None or cur_sv < min_sv:
+                raise RuntimeError(f"补丁版本 {tag} 低于当前安全基线 {floor_tag}，拒绝降级。")
+
+        gen_key = patch_generation_key(tag, patch_sha)
+        kit_store_dir.mkdir(parents=True, exist_ok=True)
+        target_wrap = kit_store_dir / gen_key
+        final_arc = kit_store_dir / f"f50pro-patch-{gen_key}.f50patch"
+        stage_id = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        if (
+            target_wrap.is_dir()
+            and final_arc.is_file()
+            and not _is_link_or_reparse(target_wrap)
+            and not _is_link_or_reparse(final_arc)
+        ):
+            existing_chk = verify_cached_kit_tree(
+                target_wrap,
+                expected_src_sha256=patch_sha,
+                min_tag=floor_tag,
+                pubkey_hex=pubkey_hex,
+                require_ed25519=True,
+            )
+            if existing_chk is not None:
+                _activate_patch_metadata_atomic(
+                    kit_store_dir,
+                    tag=tag,
+                    gen_key=gen_key,
+                    patch_sha=patch_sha,
+                    stage_id=stage_id,
+                    pubkey_hex=pubkey_hex,
+                )
+                if log_cb:
+                    log_cb(f"[OK] 已验签并激活不可变补丁生成版本 {gen_key}。")
+                return {
+                    "status": "installed",
+                    "tag": tag,
+                    "kit_root": existing_chk["kit_root"],
+                    "src_sha256": patch_sha,
+                    "trust_source": "ed25519_signed_patch",
+                    "changelog": str(manifest.get("changelog") or ""),
+                }
+
+        if (target_wrap.exists() or _is_link_or_reparse(target_wrap)) and _is_dir_pinned_by_live_session(kit_store_dir, target_wrap):
+            raise RuntimeError(f"补丁生成目录 {gen_key} 正被活动会话进程使用，拒绝覆盖或清理。")
+
+        _refuse_too_long_paths(kit_store_dir, target_wrap, payload_bytes)
+        stage_dir = kit_store_dir / f".stage-{tag}-{stage_id}"
+        staged_arc = kit_store_dir / f".f50pro-patch-{tag}.{stage_id}.part"
+        old_arc: Path | None = None
+        old_tmp: Path | None = None
+        arc_moved_aside = False
+        arc_swapped = False
+        dir_moved_aside = False
+        dir_swapped = False
+        try:
+            staged_root = _safe_extract_tar_gz(payload_bytes, stage_dir)
+            compat = verify_kit_compatibility(
+                staged_root,
+                allow_openwrt_base_sha256=str(manifest.get("openwrt_base_sha256") or "") or None,
+            )
+            files_manifest = _build_kit_file_manifest(staged_root)
+            rel_root = staged_root.relative_to(stage_dir.resolve()).as_posix()
+
+            (stage_dir / "patch-manifest.json").write_text(
+                json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            (stage_dir / "patch-manifest.sig").write_text(sig_hex + "\n", encoding="utf-8")
+            (stage_dir / ".kit_verified.json").write_text(
+                json.dumps(
+                    {
+                        "tag": tag,
+                        "kit_root_rel": "" if rel_root == "." else rel_root,
+                        "src_sha256": patch_sha,
+                        "trust_source": "ed25519_signed_patch",
+                        "archive_format": "f50patch",
+                        "shell_abi": SHELL_ABI_VERSION,
+                        "protocol_version": compat["protocol_version"],
+                        "files": files_manifest,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
             )
 
-        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
-        exp_payload_sha = str(manifest.get("payload_sha256") or "").lower()
-        if payload_sha != exp_payload_sha:
-            raise ValueError("补丁 payload.tar.gz SHA-256 与签名清单不一致。")
+            staged_arc.write_bytes(arc_bytes)
+            try:
+                if final_arc.exists():
+                    old_arc = kit_store_dir / f".old-arc-{tag}.{stage_id}"
+                    arc_moved_aside = True
+                    os.replace(final_arc, old_arc)
+                arc_swapped = True
+                os.replace(staged_arc, final_arc)
 
-        payload_arc = td_p / "payload.tar.gz"
-        payload_arc.write_bytes(payload_bytes)
+                if target_wrap.exists():
+                    old_tmp = kit_store_dir / f".old-{tag}-{stage_id}"
+                    dir_moved_aside = True
+                    os.replace(target_wrap, old_tmp)
+                dir_swapped = True
+                os.replace(stage_dir, target_wrap)
 
-        with _cross_process_store_lock(kit_store_dir):
-            _recover_interrupted_activation(kit_store_dir, pubkey_hex=pubkey_hex)
-            tx_rem = kit_store_dir / ".activation_tx.json"
-            if tx_rem.exists() or _is_link_or_reparse(tx_rem):
-                raise RuntimeError("检测到上次未完成的补丁激活事务日志 (.activation_tx.json) 仍未恢复，请先解除文件占用后重试。")
-            floor_tag = effective_min_tag(kit_store_dir, min_tag)
-            if floor_tag and parse_semver(floor_tag) is not None:
-                cur_sv = parse_semver(tag)
-                min_sv = parse_semver(floor_tag)
-                if cur_sv is None or cur_sv < min_sv:
-                    raise RuntimeError(f"补丁版本 {tag} 低于当前安全基线 {floor_tag}，拒绝降级。")
-
-            gen_key = patch_generation_key(tag, patch_sha)
-            kit_store_dir.mkdir(parents=True, exist_ok=True)
-            target_wrap = kit_store_dir / gen_key
-            final_arc = kit_store_dir / f"f50pro-patch-{gen_key}.f50patch"
-            stage_id = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
-            if (
-                target_wrap.is_dir()
-                and final_arc.is_file()
-                and not _is_link_or_reparse(target_wrap)
-                and not _is_link_or_reparse(final_arc)
-            ):
-                existing_chk = verify_cached_kit_tree(
+                final_chk = verify_cached_kit_tree(
                     target_wrap,
                     expected_src_sha256=patch_sha,
                     min_tag=floor_tag,
                     pubkey_hex=pubkey_hex,
                     require_ed25519=True,
                 )
-                if existing_chk is not None:
-                    _activate_patch_metadata_atomic(
-                        kit_store_dir,
-                        tag=tag,
-                        gen_key=gen_key,
-                        patch_sha=patch_sha,
-                        stage_id=stage_id,
-                        pubkey_hex=pubkey_hex,
-                    )
-                    if log_cb:
-                        log_cb(f"[OK] 已验签并激活不可变补丁生成版本 {gen_key}。")
-                    return {
-                        "status": "installed",
-                        "tag": tag,
-                        "kit_root": existing_chk["kit_root"],
-                        "src_sha256": patch_sha,
-                        "trust_source": "ed25519_signed_patch",
-                        "changelog": str(manifest.get("changelog") or ""),
-                    }
+                if final_chk is None:
+                    raise RuntimeError(f"落盘后复核补丁 {tag} 完整性失败。")
 
-            if (target_wrap.exists() or _is_link_or_reparse(target_wrap)) and _is_dir_pinned_by_live_session(kit_store_dir, target_wrap):
-                raise RuntimeError(f"补丁生成目录 {gen_key} 正被活动会话进程使用，拒绝覆盖或清理。")
-
-            stage_dir = kit_store_dir / f".stage-{tag}-{stage_id}"
-            staged_arc = kit_store_dir / f".f50pro-patch-{tag}.{stage_id}.part"
-            old_arc: Path | None = None
-            old_tmp: Path | None = None
-            arc_moved_aside = False
-            arc_swapped = False
-            dir_moved_aside = False
-            dir_swapped = False
-            try:
-                staged_root = _safe_extract_tar_gz(payload_arc, stage_dir)
-                compat = verify_kit_compatibility(
-                    staged_root,
-                    allow_openwrt_base_sha256=str(manifest.get("openwrt_base_sha256") or "") or None,
+                _activate_patch_metadata_atomic(
+                    kit_store_dir,
+                    tag=tag,
+                    gen_key=gen_key,
+                    patch_sha=patch_sha,
+                    stage_id=stage_id,
+                    pubkey_hex=pubkey_hex,
                 )
-                files_manifest = _build_kit_file_manifest(staged_root)
-                rel_root = staged_root.relative_to(stage_dir.resolve()).as_posix()
-
-                (stage_dir / "patch-manifest.json").write_text(
-                    json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            except (Exception, KeyboardInterrupt) as orig_exc:
+                cur_active_after = read_active_patch(kit_store_dir)
+                active_committed_this_tx = bool(
+                    isinstance(cur_active_after, dict)
+                    and str(cur_active_after.get("tag") or "").strip() == tag
+                    and str(cur_active_after.get("src_sha256") or "").strip().lower() == patch_sha
+                    and str(cur_active_after.get("activation_tx_id") or "").strip() == stage_id
                 )
-                (stage_dir / "patch-manifest.sig").write_text(sig_hex + "\n", encoding="utf-8")
-                (stage_dir / ".kit_verified.json").write_text(
-                    json.dumps(
-                        {
-                            "tag": tag,
-                            "kit_root_rel": "" if rel_root == "." else rel_root,
-                            "src_sha256": patch_sha,
-                            "trust_source": "ed25519_signed_patch",
-                            "archive_format": "f50patch",
-                            "shell_abi": SHELL_ABI_VERSION,
-                            "protocol_version": compat["protocol_version"],
-                            "files": files_manifest,
-                        },
-                        indent=2,
-                        ensure_ascii=False,
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
-
-                staged_arc.write_bytes(arc_bytes)
-                try:
-                    if final_arc.exists():
-                        old_arc = kit_store_dir / f".old-arc-{tag}.{stage_id}"
-                        arc_moved_aside = True
-                        os.replace(final_arc, old_arc)
-                    arc_swapped = True
-                    os.replace(staged_arc, final_arc)
-
-                    if target_wrap.exists():
-                        old_tmp = kit_store_dir / f".old-{tag}-{stage_id}"
-                        dir_moved_aside = True
-                        os.replace(target_wrap, old_tmp)
-                    dir_swapped = True
-                    os.replace(stage_dir, target_wrap)
-
-                    final_chk = verify_cached_kit_tree(
-                        target_wrap,
-                        expected_src_sha256=patch_sha,
-                        min_tag=floor_tag,
-                        pubkey_hex=pubkey_hex,
-                        require_ed25519=True,
-                    )
-                    if final_chk is None:
-                        raise RuntimeError(f"落盘后复核补丁 {tag} 完整性失败。")
-
-                    _activate_patch_metadata_atomic(
-                        kit_store_dir,
-                        tag=tag,
-                        gen_key=gen_key,
-                        patch_sha=patch_sha,
-                        stage_id=stage_id,
-                        pubkey_hex=pubkey_hex,
-                    )
-                except (Exception, KeyboardInterrupt) as orig_exc:
-                    cur_active_after = read_active_patch(kit_store_dir)
-                    active_committed_this_tx = bool(
-                        isinstance(cur_active_after, dict)
-                        and str(cur_active_after.get("tag") or "").strip() == tag
-                        and str(cur_active_after.get("src_sha256") or "").strip().lower() == patch_sha
-                        and str(cur_active_after.get("activation_tx_id") or "").strip() == stage_id
-                    )
-                    if not active_committed_this_tx:
-                        rb_errors: list[str] = []
-                        try:
-                            if old_tmp is not None and old_tmp.exists():
-                                if target_wrap.exists():
-                                    shutil.rmtree(target_wrap)
-                                os.replace(old_tmp, target_wrap)
-                            elif not dir_moved_aside and dir_swapped and target_wrap.exists():
+                if not active_committed_this_tx:
+                    rb_errors: list[str] = []
+                    try:
+                        if old_tmp is not None and old_tmp.exists():
+                            if target_wrap.exists():
                                 shutil.rmtree(target_wrap)
-                            if old_arc is not None and old_arc.exists():
-                                os.replace(old_arc, final_arc)
-                            elif not arc_moved_aside and arc_swapped:
-                                final_arc.unlink(missing_ok=True)
-                        except (Exception, KeyboardInterrupt) as rbe:
-                            rb_errors.append(f"file swap: {rbe}")
-                        if rb_errors:
-                            if isinstance(orig_exc, Exception):
-                                raise RuntimeError(f"补丁安装失败 ({orig_exc})，且回滚恢复异常 ({'; '.join(rb_errors)})") from orig_exc
-                            raise orig_exc from None
-                    raise
-                # Post-commit cleanup after active_patch.json has committed must never revert committed patch files.
-                try:
-                    if old_arc is not None:
-                        old_arc.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                try:
-                    if old_tmp is not None:
-                        shutil.rmtree(old_tmp, ignore_errors=True)
-                except OSError:
-                    pass
-                if log_cb:
-                    log_cb(f"[OK] 已验签并安装补丁 {tag}（Ed25519 签名与协议校验全部通过）。")
-                return {
-                    "status": "installed",
-                    "tag": tag,
-                    "kit_root": final_chk["kit_root"],
-                    "src_sha256": patch_sha,
-                    "trust_source": "ed25519_signed_patch",
-                    "changelog": str(manifest.get("changelog") or ""),
-                }
-            finally:
+                            os.replace(old_tmp, target_wrap)
+                        elif not dir_moved_aside and dir_swapped and target_wrap.exists():
+                            shutil.rmtree(target_wrap)
+                        if old_arc is not None and old_arc.exists():
+                            os.replace(old_arc, final_arc)
+                        elif not arc_moved_aside and arc_swapped:
+                            final_arc.unlink(missing_ok=True)
+                    except (Exception, KeyboardInterrupt) as rbe:
+                        rb_errors.append(f"file swap: {rbe}")
+                    if rb_errors:
+                        if isinstance(orig_exc, Exception):
+                            raise RuntimeError(f"补丁安装失败 ({orig_exc})，且回滚恢复异常 ({'; '.join(rb_errors)})") from orig_exc
+                        raise orig_exc from None
+                raise
+            # Post-commit cleanup after active_patch.json has committed must never revert committed patch files.
+            try:
+                if old_arc is not None:
+                    old_arc.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                if old_tmp is not None:
+                    shutil.rmtree(old_tmp, ignore_errors=True)
+            except OSError:
+                pass
+            if log_cb:
+                log_cb(f"[OK] 已验签并安装补丁 {tag}（Ed25519 签名与协议校验全部通过）。")
+            return {
+                "status": "installed",
+                "tag": tag,
+                "kit_root": final_chk["kit_root"],
+                "src_sha256": patch_sha,
+                "trust_source": "ed25519_signed_patch",
+                "changelog": str(manifest.get("changelog") or ""),
+            }
+        finally:
+            try:
                 staged_arc.unlink(missing_ok=True)
-                if stage_dir.exists():
-                    shutil.rmtree(stage_dir, ignore_errors=True)
+            except OSError:
+                pass  # A locked temporary file must not change the activation result.
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def check_for_patch_update(
@@ -1508,6 +1545,9 @@ def check_for_patch_update(
                     raise ValueError(f"Invalid tag {tag!r}")
                 rem_sv = parse_semver(tag)
                 avail = bool(rem_sv is not None and (cur_sv is None or rem_sv > cur_sv))
+                if not avail and cand != latest_url:
+                    # A mirror may have a genuine but stale manifest. Only the origin can confirm no update.
+                    continue
                 min_abi = int(man.get("min_shell_abi", 1))
                 max_abi = int(man.get("max_shell_abi", min_abi))
                 abi_ok = min_abi <= SHELL_ABI_VERSION <= max_abi

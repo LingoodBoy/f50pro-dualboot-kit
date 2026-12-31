@@ -6,13 +6,19 @@ import json
 import re
 import shlex
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 _ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _local_http_target(target: urllib.parse.SplitResult, host: str | None) -> bool:
+    return bool(host and target.scheme in ("http", "https") and target.hostname == host
+                and target.username is None)
 
 
 class _SameHostRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -20,12 +26,11 @@ class _SameHostRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def __init__(self, expected_host: str) -> None:
         super().__init__()
-        self._expected_host = expected_host.lower()
+        self._expected_host = urllib.parse.urlsplit(f"http://{expected_host}/").hostname
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        target = urllib.parse.urlparse(newurl)
-        if target.hostname and target.hostname.lower() != self._expected_host:
-            raise urllib.error.URLError(f"Refused off-host redirect to {newurl}")
+        if not _local_http_target(urllib.parse.urlsplit(newurl), self._expected_host):
+            raise urllib.error.URLError("Refused off-device LuCI redirect")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 from common import (
@@ -40,9 +45,15 @@ from common import (
     win_no_window_kwargs,
     write_json,
 )
-from host_network import audit_default_routes
-from provision_android import _adb, _su, resolve_android_su_bin
-from provision_openwrt import connect_ssh, ssh_run, verify_openwrt_target_identity, verify_target_identity_with_runner
+from host_network import audit_default_routes, public_route_audit
+from provision_android import (
+    ANDROID_SERVICE_LISTENERS, ANDROID_SERVICE_PROCESSES, _adb, _su, android_service_endpoints, android_services_verified,
+    resolve_android_su_bin, ttyd_listeners_are_bound,
+)
+from provision_openwrt import (
+    USB_STATUS_FIELD, connect_ssh, live_usb_mode, ssh_run, verify_openwrt_target_identity, verify_target_identity_with_runner,
+    validate_usb_net_request,
+)
 
 
 def _redact_secret(text: str, secret: str | None) -> str:
@@ -67,7 +78,7 @@ def _parse_openwrt_boot_evidence(out: str) -> dict[str, Any]:
             "openwrt_id",
             "button_long",
             "usb_get",
-            "usb_mode",
+            "uptime",
         ):
             k, v = line.split("=", 1)
             fields[k] = v.strip()
@@ -112,17 +123,8 @@ def _parse_openwrt_boot_evidence(out: str) -> dict[str, Any]:
         m_board = re.search(r"\bzteboot\.zte_boardid=(\d+)\b", evidence_text)
         if m_board:
             board_id = m_board.group(1)
-    active_os = "openwrt" if fields.get("model") == "f50pro" and fields.get("openwrt_id") else "UNKNOWN"
-    usb_mode = fields.get("usb_mode") or ""
-    usb_get_raw = fields.get("usb_get") or ""
-    if usb_get_raw.startswith("{"):
-        try:
-            ujson = json.loads(usb_get_raw)
-            live_mode = str(ujson.get("net_current") or ujson.get("net_mode") or "").strip().lower()
-            if live_mode and live_mode != "unknown":
-                usb_mode = live_mode
-        except json.JSONDecodeError:
-            pass
+    is_openwrt = fields.get("model") == "f50pro" and fields.get("openwrt_id", "").lower() == "openwrt"
+    active_os = "openwrt" if is_openwrt else "UNKNOWN"
     out_info = {
         "model": fields.get("model") or "UNKNOWN",
         "board_id": board_id or "UNKNOWN",
@@ -136,8 +138,9 @@ def _parse_openwrt_boot_evidence(out: str) -> dict[str, Any]:
         "button_long": fields.get("button_long") or "",
         "rootfs_df": df_line,
     }
-    if usb_mode:
-        out_info["usb_mode"] = usb_mode
+    out_info["usb_mode"] = live_usb_mode(fields.get("usb_get", ""))
+    if (fields.get("uptime") or "").isdigit():
+        out_info["uptime_s"] = int(fields["uptime"])
     return out_info
 
 
@@ -189,9 +192,9 @@ def _probe_openwrt(
             except (ValueError, RuntimeError, OSError):
                 report.update(reachable=True, plan_identity_verified=False)
                 return report
-        _, out, _ = ssh_run(
+        rc, out, _ = ssh_run(
             ssh,
-            "printf 'model=%s\\nboard_id=%s\\nwifi_device=%s\\nopenwrt_id=%s\\ncmdline=%s\\nbootargs=%s\\nlinux_slot=%s\\nandroid_slot=%s\\nbutton_long=%s\\nusb_get=%s\\nusb_mode=%s\\n' "
+            "printf 'model=%s\\nboard_id=%s\\nwifi_device=%s\\nopenwrt_id=%s\\ncmdline=%s\\nbootargs=%s\\nlinux_slot=%s\\nandroid_slot=%s\\nbutton_long=%s\\nusb_get=%s\\nuptime=%s\\n' "
             "\"$(cat /etc/mu300/model 2>/dev/null)\" "
             "\"$(cat /proc/driver/board_id 2>/dev/null)\" "
             "\"$(uci -q get unisoc_modem.main.wifi_device 2>/dev/null)\" "
@@ -201,69 +204,188 @@ def _probe_openwrt(
             "\"$(cat /run/mu300/linux-slot 2>/dev/null || true)\" "
             "\"$(cat /run/mu300/android-slot 2>/dev/null || true)\" "
             "\"$(uci -q get unisoc_modem.main.f50pro_button_long 2>/dev/null)\" "
-            "\"$(/usr/libexec/unisoc-modem/device-usb get 2>/dev/null || true)\" "
-            "\"$(m=$(sed -n 's/^mode=//p' /etc/unisoc-modem/usb-boot.conf 2>/dev/null | head -n 1); [ -n \"$m\" ] && printf '%s' \"$m\" || uci -q get u30pro.usb.mode || true)\" && "
+            f"{USB_STATUS_FIELD}"
+            "\"$(cut -d. -f1 /proc/uptime 2>/dev/null)\" && "
             "(df -k / /mnt/mu300-disk 2>/dev/null || df /) | tail -n 1",
             check=False,
         )
+        if rc:
+            report["error"] = "Incomplete OpenWrt boot evidence"
+            return report
         parsed = _parse_openwrt_boot_evidence(out)
         report["reachable"] = True
         report.update(parsed)
+        # After a start SSH answers before the web page and OpenClash do.
+        ready_by = time.monotonic() + max(0, _SERVICES_READY_S - parsed.get("uptime_s", _SERVICES_READY_S))
         if check_openclash:
-            oc_rc, oc_out, _ = ssh_run(
-                ssh,
-                "L_SOCK=\"$( (command -v ss >/dev/null 2>&1 && ss -tuln || netstat -lunt) 2>/dev/null || true )\"; "
-                "printf 'p9090=%s\\np7874=%s\\ndns_srv=%s\\ncfg=%s\\n' "
-                "\"$(printf '%s\\n' \"$L_SOCK\" | grep -E '(:|:::)9090([[:space:]]|$)' | head -n 1)\" "
-                "\"$(printf '%s\\n' \"$L_SOCK\" | grep -E '(:|:::)7874([[:space:]]|$)' | head -n 1)\" "
-                "\"$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null || true)\" "
-                "\"$(uci -q get openclash.config.config_path 2>/dev/null || true)\"",
-                check=False,
-            )
-            oc_fields: dict[str, str] = {}
-            for ln in oc_out.splitlines():
-                if "=" in ln:
-                    k, v = ln.split("=", 1)
-                    oc_fields[k.strip()] = v.strip()
-            has_structured = "p9090" in oc_fields or "dns_srv" in oc_fields
-            has_9090 = (":9090" in oc_fields.get("p9090", "")) or (":9090" in oc_out and not has_structured)
-            has_7874 = ":7874" in oc_fields.get("p7874", "")
-            dns_srv = oc_fields.get("dns_srv", "")
-            dns_points_7874 = "#7874" in dns_srv
-            report["openclash_9090_listening"] = has_9090
-            report["openclash_dns_7874_listening"] = has_7874
-            report["openclash_dnsmasq_servers"] = dns_srv
-            report["openclash_config_path"] = oc_fields.get("cfg", "")
-            if oc_rc != 0 or not oc_out.strip():
-                report["openclash_dns_ok"] = False
-            else:
-                report["openclash_dns_ok"] = (not dns_points_7874) or has_7874
+            _until(lambda: _probe_openclash(ssh, report), ready_by)
+    except Exception as exc:  # the link broke off, or the device restarted: that is a result too
+        first_line = (str(exc).splitlines() or [""])[0][:200]
+        report.update(reachable=False, error=_redact_secret(f"SSH broke off during the check: {type(exc).__name__}: {first_line}", auth_ctx.password))
+        return report
     finally:
         ssh.close()
 
+    _until(lambda: _probe_luci(host, report), ready_by)
+    return report
+
+
+_SERVICES_READY_S = 180
+
+
+def _until(ready: Callable[[], bool], deadline: float) -> None:
+    while not ready() and time.monotonic() < deadline:
+        time.sleep(3)
+
+
+def _probe_openclash(ssh, report: dict[str, Any]) -> bool:
+    oc_rc, oc_out, _ = ssh_run(
+        ssh,
+        "L_SOCK=\"$( (command -v ss >/dev/null 2>&1 && ss -tuln || netstat -lunt) 2>/dev/null || true )\"; "
+        "printf 'p9090=%s\\np7874=%s\\ndns_srv=%s\\n' "
+        "\"$(printf '%s\\n' \"$L_SOCK\" | grep -E '(:|:::)9090([[:space:]]|$)' | head -n 1)\" "
+        "\"$(printf '%s\\n' \"$L_SOCK\" | grep -E '(:|:::)7874([[:space:]]|$)' | head -n 1)\" "
+        "\"$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null || true)\"",
+        check=False,
+    )
+    oc_fields: dict[str, str] = {}
+    for ln in oc_out.splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            oc_fields[k.strip()] = v.strip()
+    has_structured = "p9090" in oc_fields or "dns_srv" in oc_fields
+    has_9090 = (":9090" in oc_fields.get("p9090", "")) or (":9090" in oc_out and not has_structured)
+    has_7874 = ":7874" in oc_fields.get("p7874", "")
+    dns_srv = oc_fields.get("dns_srv", "")
+    dns_points_7874 = "#7874" in dns_srv
+    report["openclash_9090_listening"] = has_9090
+    report["openclash_dns_7874_listening"] = has_7874
+    report["openclash_dnsmasq_servers"] = dns_srv
+    if oc_rc != 0 or not oc_out.strip():
+        report["openclash_dns_ok"] = False
+    else:
+        report["openclash_dns_ok"] = (not dns_points_7874) or has_7874
+    return has_9090 and report["openclash_dns_ok"]
+
+
+_LUCI_MARKUP = re.compile(
+    r"""<!--.*?-->|<!doctype\s+[^<>]*>|<([a-z][\w:-]*)(?=[\s/>])((?:[^<>"']|"[^"]*"|'[^']*')*)>|<([a-z!])""",
+    re.I | re.S,
+)
+_LUCI_ATTR = re.compile(r"""([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?""")
+
+
+def _luci_tags(body: str):
+    """Scan only the bounded login-page subset. ABI 2 Windows lacks html.parser."""
+    pos = 0
+    while match := _LUCI_MARKUP.search(body, pos):
+        pos = match.end()
+        if match[3]:
+            raise ValueError("Incomplete LuCI markup")
+        if not match[1]:
+            continue
+        tag = match[1].lower()
+        if tag in ("script", "style", "textarea", "title"):
+            end = re.compile(r"</" + tag + r"\s*>", re.I).search(body, pos)
+            if not end:
+                raise ValueError("Incomplete LuCI raw text")
+            pos = end.end()
+        if tag not in ("script", "base", "form", "input", "button", "meta"):
+            continue
+        attrs = {}
+        for field in _LUCI_ATTR.finditer(match[2]):
+            key = field[1].lower()
+            if key in attrs:
+                raise ValueError("Ambiguous LuCI attribute")
+            value = field[2] or field[3] or field[4] or ""
+            if key in ("action", "href", "formaction", "http-equiv", "content", "src"):
+                value = value.replace("&amp;", "&")
+                if re.search(r"&(?:#|\w+;)", value):
+                    raise ValueError("Ambiguous LuCI destination")
+            attrs[key] = value
+        yield tag, attrs
+
+
+def _probe_luci(host: str, report: dict[str, Any]) -> bool:
+
+    for key in ("luci_http_status", "luci_http_error"):
+        report.pop(key, None)
+    # A live probe always records a verdict, including on a short or failed read.
+    report["luci_login_detected"] = False
+    url = f"http://{host}/"
+    expected_host = urllib.parse.urlsplit(url).hostname
+
+    def local_path(location: str) -> str:
+        if "\\" in location or location.strip().startswith("///"):
+            return ""
+        target = urllib.parse.urlsplit(urllib.parse.urljoin(url, location))
+        if not _local_http_target(target, expected_host):
+            return ""
+        return target.path or "/"
+
+    def points_to_luci(location: str) -> bool:
+        path = local_path(location)
+        return path == "/cgi-bin/luci" or path.startswith("/cgi-bin/luci/")
+
+    def login_page(body: str) -> bool:
+        detected = False
+        fields: set[str] = set()
+        for tag, attr in _luci_tags(body):
+            # Check every destination, even after seeing a valid login page.
+            dest = attr.get({"base": "href", "form": "action", "input": "formaction",
+                             "button": "formaction"}.get(tag, ""), "")
+            if tag == "meta" and attr.get("http-equiv", "").strip().lower() == "refresh":
+                redirect = re.fullmatch(r"\s*\d+(?:\.\d+)?\s*[;,]\s*(?:url\s*=\s*)?(.+)", attr.get("content", ""), re.I | re.S)
+                if not redirect:
+                    return False
+                dest = redirect[1].strip().strip("'\"")
+            if dest and not local_path(dest):
+                return False
+            if tag in ("meta", "form") and dest and points_to_luci(dest):
+                detected = True
+            if tag == "script" and local_path(attr.get("src", "")) == "/luci-static/resources/luci.js":
+                detected = True
+            if tag == "input":
+                fields.add(attr.get("name", ""))
+        return detected or {"luci_username", "luci_password"}.issubset(fields)
+
     try:
-        url = f"http://{host}/"
+        request = urllib.request.urlopen
         if urllib.request.urlopen is _ORIG_URLOPEN:
-            opener = urllib.request.build_opener(
+            request = urllib.request.build_opener(
                 urllib.request.ProxyHandler({}),
                 _SameHostRedirectHandler(host),
-            )
-            with opener.open(url, timeout=5) as resp:
-                report["luci_http_status"] = resp.status
-        else:
-            with urllib.request.urlopen(url, timeout=5) as resp:
-                report["luci_http_status"] = resp.status
-    except urllib.error.HTTPError as exc:
-        report["luci_http_status"] = exc.code
-        if exc.code == 403:
-            try:
-                body = exc.read(4096).decode("utf-8", errors="replace").lower()
-            except Exception:
-                body = ""
-            report["luci_login_detected"] = any(tok in body for tok in ("luci", "sysauth", "openwrt"))
+            ).open
+        try:
+            response = request(url, timeout=5)
+        except urllib.error.HTTPError as exc:
+            response = exc  # LuCI can serve the login page with HTTP 403.
+        with response as resp:
+            report["luci_http_status"] = resp.status
+            final_url = getattr(resp, "url", None)
+            if isinstance(final_url, str) and final_url:
+                if not local_path(final_url):
+                    return False
+                url = urllib.parse.urljoin(url, final_url)
+            # urllib raises HTTPError on an exhausted redirect loop, even to a valid path.
+            if resp.status == 302 and not isinstance(resp, urllib.error.HTTPError):
+                report["luci_login_detected"] = points_to_luci(resp.headers.get("Location", ""))
+            elif resp.status in (200, 403):
+                body = resp.read(32769)
+                report["luci_login_detected"] = len(body) <= 32768 and login_page(body.decode("utf-8", errors="replace"))
     except Exception as exc:
         report["luci_http_error"] = str(exc)
-    return report
+    return _luci_answers(report)
+
+
+def _luci_answers(openwrt: dict[str, Any]) -> bool:
+    if openwrt.get("luci_http_error"):
+        return False
+    status = openwrt.get("luci_http_status")
+    # Legacy callers supplied only a status for 200/302. Never override explicit negative evidence.
+    if status in (200, 302) and "luci_login_detected" not in openwrt:
+        return True
+    return status in (200, 302, 403) and openwrt.get("luci_login_detected") is True
 
 
 def _probe_android(
@@ -302,9 +424,12 @@ def _probe_android(
         except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
             info["plan_identity_verified"] = False
             return info
-    su_bin = resolve_android_su_bin(adb_exe, serial=serial)
+    try:
+        su_bin = resolve_android_su_bin(adb_exe, serial=serial)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        su_bin = "su"
     q_id = shlex.quote("id -u")
-    q_ports = shlex.quote("ss -tln | grep -E ':(2333|1146) ' || true")
+    q_ports = shlex.quote(ANDROID_SERVICE_LISTENERS)
     for key, args in (
         ("slot_suffix", ["shell", "getprop", "ro.boot.slot_suffix"]),
         ("boot_completed", ["shell", "getprop", "sys.boot_completed"]),
@@ -312,6 +437,7 @@ def _probe_android(
         ("usb_state", ["shell", "getprop", "sys.usb.state"]),
         ("su_id", ["shell", f"{su_bin} -c {q_id}"]),
         ("ports", ["shell", f"{su_bin} -c {q_ports}"]),
+        ("processes", ["shell", f"{su_bin} -c {shlex.quote(ANDROID_SERVICE_PROCESSES)}"]),
     ):
         try:
             r = subprocess.run(
@@ -325,6 +451,9 @@ def _probe_android(
             continue
         if r.returncode == 0:
             info[key] = r.stdout.strip()
+    listeners = info.get("ports", "")
+    info["ufi_services_verified"] = android_services_verified(listeners, info.pop("processes", ""))
+    info["ports"] = android_service_endpoints(listeners)
     if info.get("slot_suffix") not in ("_a", "_b"):
         info["slot_suffix"] = "UNKNOWN"
     return info
@@ -338,6 +467,7 @@ def evaluate_e2e_checks(
     android: dict[str, Any],
     check_openclash: bool = False,
     expected_active_os: str = "auto",
+    expected_usb_net_mode: str = "auto",
     expected_openwrt_slot: str = "_b",
     expected_android_slot: str = "_a",
 ) -> dict[str, Any]:
@@ -353,6 +483,11 @@ def evaluate_e2e_checks(
 
     if host_routes.get("usb_default_route_leak"):
         checks["host_route_isolation"] = _rec("FAIL", "USB default gateway leak detected")
+    elif prof and not need_ow and host_routes.get("audit_incomplete"):
+        checks["host_route_isolation"] = _rec(
+            "NOT_TESTED",
+            f"Host routes could not be checked: {host_routes.get('warning') or 'missing route inspection tool'}",
+        )
     elif prof and not need_ow:
         checks["host_route_isolation"] = _rec(
             "NOT_APPLICABLE",
@@ -377,8 +512,8 @@ def evaluate_e2e_checks(
         test_ow, test_an = True, False
     elif expected_active_os == "android":
         test_ow, test_an = False, True
-    elif prof and prof["openwrt"] and prof["android_root"]:
-        # Profile 3 (3-dual-full): whichever slot is currently booted is actively required; the other cannot respond simultaneously.
+    elif need_ow and need_and:
+        # Profile 3 (3-dual-full), or no profile given: whichever slot is currently booted is actively required; the other cannot respond simultaneously.
         if ow_reachable and not an_reachable:
             test_ow, test_an = True, False
         elif an_reachable and not ow_reachable:
@@ -389,6 +524,13 @@ def evaluate_e2e_checks(
         test_ow, test_an = need_ow, need_and
 
     # 1. OpenWrt checks
+    validate_usb_net_request(expected_usb_net_mode, False)
+    if need_ow and test_ow and expected_usb_net_mode not in ("auto", "preserve"):
+        actual = openwrt.get("usb_mode") or "unknown"
+        checks["openwrt_usb_net_mode"] = _rec(
+            "PASS" if ow_reachable and actual == expected_usb_net_mode else "FAIL",
+            f"usb_mode={actual} (expected {expected_usb_net_mode})",
+        )
     if not need_ow:
         checks["openwrt_ssh"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
         checks["openwrt_slot_b"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
@@ -408,7 +550,9 @@ def evaluate_e2e_checks(
             checks["openclash_9090"] = _rec("FAIL" if check_openclash else "NOT_APPLICABLE", "OpenWrt unreachable")
         else:
             model_val = openwrt.get("model")
-            model_ok = (model_val == "f50pro") if ("model" in openwrt) else (openwrt.get("active_os") == "openwrt")
+            # Live probes derive active_os from both the model and /etc/openwrt_release.
+            # Older summaries only carried active_os.
+            model_ok = openwrt.get("active_os") == "openwrt" and ("model" not in openwrt or model_val == "f50pro")
             checks["openwrt_ssh"] = _rec(
                 "PASS" if model_ok else "FAIL",
                 f"active_os={openwrt.get('active_os')} model={model_val}" if "model" in openwrt else f"active_os={openwrt.get('active_os')}",
@@ -420,7 +564,7 @@ def evaluate_e2e_checks(
             )
             luci_status = openwrt.get("luci_http_status")
             luci_login = openwrt.get("luci_login_detected")
-            luci_ok = luci_status in (200, 302) or (luci_status == 403 and luci_login is True)
+            luci_ok = _luci_answers(openwrt)
             luci_detail = f"http_status={luci_status or openwrt.get('luci_http_error')}"
             if luci_status == 403:
                 luci_detail += " (luci_login_detected=true)" if luci_login is True else " (403 without LuCI login page)"
@@ -444,22 +588,30 @@ def evaluate_e2e_checks(
     # 2. Android Root / UFI-TOOLS checks
     if not need_and:
         checks["android_adb"] = _rec("NOT_APPLICABLE", "Profile leaves stock Android untouched / not required")
+        checks["android_boot_completed"] = _rec("NOT_APPLICABLE", "Profile does not require Android checks")
         checks["android_slot_a"] = _rec("NOT_APPLICABLE", "Profile does not require Android root checks")
         checks["android_su_root"] = _rec("NOT_APPLICABLE", "Profile does not require Android root checks")
         checks["android_ufi_services"] = _rec("NOT_APPLICABLE", "Profile does not require UFI-TOOLS")
     elif not test_an:
         checks["android_adb"] = _rec("NOT_TESTED", f"Target is currently booted into OpenWrt {expected_openwrt_slot}")
+        checks["android_boot_completed"] = _rec("NOT_TESTED", "Inactive Android slot")
         checks["android_slot_a"] = _rec("NOT_TESTED", f"Target is currently booted into OpenWrt {expected_openwrt_slot}")
         checks["android_su_root"] = _rec("NOT_TESTED", f"Target is currently booted into OpenWrt {expected_openwrt_slot}")
         checks["android_ufi_services"] = _rec("NOT_TESTED", f"Target is currently booted into OpenWrt {expected_openwrt_slot}")
     else:
         if not an_reachable:
             checks["android_adb"] = _rec("FAIL", str(android.get("reason") or "Android ADB unreachable"))
+            checks["android_boot_completed"] = _rec("FAIL", "Android ADB unavailable")
             checks["android_slot_a"] = _rec("FAIL", "Android ADB unavailable")
             checks["android_su_root"] = _rec("FAIL", "Android ADB unavailable")
             checks["android_ufi_services"] = _rec("FAIL", "Android ADB unavailable")
         else:
             checks["android_adb"] = _rec("PASS", "ADB device online")
+            boot_completed = android.get("boot_completed")
+            checks["android_boot_completed"] = _rec(
+                "PASS" if boot_completed == "1" else "FAIL",
+                f"sys.boot_completed={boot_completed or 'unavailable'} (expected 1)",
+            )
             slot_a_ok = android.get("slot_suffix") == expected_android_slot
             checks["android_slot_a"] = _rec(
                 "PASS" if slot_a_ok else "FAIL",
@@ -468,8 +620,15 @@ def evaluate_e2e_checks(
             su_ok = str(android.get("su_id", "")).strip() == "0"
             checks["android_su_root"] = _rec("PASS" if su_ok else "FAIL", f"su_id={android.get('su_id')!r}")
             ports_txt = str(android.get("ports", ""))
-            ports_ok = (":2333" in ports_txt) and (":1146" in ports_txt)
-            checks["android_ufi_services"] = _rec("PASS" if ports_ok else "FAIL", "Ports :2333/:1146 listening" if ports_ok else f"Missing listening ports ({ports_txt!r})")
+            if not re.search(r":2333(?=\s|$)", ports_txt) or not re.search(r":1146(?=\s|$)", ports_txt):
+                services = _rec("FAIL", "Missing listener on :2333 or :1146")
+            elif not ttyd_listeners_are_bound(ports_txt):
+                services = _rec("FAIL", "Wildcard or unverified bind address on ttyd :1146")
+            elif android.get("ufi_services_verified") is not True:
+                services = _rec("FAIL", "Unverified UFI-TOOLS or hardened ttyd listener ownership")
+            else:
+                services = _rec("PASS", "Verified UFI-TOOLS :2333 and hardened ttyd :1146 listeners")
+            checks["android_ufi_services"] = services
 
     any_fail = any(c["status"] == "FAIL" for c in checks.values())
     any_target_pass = any(k != "host_route_isolation" and c["status"] == "PASS" for k, c in checks.items())
@@ -488,6 +647,7 @@ def verify_environment(
     credentials_file: Path | None = None,
     profile_id: str | None = None,
     expected_active_os: str = "auto",
+    expected_usb_net_mode: str = "auto",
     tools_dir: Path = DEFAULT_TOOLS_DIR,
     check_openclash: bool = False,
     serial: str | None = None,
@@ -562,7 +722,7 @@ def verify_environment(
     need_an = (profile is None or profile["android_root"]) and expected_active_os != "openwrt"
     if not (need_ow or need_an):
         raise ValueError("Expected active OS is outside the selected profile")
-    include_android_usb = bool(profile and profile["android_root"])
+    include_android_usb = need_an or bool(profile and profile["android_root"])
     host_routes = audit_default_routes(include_zte_android=include_android_usb)
     ow = _probe_openwrt(openwrt_host, ctx, check_openclash, plan=plan_obj) if need_ow else {}
     if exp_ow is None or exp_and is None:
@@ -599,6 +759,7 @@ def verify_environment(
         android=an,
         check_openclash=check_openclash,
         expected_active_os=active_os,
+        expected_usb_net_mode=expected_usb_net_mode,
         expected_openwrt_slot=eff_ow,
         expected_android_slot=eff_and,
     )
@@ -622,7 +783,7 @@ def verify_environment(
         "profile": profile_id,
         "auth_context": ctx.to_public_metadata(),
         "checks": verdict["checks"],
-        "host_routes": host_routes,
+        "host_routes": public_route_audit(host_routes),
         "openwrt": ow,
         "android": an,
     }

@@ -94,6 +94,10 @@ def test_text_copied_from_the_local_log_does_not_leak_the_rest_of_a_path(path: s
         "/opt/mu300/bin/mu300-next-boot failed",
         "https://github.com/tanjiu90/f50pro-dualboot-kit returned 404",
         "serial port COM6 busy",
+        "请检查密码是否正确",
+        "SSH host key verification failed",
+        "no device",
+        "USB2 device disconnected",
         "干跑预览失败（exit=1）",
     ],
 )
@@ -105,6 +109,98 @@ def test_paths_keep_only_recognised_file_names() -> None:
     assert ir.sanitize_public_text(r"missing D:\a b\boot_a") == "missing <PATH>/boot_a"
     assert ir.sanitize_public_text(r"bad D:\a b\flash_plan.json") == "bad <PATH>/flash_plan.json"
     assert ir.sanitize_public_text(r"bad D:\a b\张三的照片.zip") == "bad <PATH>"
+
+
+@pytest.mark.parametrize("path", [
+    "C:" r"\Users\O'SampleName\backup\boot_a", r"D:\O'SampleName\backup\boot_a",
+    r"\\store\O'SampleName\backup\boot_a", "/home/O'SampleName/backup/boot_a",
+])
+def test_apostrophe_in_path_does_not_expose_a_name(path):
+    for raw in (f"missing {path}", str(FileNotFoundError(2, "missing", path))):
+        local = sanitize_diagnostic_text(raw)
+        for clean in (local, ir.sanitize_public_text(raw), ir.sanitize_public_text(local)):
+            assert "SampleName" not in clean and "missing" in clean
+        assert "boot_a" in ir.sanitize_public_text(raw)
+
+
+@pytest.mark.parametrize("message", [
+    "adb shell failed rc=1: adb: device 'Sample123' not found",
+    'adb: device "Sample123" not found',
+    "adb -s Sample123 shell failed",
+    "Command '['adb.exe', '-s', 'Sample123', 'shell']' timed out",
+])
+def test_local_worker_log_hides_adb_serial(message):
+    clean = sanitize_diagnostic_text(message)
+    assert "Sample123" not in clean and "adb" in clean
+    assert sanitize_diagnostic_text(clean) == clean
+    envelope = sanitize_diagnostic_text(json.dumps({"message": message}))
+    assert json.loads(envelope)["message"] == clean
+
+
+@pytest.mark.parametrize(("line", "masked"), [
+    ("wireless.@wifi-iface[0].key='SampleFirst SampleTail!'", "wireless.@wifi-iface[0].key=<REDACTED>"),
+    ("uci set wireless.default_radio0.key='SampleFirst SampleTail!'", "uci set wireless.default_radio0.key=<REDACTED>"),
+    ("    option key 'SampleFirst SampleTail!'", "    option key <REDACTED>"),
+    ("option ssid 'SampleFirst SampleTail!'", "option ssid <REDACTED>"),
+    ("wireless.default_radio0.ssid='SampleFirst SampleTail!'", "wireless.default_radio0.ssid=<REDACTED>"),
+    ("ssid=SampleFirst SampleTail!", "ssid=<REDACTED>"),
+    ("WiFi password=SampleFirst SampleTail!", "WiFi password=<REDACTED>"),
+    ("我的密码是 SampleFirst SampleTail!", "我的密码是 <REDACTED>"),
+    ("密码 SampleFirst SampleTail!", "密码 <REDACTED>"),
+    ("管理员口令为SampleFirst SampleTail!", "管理员口令为<REDACTED>"),
+    ("ZTE9A8B7C\tdevice product:MU3356 model:MU3356", "<SERIAL>\tdevice product:MU3356 model:MU3356"),
+    ("SampleABC       offline transport_id:2", "<SERIAL>       offline transport_id:2"),
+    ("SampleABC offline", "<SERIAL> offline"),
+    ("SampleABC\trescue", "<SERIAL>\trescue"),
+    ("SampleABC\tno permissions (check udev rules)", "<SERIAL>\tno permissions (check udev rules)"),
+    ("SampleABC device model:MU3356", "<SERIAL> device model:MU3356"),
+    ("ZTE9A8B7C unauthorized", "<SERIAL> unauthorized"),
+])
+def test_pasted_log_is_scrubbed_in_worker_and_prefilled_issue(line: str, masked: str) -> None:
+    # The pasted log may belong to a different session, with no known secrets.
+    message = f"setup failed\n{line}\nnext diagnostic"
+    expected = f"setup failed\n{masked}\nnext diagnostic"
+    for scrub in (sanitize_diagnostic_text, ir.sanitize_public_text):
+        clean = scrub(message)
+        assert clean == expected
+        assert scrub(clean) == clean
+        envelope = scrub(json.dumps({"message": message, "ok": False}))
+        assert json.loads(envelope) == {"message": clean, "ok": False}
+        assert scrub(envelope) == envelope
+
+    url = ir.build_issue_url("setup", ir.sanitize_public_text(ir.sanitize_public_text(message)))
+    assert url is not None
+    assert urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["body"] == [expected]
+
+
+@pytest.mark.parametrize("scrub", [sanitize_diagnostic_text, ir.sanitize_public_text])
+def test_empty_ssid_warning_is_preserved_only_without_a_value(scrub):
+    warning = "“SSID：”不能为空"
+    assert scrub(warning + "\nnext diagnostic") == warning + "\nnext diagnostic"
+    for pasted in (warning + " SamplePrivate", "“SSID：”SamplePrivate”"):
+        assert "SamplePrivate" not in scrub(pasted)
+        assert "SamplePrivate" not in scrub(json.dumps({"message": pasted}))
+
+
+@pytest.mark.parametrize("scrub", [sanitize_diagnostic_text, ir.sanitize_public_text])
+@pytest.mark.parametrize("label", ["wireless.@wifi-iface[0].key", "wireless.default_radio0.key1",
+                                    "wireless.radio0.ssid", "option key"])
+def test_nested_uci_json_masks_the_value_only(scrub, label):
+    message = json.dumps({label: "SampleFirst SampleTail!", "ok": True})
+    envelope = scrub(json.dumps({"message": message, "rc": 1}))
+    assert json.loads(json.loads(envelope)["message"]) == {label: "<REDACTED>", "ok": True}
+    assert scrub(envelope) == envelope
+
+
+@pytest.mark.parametrize("scrub", [sanitize_diagnostic_text, ir.sanitize_public_text])
+def test_worker_message_masks_both_config_lines_and_embedded_json(scrub) -> None:
+    message = "option key 'SampleFirst'\nSampleABC\tdevice\n" + json.dumps({"password": "SampleTail", "ok": False})
+    envelope = scrub(json.dumps({"message": message, "rc": 1}))
+    event = json.loads(envelope)
+    first, second, detail = event["message"].splitlines()
+    assert first == "option key <REDACTED>" and second == "<SERIAL>\tdevice"
+    assert json.loads(detail) == {"password": "<REDACTED>", "ok": False} and event["rc"] == 1
+    assert scrub(envelope) == envelope
 
 
 def test_form_secrets_and_machine_names_are_removed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -220,6 +316,25 @@ def test_exported_report_contains_failure_and_real_model(monkeypatch: pytest.Mon
     assert data["last_failure"]["message"] == "name 'json' is not defined"
     assert (data["usb_radar"]["webui_model"], data["usb_radar"]["webui_version"]) == ("MU3353", "BD_CNMU3353V1.0.0B12")
     assert ir.collect_host_facts(tmp_path)["设备"] == "MU3353 / BD_CNMU3353V1.0.0B12"
+
+
+@pytest.mark.parametrize("secrets", [[], ["true", "null", "ok", "usb"]])
+def test_export_masks_values_without_corrupting_json(monkeypatch, secrets):
+    monkeypatch.setattr("gui.diagnostics.detect_usb_device_state", lambda **kw: {})
+    monkeypatch.setattr("gui.diagnostics.inspect_unisoc_drivers", lambda: {})
+    monkeypatch.setattr("gui.diagnostics.check_disk_space", lambda path: {"ok": True})
+    monkeypatch.setattr("gui.diagnostics.is_windows_admin", lambda: False)
+    failure = ir.describe_failure(**{**JSON_ERROR, "message": "Unsafe spd_dump token: 'SampleTail'\nnext diagnostic"})
+    report = build_sanitized_diagnostic_report(
+        kit_version="v1.4.1", workspace_dir=Path("example"), log_tail="",
+        failure=failure, secrets=[*secrets, "SampleSecret"],
+        last_diag={"code": "SampleSecret"},
+    )
+    assert "SampleTail" not in report and "SampleSecret" not in report
+    data = json.loads(report.split("\n", 1)[1])
+    assert data["disk"]["ok"] is True and data["usb_radar"]["webui_model"] is None
+    assert data["last_failure"]["message"].endswith("<REDACTED>\nnext diagnostic")
+    assert data["last_failure"]["where"] == JSON_ERROR["where"]
 
 
 def test_missed_reboot_names_the_unsupported_model(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -395,3 +510,115 @@ def test_gui_failure_without_worker_exception_keeps_summary_and_last_line(monkey
         assert app._last_failure["message"] == "磁盘剩余空间不足：仅剩 3 GB"
 
     _run_gui_hook(monkeypatch, tmp_path, hook)
+
+
+@pytest.mark.parametrize("label", ["password: ", "wifi_password=", "PSK：", "--root-password "])
+def test_unquoted_multitoken_credentials_do_not_escape_reports(label):
+    from brom_backup import _sanitize_operational_log_line
+
+    raw = label + "SampleFirst SampleTail!\nnext diagnostic"
+    for scrub in (sanitize_diagnostic_text, ir.sanitize_public_text, _sanitize_operational_log_line):
+        result = scrub(raw)
+        assert "SampleFirst" not in result and "SampleTail" not in result
+        assert "next diagnostic" in result
+
+
+def test_diagnostic_json_with_freeform_password_stays_parseable():
+    raw = json.dumps({"error": "password: SampleFirst SampleTail", "ok": True})
+    assert json.loads(sanitize_diagnostic_text(raw)) == {"error": "password: <REDACTED>", "ok": True}
+
+
+@pytest.mark.parametrize("value", [r'"demo\"part SampleTail"', '"demo SampleTail', '“demo SampleTail”',
+                                   "'demo SampleTail", "”demo SampleTail”"])
+def test_local_diagnostic_quoted_password_does_not_leak_tail(value):
+    for label in ("password: ", "--root-password ", "wifi_password="):
+        message = label + value + "\nnext diagnostic"
+        for scrub in (sanitize_diagnostic_text, ir.sanitize_public_text):
+            clean = scrub(message)
+            assert "SampleTail" not in clean and "demo" not in clean
+            assert "next diagnostic" in clean
+
+
+@pytest.mark.parametrize("message", ['{"password":"demo SampleTail', "{'wifi_password': 'demo SampleTail",
+                                     '"password": “demo SampleTail”', "密码：”demo SampleTail”"])
+def test_incomplete_log_record_masks_the_entire_credential(message):
+    from brom_backup import _sanitize_operational_log_line
+
+    for scrub in (sanitize_diagnostic_text, _sanitize_operational_log_line, ir.sanitize_public_text):
+        clean = scrub(message + "\nnext diagnostic")
+        assert "SampleTail" not in clean and "next diagnostic" in clean
+
+
+@pytest.mark.parametrize("key", ["wifi-password", "root-password", "webui-password", "密码", "口令", "wifi_key"])
+@pytest.mark.parametrize("clean", [sanitize_diagnostic_text, ir.sanitize_public_text])
+def test_json_secret_fields_are_redacted_even_when_escaped(key, clean):
+    raw = json.dumps([{"details": {key: 'example "SampleTail"', "status": "ok"}}])
+    from brom_backup import _sanitize_operational_log_line
+
+    assert "SampleTail" not in _sanitize_operational_log_line(raw)
+    text = clean(raw)
+    assert "SampleTail" not in text and "example" not in text
+    if clean is sanitize_diagnostic_text:
+        assert json.loads(text)[0]["details"]["status"] == "ok"
+
+
+def test_json_escaped_key_and_structured_secret():
+    raw = r'{"wi\u0066i\u002dpassword":["SampleTail"],"ok":true}'
+    for clean in (ir.sanitize_public_text, sanitize_diagnostic_text):
+        assert "SampleTail" not in clean(raw)
+
+
+@pytest.mark.parametrize("raw", [
+    r'{"admin_pass\u0077ord":"SampleTail"}',
+    r'{"wifi_passwd":"SampleTail"}',
+    r'{"wifi-key":"SampleTail"}',
+    r'{"\u5bc6\u7801":trueSampleTail}',
+    json.dumps({"error": json.dumps({"密码": "SampleTail"})}),
+    json.dumps({"error": json.dumps({"password": "SampleTail"})}),
+])
+def test_nested_and_escaped_password_labels(raw):
+    from brom_backup import _sanitize_operational_log_line
+
+    for clean in (ir.sanitize_public_text, sanitize_diagnostic_text, _sanitize_operational_log_line):
+        assert "SampleTail" not in clean(raw)
+
+
+@pytest.mark.parametrize("raw", [
+    json.dumps({"wifiPassword": "SampleTail", "ok": True}),
+    json.dumps({"webuiPassword": "SampleTail", "ok": True}),
+    json.dumps({"rootPassword": "SampleTail", "ok": True}),
+    json.dumps({"wifi_passphrase": "SampleTail", "ok": True}),
+    json.dumps({"wifi密码": "SampleTail", "ok": True}),
+    json.dumps({"error": "密码: SampleTail", "ok": True}),
+    r'{"error":"\u0070assword: SampleTail","ok":true}',
+    r'{"error":"--wifi-\u0070assword SampleTail","ok":true}',
+    json.dumps({"message": json.dumps({"error": "密码：SampleTail"}), "ok": True}),
+])
+def test_password_names_and_escaped_error_values(raw):
+    from brom_backup import _sanitize_operational_log_line
+
+    for clean in (sanitize_diagnostic_text, ir.sanitize_public_text, _sanitize_operational_log_line):
+        assert "SampleTail" not in clean(raw)
+        assert "SampleTail" not in clean("worker: " + raw)
+    assert json.loads(sanitize_diagnostic_text(raw))["ok"] is True
+
+
+@pytest.mark.parametrize("label", ["wifiPassword=", "adminPassword: ", "wifi密码：", r"\u5bc6\u7801: ",
+                                   r"wifi\u0050assword: ", r"\u0070assword\u003a "])
+def test_plain_or_multiply_escaped_credentials(label):
+    from brom_backup import _sanitize_operational_log_line
+
+    text = label + "SampleTail"
+    for clean in (sanitize_diagnostic_text, ir.sanitize_public_text, _sanitize_operational_log_line):
+        assert "SampleTail" not in clean(text)
+        assert "SampleTail" not in clean(json.dumps({"message": text}))
+        assert "next line" in clean(text + "\nnext line")
+
+
+@pytest.mark.parametrize("clean", [sanitize_diagnostic_text, ir.sanitize_public_text])
+def test_nested_password_json_survives_repeated_scrubbing(clean):
+    raw = json.dumps({"message": json.dumps({"wifiPassword": "SampleTail", "ok": True})})
+    result = clean(raw)
+    assert clean(result) == result
+    assert json.loads(json.loads(result)["message"]) == {"wifiPassword": "<REDACTED>", "ok": True}
+    assert "SampleTail" not in clean(r'["--wifi-\u0070assword SampleTail"]')

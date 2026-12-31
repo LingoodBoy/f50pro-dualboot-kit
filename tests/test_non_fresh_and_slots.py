@@ -14,16 +14,18 @@ from brom_backup import parse_partition_xml
 from build_images import build_magisk_init_boot_pure_python, build_profile, derive_own_trustos_noavb
 from common import (
     BOOT_MAGIC,
+    BSP_SYNC_BASE_PARTITIONS,
     MISC_BC_OFFSET,
     build_slot_bcab_block,
     build_trial_bcab,
     decompress_lz4_legacy,
+    dhtb_data_size,
     encode_lz4_legacy_stored,
     encode_newc_cpio,
     parse_boot_control,
     parse_newc_cpio,
 )
-from conftest import make_synthetic_boot_v4, make_synthetic_misc, make_synthetic_vendor_boot_v4
+from conftest import _make_liblp_super, make_synthetic_boot_v4, make_synthetic_misc, make_synthetic_vendor_boot_v4
 from flash_images import _is_expected_openwrt_boot_log_drift, execute_flash, execute_rollback_a, validate_plan_safety
 from inspect_backup import inspect_backup_dir, inspect_super_slots
 
@@ -779,7 +781,7 @@ def test_v124_dsp_live_precheck_ext4_snapshot_drift_bounds_and_bcab_reconcile(
     struct.pack_into("<I", flip_succ, 28, zlib.crc32(bytes(flip_succ[:28])) & 0xFFFFFFFF)
     assert _is_expected_openwrt_bcab_drift(bytes(flip_succ), base_ow_bcab, android_slot="a", openwrt_slot="b") is False
 
-    # 5. Rollback agrees with builder when backup misc Android slot has tries=0, successful=False
+    # 5. An exhausted Android slot cannot be promoted to a successful fallback.
     bdir_dead = tmp_path / "v124_dead_try"
     shutil.copytree(synthetic_env["backup_dir"], bdir_dead)
     dead_bcab = bytearray(build_slot_bcab_block("a", trial=False))
@@ -790,9 +792,8 @@ def test_v124_dsp_live_precheck_ext4_snapshot_drift_bounds_and_bcab_reconcile(
     (bdir_dead / "misc").write_bytes(bytes(misc_dead))
     _rehash_backup(bdir_dead)
     out_dead = tmp_path / "v124_dead_out"
-    build_profile(backup_dir=bdir_dead, profile_id="2-dual-stock-openwrt", out_dir=out_dead, tools_dir=synthetic_env["tools_dir"])
-    dry_dead = execute_rollback_a(out_dead / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=False)
-    assert dry_dead["rollback_sha256"] == sha256_bytes(build_slot_bcab_block("a", trial=False))
+    with pytest.raises(ValueError, match="bootable Android fallback"):
+        build_profile(backup_dir=bdir_dead, profile_id="2-dual-stock-openwrt", out_dir=out_dead, tools_dir=synthetic_env["tools_dir"])
 
     # 6. Interrupted BCAB commit reconciliation succeeds ONLY when all w_ops match target digests
     out_rec = tmp_path / "v124_reconcile_out"
@@ -881,6 +882,9 @@ def test_v124_round2_dsp_prewrite_ext4_snapshot_bcab_and_postboot_reconcile(
         "\n".join(xml_lines[:-1] + ['  <Partition id="l_agdsp_b" size="0"/>', xml_lines[-1]]),
         encoding="utf-8",
     )
+    with pytest.raises(ValueError, match="Invalid or duplicate entry"):
+        parse_partition_xml(bdir_0cap / "partition_list.xml")
+    (bdir_0cap / "partition_list.xml").write_text("\n".join(xml_lines), encoding="utf-8")  # not listed at all
     _rehash(bdir_0cap)
     out_0cap = tmp_path / "r2_0cap_out"
     build_profile(backup_dir=bdir_0cap, profile_id="2-dual-stock-openwrt", out_dir=out_0cap, tools_dir=synthetic_env["tools_dir"])
@@ -1041,6 +1045,19 @@ def test_v124_round2_dsp_prewrite_ext4_snapshot_bcab_and_postboot_reconcile(
         encoding="utf-8",
     )
     target_map["fulldumpdb"] = bytes(target_fdb_hdr)
+    # Boot and ext4 drift can only follow a successful full readback of this exact plan.
+    from common import write_json
+    receipt = {
+        "status": "FLASH_AND_READBACK_VERIFIED",
+        "plan_sha256": hashlib.sha256((out_same / "flash_plan.json").read_bytes()).hexdigest(),
+        "device_identity_verified": {"verified": True, **plan_same["device_identity"]},
+        "verified_partitions": [
+            dict(partition=o["partition"], size_bytes=o["size_bytes"], method="already_verified", sha256=o["sha256"])
+            for o in plan_same["operations"]
+        ],
+    }
+    for name in ("flash_result.json", "flash_state.json"):
+        write_json(out_same / "flash-run" / name, receipt)
     live_fdb_booted = bytearray(target_fdb_hdr)
     live_fdb_booted[0x430:0x434] = struct.pack("<I", 125)
     live_fdb_booted[0x434:0x436] = struct.pack("<H", 1)
@@ -1190,8 +1207,10 @@ def test_v124_round3_reconcile_ext4_dirty_atomic_staging_and_resume(
         else "ok"
     )
     with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_bad_dirty):
-        with pytest.raises(RuntimeError, match="Unsafe live misc\\+2048 BCAB under allow_dirty_target=True"):
+        with pytest.raises(RuntimeError, match="bootable Android fallback"):
             execute_flash(out_t / "flash_plan.json", tools_dir=tools_t, execute=True, allow_dirty_target=True)
+    assert not bad_written
+    sess_bad_dirty.close.assert_called_once_with(reboot=False)
 
     dirty_boot_live = bytearray((bdir_t / "boot_b").read_bytes())
     dirty_boot_live[128:136] = b"DIRTY_B!"
@@ -1274,7 +1293,7 @@ def test_v124_round3_reconcile_ext4_dirty_atomic_staging_and_resume(
         execute_flash(out_t / "flash_plan.json", tools_dir=tools_t, execute=True)
     sess_fail_pre.close.assert_called_once_with(reboot=False)
 
-    # 5. kit.run_auto --resume accepts pending_reset checkpoint when OpenWrt TCP:22 is alive
+    # 5. kit.run_auto --resume accepts a pending_reset checkpoint
     work_res = tmp_path / "r3_resume_ws"
     res_dir = work_res / "build"
     res_bdir = tmp_path / "r3_resume_bdir"
@@ -1291,12 +1310,9 @@ def test_v124_round3_reconcile_ext4_dirty_atomic_staging_and_resume(
     }
     common.write_json(res_dir / "flash-run" / "flash_result.json", ckpt)
     common.write_json(res_dir / "flash-run" / "flash_state.json", ckpt)
-    fake_sock = MagicMock()
-    fake_sock.__enter__.return_value = fake_sock
     with (
         patch("kit.fetch_and_extract", return_value={"status": "ok"}),
         patch("kit.run_preflight", return_value={"ready": True, "blocking_reasons": [], "host_routes": {"usb_default_route_leak": False}}),
-        patch("kit.socket.create_connection", return_value=fake_sock),
         patch("kit.execute_flash", side_effect=AssertionError("Must not re-flash on valid pending_reset resume")),
         patch("kit.provision_openwrt", return_value={"status": "OPENWRT_PROVISIONED"}),
         patch("kit.verify_environment", return_value={"overall_status": "PASS"}),
@@ -1317,8 +1333,7 @@ def test_v124_round3_reconcile_ext4_dirty_atomic_staging_and_resume(
             ])
         )
     assert r_resumed["flash"]["resumed_from_verified_flash"] is True
-    assert r_resumed["flash"]["reset_sent"] is True
-    assert r_resumed["flash"]["reset_stage"] == "confirmed_live_boot"
+    assert r_resumed["flash"]["reset_sent"] is False and r_resumed["device_rebooted"] is False
 
     # 6. Staging disk-space & link/reparse ancestry preflight
     with (
@@ -1339,8 +1354,9 @@ def test_v124_round3_reconcile_ext4_dirty_atomic_staging_and_resume(
         assert common.has_link_or_reparse_in_ancestry(Path("/tmp/work/file.bin"), check_fn=lambda p: p == Path("/tmp")) is False
 
 
+@pytest.mark.parametrize("trimmed", [False, True])
 def test_v124_round4_same_version_active_openwrt_reflash_no_skip(
-    synthetic_env: dict[str, Path], tmp_path: Path
+    synthetic_env: dict[str, Path], tmp_path: Path, trimmed: bool
 ) -> None:
     """Round-4 P1 fix: untouched same-version active OpenWrt (backup boot_b already holds MU300-PERSIST-BEGIN & fulldumpdb same UUID) MUST NOT false-reconcile on tries=2->2 or 2->1."""
     import json
@@ -1386,6 +1402,15 @@ def test_v124_round4_same_version_active_openwrt_reflash_no_skip(
     fdb_base[0x434:0x436] = struct.pack("<H", 0)
     fdb_base[0x468:0x478] = b"\x33" * 16
     (bdir_sv / "fulldumpdb").write_bytes(bytes(fdb_base))
+    full_tos = (bdir_sv / "trustos_b").read_bytes()
+    if trimmed:  # and everything else in _b is what this version writes, too
+        for op in pre_plan["operations"]:
+            if op["op"] != "wof" and op["partition"] not in ("boot_b", "fulldumpdb"):
+                (bdir_sv / op["partition"]).write_bytes(Path(op["file"]).read_bytes())
+        full_tos = (bdir_sv / "trustos_b").read_bytes()
+        kept = full_tos[: dhtb_data_size(full_tos)]
+        assert len(kept) < len(full_tos)
+        (bdir_sv / "trustos_b").write_bytes(kept)
     _rehash_backup(bdir_sv)
 
     out_sv = tmp_path / "r4_sv_out"
@@ -1417,6 +1442,8 @@ def test_v124_round4_same_version_active_openwrt_reflash_no_skip(
                 return bytes(cm[:sz])
             if p == "fulldumpdb":
                 return bytes(live_fdb_mounted[:sz])
+            if p == "trustos_b":
+                return full_tos[:sz]
             return (bdir_sv / p).read_bytes()[:sz]
 
         def _sv_cmd(args: list, _ok: str, cm=cur_misc, wmap=written, **_kw) -> str:
@@ -1744,9 +1771,10 @@ def test_v125_prewrite_safe_reboot_and_8mib_boot_log_drift(
     assert rep2["safe_abort_reboot"] is False
     assert rep2["reset_sent"] is False
 
-    # 3. kit.run_auto single-session build_profile failure before execute_flash -> brom_sess.close(reboot=True)
+    # 3. A BCAB alone is insufficient evidence to restart after build_profile fails.
     ws_k = tmp_path / "v125_kit_ws"
     (ws_k / "backup").mkdir(parents=True)
+    (ws_k / "backup" / "misc").write_bytes(bytes(2048) + build_slot_bcab_block("a"))
     fake_brom_sess = MagicMock()
     auto_args = SimpleNamespace(
         execute=True,
@@ -1787,9 +1815,9 @@ def test_v125_prewrite_safe_reboot_and_8mib_boot_log_drift(
         pytest.raises(RuntimeError, match="synthetic pre-flash build failure"),
     ):
         kit.run_auto(auto_args)
-    fake_brom_sess.close.assert_called_once_with(reboot=True)
+    fake_brom_sess.close.assert_called_once_with(reboot=False)
 
-    # 4. run_brom_backup_session non-transport failure -> sess.close(reboot=True)
+    # 4. Even a responsive connection does not prove the failed backup is safe.
     bak_out = tmp_path / "v125_bak_fail"
     bak_run = tmp_path / "v125_bak_run"
     mock_bak_sess = MagicMock()
@@ -1806,7 +1834,7 @@ def test_v125_prewrite_safe_reboot_and_8mib_boot_log_drift(
             tools_dir=tools,
             authorize_device_reboot=True,
         )
-    mock_bak_sess.close.assert_called_once_with(reboot=True)
+    mock_bak_sess.close.assert_called_once_with(reboot=False)
 
 
 def test_v126_ext4_mount_count_drift_and_firstboot_misc(tmp_path):
@@ -1953,59 +1981,20 @@ def test_v127_adb_transient_transport_retry_and_postreboot_identity_recovery(tmp
     m_wait_wrong.assert_not_called()
 
 
-def _make_liblp_super(
-    parts: dict[str, int | tuple[int, int]],
-    *,
-    total_size: int = 1 << 20,
-    geometry_offsets: tuple[int, ...] = (4096, 8192),
-    metadata_max_size: int = 65536,
-) -> bytes:
-    """Build a minimal Android liblp super image: LpMetadataGeometry + primary LpMetadataHeader @12288.
-
-    parts maps logical partition name -> bytes (one LINEAR extent, none when 0) or (bytes, target_type).
-    """
-    buf = bytearray(total_size)
-    geo = bytearray(52)
-    struct.pack_into("<II", geo, 0, 0x616C4467, 52)
-    struct.pack_into("<III", geo, 40, metadata_max_size, 2, 4096)
-    for g_off in geometry_offsets:
-        buf[g_off : g_off + 52] = geo
-    part_tbl = b""
-    ext_tbl = b""
-    n_ext = 0
-    for name, spec in parts.items():
-        size, target_type = spec if isinstance(spec, tuple) else (spec, 0)
-        cnt = 1 if size > 0 else 0
-        part_tbl += name.encode("ascii").ljust(36, b"\x00") + struct.pack("<IIII", 0, n_ext, cnt, 0)
-        if cnt:
-            ext_tbl += struct.pack("<QIQI", size // 512, target_type, 2048 + n_ext * 8192, 0)
-            n_ext += 1
-    header_size = 128
-    tables = part_tbl + ext_tbl
-    hdr = bytearray(header_size)
-    struct.pack_into("<IHHI", hdr, 0, 0x414C5030, 10, 0, header_size)
-    struct.pack_into("<I", hdr, 44, len(tables))
-    struct.pack_into("<III", hdr, 80, 0, len(parts), 52)
-    struct.pack_into("<III", hdr, 92, len(part_tbl), n_ext, 24)
-    buf[12288 : 12288 + header_size] = hdr
-    buf[12288 + header_size : 12288 + header_size + len(tables)] = tables
-    return bytes(buf)
-
-
 def test_v1210_inspect_super_slots_liblp_parse_and_safe_degrade(tmp_path: Path) -> None:
     """inspect_super_slots parses liblp per-slot system/vendor bytes and degrades safely on missing/small/corrupt super."""
     from inspect_backup import inspect_super_slots
 
-    mib = 1 << 20
+    unit = 16 << 10  # Keep logical extents inside the 1 MiB synthetic super.
     sp = tmp_path / "super"
 
     # 1. Factory unit never OTA'd: only _a populated, *_b logical partitions exist with 0 extents.
-    sp.write_bytes(_make_liblp_super({"system_a": 8 * mib, "vendor_a": 4 * mib, "product_a": 2 * mib, "system_b": 0, "vendor_b": 0, "product_b": 0}))
+    sp.write_bytes(_make_liblp_super({"system_a": 8 * unit, "vendor_a": 4 * unit, "product_a": 2 * unit, "system_b": 0, "vendor_b": 0, "product_b": 0}))
     r_a = inspect_super_slots(sp)
     assert r_a["present"] is True and r_a["lp_parsed"] is True
     assert r_a["bootable_slots"] == ["a"]
-    assert r_a["slots"]["a"]["system_bytes"] == 8 * mib and r_a["slots"]["a"]["vendor_bytes"] == 4 * mib
-    assert r_a["slots"]["a"]["total_bytes"] == 14 * mib and r_a["slots"]["a"]["bootable"] is True
+    assert r_a["slots"]["a"]["system_bytes"] == 8 * unit and r_a["slots"]["a"]["vendor_bytes"] == 4 * unit
+    assert r_a["slots"]["a"]["total_bytes"] == 14 * unit and r_a["slots"]["a"]["bootable"] is True
     assert r_a["slots"]["b"] == {
         "partitions": {"product_b": 0, "system_b": 0, "vendor_b": 0},
         "system_bytes": 0,
@@ -2015,16 +2004,16 @@ def test_v1210_inspect_super_slots_liblp_parse_and_safe_degrade(tmp_path: Path) 
     }
 
     # 2. Only _b populated (post-OTA-on-_b with _a wiped); ZERO-target extents never count as data.
-    sp.write_bytes(_make_liblp_super({"system_a": (6 * mib, 1), "vendor_a": 0, "system_b": 6 * mib, "vendor_b": 3 * mib}))
+    sp.write_bytes(_make_liblp_super({"system_a": (6 * unit, 1), "vendor_a": 0, "system_b": 6 * unit, "vendor_b": 3 * unit}))
     r_b = inspect_super_slots(sp)
     assert r_b["bootable_slots"] == ["b"]
     assert r_b["slots"]["a"]["system_bytes"] == 0 and r_b["slots"]["a"]["bootable"] is False
-    assert r_b["slots"]["b"]["vendor_bytes"] == 3 * mib
+    assert r_b["slots"]["b"]["vendor_bytes"] == 3 * unit
 
     # 3. Both slots populated; backup geometry at 8192 alone is still accepted.
     sp.write_bytes(
         _make_liblp_super(
-            {"system_a": 5 * mib, "vendor_a": 1 * mib, "system_b": 5 * mib, "vendor_b": 1 * mib},
+            {"system_a": 5 * unit, "vendor_a": 1 * unit, "system_b": 5 * unit, "vendor_b": 1 * unit},
             geometry_offsets=(8192,),
         )
     )
@@ -2037,9 +2026,9 @@ def test_v1210_inspect_super_slots_liblp_parse_and_safe_degrade(tmp_path: Path) 
     assert inspect_super_slots(tmp_path / "no_such_super") == fallback_absent
     sp.write_bytes(b"\x00" * 16383)
     assert inspect_super_slots(sp) == fallback
-    sp.write_bytes(b"\x00" * mib)
+    sp.write_bytes(b"\x00" * unit)
     assert inspect_super_slots(sp) == fallback
-    good = bytearray(_make_liblp_super({"system_a": mib, "vendor_a": mib}))
+    good = bytearray(_make_liblp_super({"system_a": unit, "vendor_a": unit}))
     bad_hdr = bytearray(good)
     bad_hdr[12288:12292] = b"XXXX"
     sp.write_bytes(bytes(bad_hdr))
@@ -2061,12 +2050,12 @@ def test_v1210_inspect_super_slots_liblp_parse_and_safe_degrade(tmp_path: Path) 
 
 def test_v1210_build_profile_refuses_empty_super_android_slot(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
     """build_profile hard-refuses when super has no system/vendor data on the target Android slot; plan records summary."""
-    mib = 1 << 20
+    unit = 16 << 10  # Keep logical extents inside the 1 MiB synthetic super.
     bdir = tmp_path / "super_bdir"
     shutil.copytree(synthetic_env["backup_dir"], bdir)
 
     # Android is detected on _a, but super only carries system_b / vendor_b.
-    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 0, "vendor_a": 0, "system_b": 4 * mib, "vendor_b": 2 * mib}))
+    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 0, "vendor_a": 0, "system_b": 4 * unit, "vendor_b": 2 * unit}))
     _rehash_backup(bdir)
     facts = inspect_backup_dir(bdir)
     assert facts["android_slot"] == "a"
@@ -2086,7 +2075,7 @@ def test_v1210_build_profile_refuses_empty_super_android_slot(synthetic_env: dic
         assert not (tmp_path / f"out_refuse_{prof}" / "flash_plan.json").exists()
 
     # Populated target slot builds normally and records super_slots_summary in flash_plan.json.
-    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 4 * mib, "vendor_a": 2 * mib, "system_b": 0, "vendor_b": 0}))
+    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 4 * unit, "vendor_a": 2 * unit, "system_b": 0, "vendor_b": 0}))
     _rehash_backup(bdir)
     out_ok = tmp_path / "out_ok"
     plan = build_profile(backup_dir=bdir, profile_id="2-dual-stock-openwrt", out_dir=out_ok, tools_dir=synthetic_env["tools_dir"])
@@ -2097,21 +2086,22 @@ def test_v1210_build_profile_refuses_empty_super_android_slot(synthetic_env: dic
         "lp_parsed": True,
         "bootable_slots": ["a"],
         "slots": {
-            "a": {"system_bytes": 4 * mib, "vendor_bytes": 2 * mib, "bootable": True},
+            "a": {"system_bytes": 4 * unit, "vendor_bytes": 2 * unit, "bootable": True},
             "b": {"system_bytes": 0, "vendor_bytes": 0, "bootable": False},
         },
     }
     assert plan["non_fresh_detected"]["android_super_slot_empty"] is False
     validate_plan_safety(plan)
 
-    # Synthetic fixture super (all zeros, not liblp) keeps building exactly as before.
-    plan_legacy = build_profile(
-        backup_dir=synthetic_env["backup_dir"],
-        profile_id="2-dual-stock-openwrt",
-        out_dir=tmp_path / "out_legacy",
-        tools_dir=synthetic_env["tools_dir"],
-    )
-    assert plan_legacy["super_slots_summary"] == {"lp_parsed": False, "bootable_slots": [], "slots": {}}
+    # A valid digest does not make an unparseable super safe to flash.
+    (bdir / "super").write_bytes(bytes(1 << 20))
+    _rehash_backup(bdir)
+    assert not inspect_backup_dir(bdir)["super_slots"]["lp_parsed"]
+    with pytest.raises(ValueError, match="super.*liblp"):
+        build_profile(backup_dir=bdir, profile_id="2-dual-stock-openwrt", out_dir=tmp_path / "legacy",
+                      tools_dir=synthetic_env["tools_dir"])
+    with pytest.raises(ValueError, match="super.*liblp"):
+        validate_plan_safety(plan_disk)
 
 
 def test_v1210_android_trial_bcab_layout_crc_and_variants() -> None:
@@ -2131,8 +2121,8 @@ def test_v1210_android_trial_bcab_layout_crc_and_variants() -> None:
             assert blk[ow_off] == 0xFE
             info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + blk)
             assert info["suffix"] == f"_{and_slot}"
-            assert info["slots"][and_slot] == {"priority": 15, "tries_remaining": tries, "successful": False, "raw_byte": 15 | (tries << 4)}
-            assert info["slots"][ow_slot] == {"priority": 14, "tries_remaining": 7, "successful": True, "raw_byte": 0xFE}
+            assert info["slots"][and_slot] == {"priority": 15, "tries_remaining": tries, "successful": False, "verity_corrupted": False, "raw_byte": 15 | (tries << 4)}
+            assert info["slots"][ow_slot] == {"priority": 14, "tries_remaining": 7, "successful": True, "verity_corrupted": False, "raw_byte": 0xFE}
         # Differs from the old permanent `mu300-next-boot android` layout (0xFF / 0x0F).
         assert build_android_trial_bcab_with_openwrt_fallback(and_slot, ow_slot) != build_slot_bcab_block(and_slot, trial=False)
         variants = android_trial_fallback_bcab_variants(and_slot, ow_slot)
@@ -2187,6 +2177,8 @@ def test_v1210_apply_slot_a_arms_trial_bcab_and_adb_wait_fails_fast_on_openwrt_f
 
     def _ssh(_client, cmd, *, check=True, timeout=60.0):
         cmds.append(cmd)
+        if cmd.startswith("printf 'board_id="):
+            return 0, "linux_slot=b", ""
         if "MISC_BCAB=" in cmd:
             return 0, _misc_probe_reply(misc_state), ""
         if "blockdev --getsize64" in cmd:
@@ -2216,6 +2208,7 @@ def test_v1210_apply_slot_a_arms_trial_bcab_and_adb_wait_fails_fast_on_openwrt_f
     with (
         patch("provision_android.wait_for_openwrt_ssh", return_value=ssh_mock),
         patch("provision_android.ssh_run", side_effect=_ssh),
+        patch("provision_openwrt.ssh_run", side_effect=_ssh),
         patch("provision_android.verify_target_identity_with_runner", return_value={"verified": True}),
         patch("provision_android.open_remote_fs", return_value=MagicMock()),
         patch("provision_android.sftp_put_bytes"),
@@ -2231,7 +2224,8 @@ def test_v1210_apply_slot_a_arms_trial_bcab_and_adb_wait_fails_fast_on_openwrt_f
     assert live_info["slots"]["a"]["successful"] is False and live_info["slots"]["a"]["tries_remaining"] == 3
     assert live_info["slots"]["b"]["successful"] is True and live_info["slots"]["b"]["raw_byte"] == 0xFE
     assert misc_state["bcab"][12] != 0xFF and misc_state["bcab"][14] != 0x0F
-    assert not any("mu300-next-boot" in c or "default-boot" in c for c in cmds)
+    assert not any("mu300-next-boot" in c for c in cmds)
+    assert [("echo linux" in c, "android" in c) for c in cmds if "default-boot" in c] == [(True, False)]
     write_idx = next(i for i, c in enumerate(cmds) if "seek=2048" in c)
     assert any("MISC_BCAB=" in c for c in cmds[write_idx + 1 :])
     assert cmds[-1] == "reboot" and write_idx < len(cmds) - 1
@@ -2334,7 +2328,10 @@ def test_v1210_apply_slot_a_arms_trial_bcab_and_adb_wait_fails_fast_on_openwrt_f
         assert pa._make_openwrt_fallback_probe(pinned_ctx, plan, openwrt_slot="b", pinned_host_key="cd" * 32)() is None
 
 
-def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_commits_permanent(tmp_path: Path) -> None:
+@pytest.mark.parametrize("timer_stops_after_reboot", [False, True])
+def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_commits_permanent(
+    tmp_path: Path, timer_stops_after_reboot: bool,
+) -> None:
     """Profile 3 re-arms the identical trial BCAB before the cold reboot; --stay-android promotes to permanent BCAB."""
     import json
 
@@ -2344,7 +2341,9 @@ def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_
     out = tmp_path / "p3_out"
     (out / "stage3").mkdir(parents=True)
     tools = tmp_path / "tools"
-    (tools / "openwrt-base").mkdir(parents=True)
+    for rel in ("openwrt-base/mu300-keys", "android-pkgs/UFI-TOOLS.apk", "android-pkgs/Magisk-canary-28103.apk"):
+        (tools / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tools / rel).write_bytes(b"x")
     (out / "known-good-b-bcab.bin").write_bytes(build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=6))
     plan_p = out / "flash_plan.json"
     plan_p.write_text(
@@ -2381,16 +2380,18 @@ def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_
         return ""
 
     def _fake_su(_exe, scmd: str, **_k):
+        if timer_stops_after_reboot and "adb reboot" in events and "init.svc." in scmd:
+            raise RuntimeError("timer stopped on second boot")
         events.append("su " + scmd)
         if "MISC_BCAB=" in scmd:
-            return f"MISC_SIZE=1048576\nMISC_HEAD={'1' * 64}\nMISC_BCAB={android_misc['bcab'].hex()}\nMISC_TAIL={'2' * 64}\n"
+            return f"MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\nMISC_HEAD={'1' * 64}\nMISC_BCAB={android_misc['bcab'].hex()}\nMISC_TAIL={'2' * 64}\n"
         if "seek=2048" in scmd and "/data/local/tmp/f50pro-bcab.bin" in scmd:
             android_misc["bcab"] = android_misc["staged"]
             return ""
         if "ss -tlnp" in scmd:
-            return "LISTEN 0 128 127.0.0.1:2333 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:1146 0.0.0.0:* users:((\"ttyd\",pid=4242,fd=3))\n"
+            return "LISTEN 0 128 127.0.0.1:2333 0.0.0.0:* users:((\"app\",pid=42,fd=5))\nLISTEN 0 128 127.0.0.1:1146 0.0.0.0:* users:((\"ttyd\",pid=4242,fd=3))\n"
         if "ps -ef" in scmd:
-            return "root 4242 1 0 00:00:00 ? 00:00:00 ttyd --writable --port 1146 --interface 127.0.0.1 /data/adb/ufi-ttyd-login.sh\n"
+            return "u0_a123 42 1 0 com.minikano.f50_sms\nroot 4242 1 0 00:00:00 ? 00:00:00 ttyd --writable --port 1146 --interface 127.0.0.1 /data/adb/ufi-ttyd-login.sh\n"
         return ""
 
     def _spy_wait(*_a, **kw):
@@ -2413,6 +2414,13 @@ def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_
         patch("provision_android._su", side_effect=_fake_su),
         patch("provision_android.time.sleep"),
     ):
+        if timer_stops_after_reboot:
+            with pytest.raises(RuntimeError, match="timer stopped on second boot"):
+                pa.provision_android(plan_path=plan_p, tools_dir=tools, return_to_openwrt=False)
+            assert not any("> /data/adb/f50pro-android-test-complete" in e for e in events)
+            assert android_misc["bcab"] == trial_a
+            assert not (out / "android_provision_report.json").exists()
+            return
         res = pa.provision_android(plan_path=plan_p, tools_dir=tools, return_to_openwrt=False)
 
     assert res["status"] == "ANDROID_PROVISIONED" and res["returned_to_openwrt"] is False
@@ -2423,10 +2431,12 @@ def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_
     disarm_idx = next(i for i, e in enumerate(events) if "f50pro-android-test-complete" in e and "printf" in e)
     perm_idx = max(i for i, e in enumerate(events) if e.startswith("su ") and "f50pro-bcab.bin" in e and "seek=2048" in e)
     assert rearm_idx < keep_rm_idx < reboot_idx < disarm_idx < perm_idx
+    assert "init.svc.f50pro_android_test_return" in events[disarm_idx]
+    assert "/proc/sys/kernel/random/boot_id" in events[disarm_idx]
     assert res["android_trial_rearm"]["bcab_sha256"] == sha256_bytes(trial_a)
     assert res["android_permanent_bcab"]["bcab_sha256"] == sha256_bytes(build_slot_bcab_block("a", trial=False))
     assert android_misc["bcab"] == build_slot_bcab_block("a", trial=False)
-    assert not any("switch-to-openwrt.sh" in e and "--dry-run" not in e for e in events if e.startswith("su "))
+    assert not any(e.endswith("/system/bin/sh /data/adb/switch-to-openwrt.sh") for e in events)
 
     # Re-arm refuses a live misc no longer backed by the OpenWrt 0xFE fallback (never blind-writes).
     android_misc["bcab"] = build_slot_bcab_block("a", trial=False)
@@ -2598,30 +2608,30 @@ def test_v1210_inspect_super_slots_per_slot_metadata_backup_and_overlap(
     synthetic_env: dict[str, Path], tmp_path: Path
 ) -> None:
     """inspect_super_slots reads slot 0 -> _a and slot 1 -> _b with backup fallback and overlap checks."""
-    mib = 1 << 20
+    unit = 16 << 10  # Keep logical extents inside the 1 MiB synthetic super.
     sp = tmp_path / "super_vab"
 
-    # 1. Post-OTA _b Virtual A/B: slot 0 holds stale _a @ sector 2048; slot 1 holds live _b @ sector 2048.
+    # 1. Post-OTA _b Virtual A/B: slot 0 holds stale _a @ sector 1024; slot 1 holds live _b @ sector 1024.
     ota_b_bytes = _make_per_slot_liblp_super(
         {
-            0: {"system_a": (8 * mib, 2048), "vendor_a": (4 * mib, 18432), "system_b": (0, 0), "vendor_b": (0, 0)},
-            1: {"system_a": (0, 0), "vendor_a": (0, 0), "system_b": (8 * mib, 2048), "vendor_b": (4 * mib, 18432)},
+            0: {"system_a": (8 * unit, 1024), "vendor_a": (4 * unit, 1280), "system_b": (0, 0), "vendor_b": (0, 0)},
+            1: {"system_a": (0, 0), "vendor_a": (0, 0), "system_b": (8 * unit, 1024), "vendor_b": (4 * unit, 1280)},
         }
     )
     sp.write_bytes(ota_b_bytes)
     r_ota = inspect_super_slots(sp)
     assert r_ota["lp_parsed"] is True
     assert r_ota["slots"]["b"]["bootable"] is True
-    assert r_ota["slots"]["b"]["system_bytes"] == 8 * mib and r_ota["slots"]["b"]["vendor_bytes"] == 4 * mib
+    assert r_ota["slots"]["b"]["system_bytes"] == 8 * unit and r_ota["slots"]["b"]["vendor_bytes"] == 4 * unit
     assert r_ota["slots_overlap"] is True
     assert r_ota["metadata_slot_sources"] == {"a": "primary:0", "b": "primary:1"}
 
     # Active _b backup with valid MU3356 images in both slots must build for _b (no false SUPER_SLOT_EMPTY) and refuse _a.
     bdir = tmp_path / "ota_b_backup"
     shutil.copytree(synthetic_env["backup_dir"], bdir)
-    for base in ("boot", "vendor_boot", "init_boot", "trustos"):
+    for base in {"boot", "vendor_boot", "init_boot", "trustos", *BSP_SYNC_BASE_PARTITIONS}:
         (bdir / f"{base}_b").write_bytes((bdir / f"{base}_a").read_bytes())
-    (bdir / "misc").write_bytes(make_synthetic_misc("_b", total_size=mib))
+    (bdir / "misc").write_bytes(make_synthetic_misc("_b", total_size=1 << 20))
     (bdir / "super").write_bytes(ota_b_bytes)
     _rehash_backup(bdir)
 
@@ -2673,8 +2683,8 @@ def test_v1210_inspect_super_slots_per_slot_metadata_backup_and_overlap(
     # 5. Factory _a-only (both metadata slots hold _a and 0-byte _b) still blocks targeting _b.
     factory_a_bytes = _make_per_slot_liblp_super(
         {
-            0: {"system_a": (8 * mib, 2048), "vendor_a": (4 * mib, 18432), "system_b": (0, 0), "vendor_b": (0, 0)},
-            1: {"system_a": (8 * mib, 2048), "vendor_a": (4 * mib, 18432), "system_b": (0, 0), "vendor_b": (0, 0)},
+            0: {"system_a": (8 * unit, 1024), "vendor_a": (4 * unit, 1280), "system_b": (0, 0), "vendor_b": (0, 0)},
+            1: {"system_a": (8 * unit, 1024), "vendor_a": (4 * unit, 1280), "system_b": (0, 0), "vendor_b": (0, 0)},
         }
     )
     sp.write_bytes(factory_a_bytes)
@@ -2690,11 +2700,11 @@ def test_v1210_inspect_super_slots_per_slot_metadata_backup_and_overlap(
             tools_dir=synthetic_env["tools_dir"],
         )
 
-    # 6. Disjoint dual-slot across slot 0 ([2048..)) and slot 1 ([65536..)) reports non-overlapping both slots.
+    # 6. Disjoint dual-slot across slot 0 ([1024..)) and slot 1 ([1536..)) reports non-overlapping both slots.
     disjoint_bytes = _make_per_slot_liblp_super(
         {
-            0: {"system_a": (8 * mib, 2048), "vendor_a": (4 * mib, 18432), "system_b": (0, 0), "vendor_b": (0, 0)},
-            1: {"system_a": (0, 0), "vendor_a": (0, 0), "system_b": (8 * mib, 65536), "vendor_b": (4 * mib, 81920)},
+            0: {"system_a": (8 * unit, 1024), "vendor_a": (4 * unit, 1280), "system_b": (0, 0), "vendor_b": (0, 0)},
+            1: {"system_a": (0, 0), "vendor_a": (0, 0), "system_b": (8 * unit, 1536), "vendor_b": (4 * unit, 1792)},
         }
     )
     (bdir / "super").write_bytes(disjoint_bytes)

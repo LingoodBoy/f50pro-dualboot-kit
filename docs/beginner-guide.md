@@ -1,6 +1,6 @@
 # 中兴 F50 Pro (MU3356) 双系统工具包 · 零基础小白保姆级使用教程
 
-> **适用工具版本**：`f50pro-dualboot-kit v1.4.1`
+> **适用工具版本**：`f50pro-dualboot-kit v1.4.2`
 >
 > **适用机型**：**中兴 F50 Pro（型号 `MU3356` / 展锐 `UMS9632` / 出厂 Android 15）**
 >
@@ -31,10 +31,10 @@
    - 本工具通过 `SPRD4:AutoD`（依赖设备现有引导区 `SPL + U-Boot`）读写闪存，**没有打包高通/展锐底层盲救砖所需的原厂签名 `FDL1/FDL2` 或 `.pac` 救砖包**。只要 `SPL + U-Boot` 完好就能正常读写；一旦强行断电破坏了引导区，工具自身无法盲救。
    - 工具默认启用多重保护锁（`FORBIDDEN_PARTITIONS`），绝不触碰射频/序列号/校准分区（`splloader`、`prodnv`、`calinv`、`ztecfg`、`persist`、`super`、`userdata` 等），而且**任何写入出错都会原地暂停、绝不盲目重启**。
 3. **关于不同电脑系统与机型的实测边界（说实话不画饼）**：
-   - **主控电脑最推荐 Windows 10 / 11（64 位）**：对插卡版 `B28` 已有完整双系统 + 5G 上网 + Wi-Fi + OpenClash + 5 秒按键双向切换实机验证；对 `B15`（内置双 eSIM）已完成无损备份、探测与调试修复，但由于测试机未开通付费 eSIM 流量，**`B15` 在 OpenWrt 下的 5G eSIM 蜂窝拨号上网需你用自己的已实名卡实测验证**。
+   - **主控电脑最推荐 Windows 10 / 11（64 位）**：对插卡版 `B28` 的完整双系统 + 5G 上网 + Wi-Fi + OpenClash + 5 秒按键双向切换结论属于**上游同源实机验证**，**本仓库重构后的 CLI / GUI 全链路实机仍为 `UNVERIFIED`（待授权实机验收）**；对 `B15`（内置双 eSIM）已在上游完成无损备份、探测与双系统往返切换，但由于测试机未开通付费 eSIM 流量，**`B15` 在 OpenWrt 下的 5G eSIM 蜂窝拨号上网需你用自己的已实名卡实测验证**。
    - **macOS / Linux / 安卓 Termux OTG**：命令行流程与自动测试已就绪，但**尚未在物理机上实际插线刷过 F50 Pro**；非 Root 安卓手机走 `--usb-fd` 属于**实验性分步手操**，小白强烈建议使用 **Windows 电脑**操作。
 4. **必须保留一份原始全量备份**：
-   - 备份文件夹大小约 **6.5 ~ 7 GB**，请确保电脑磁盘至少预留 **15 GB** 可用空间，备份成功后建议复制一份到另一个盘或网盘留底。
+   - 备份文件夹大小约 **6.5 ~ 7 GB**，请确保备份盘至少预留 **15 GiB** 可用空间。图形版与命令行版都会在启动备份前检查空间，备份成功后建议复制一份到另一个盘或网盘留底。
 
 ---
 
@@ -65,8 +65,19 @@
 | 方案名称 | 槽位 `_a`（安卓侧） | 槽位 `_b`（OpenWrt 侧） | 系统切换方式 | 适合人群 |
 | :--- | :--- | :--- | :--- | :--- |
 | **`1-android-ufi`** | 原厂安卓 + **Magisk Root** + **UFI-TOOLS** 高级管理后台 | 不改动 | 仅使用安卓系统 | 只想给安卓 Root、开 UFI-TOOLS 后台改串/锁频/看基站信息 |
-| **`2-dual-stock-openwrt`** | **100% 原厂安卓只读不改** | 完整 **OpenWrt 25.12.6**（2 GiB 大容量、6 核心内置模块、Wi-Fi 灯修复、支持非全新与随机槽位） | OpenWrt 长按物理键 **5 秒**回原厂安卓；从原厂安卓切回 OpenWrt 需再用电脑 BROM 写入或重刷 | 想尝鲜 OpenWrt，同时希望原厂安卓槽位**一字节都不改** |
-| **`3-dual-full`** ⭐**推荐** | 安卓 + **Magisk Root** + **UFI-TOOLS** + USB 防劫持隔离 | 完整 **OpenWrt 25.12.6**（2 GiB、6 核心内置模块、Wi-Fi 灯修复、可选 OpenClash） | **任意系统下长按机身物理按键 5 秒，纯硬件双向热切换 (`OpenWrt <-> Android`)**；自动适配随机 A/B 槽位与非全新重刷 | **绝大多数玩家首选**：既要 OpenWrt 科学分流/大空间插件，又要随时一键切回 Root 安卓 |
+| **`2-dual-stock-openwrt`** | **100% 原厂安卓只读不改** | 完整 **OpenWrt 25.12.6**（保持现有分区、6 核心内置模块、Wi-Fi 灯修复、支持非全新与随机槽位） | OpenWrt 长按物理键 **5 秒**回原厂安卓；从原厂安卓切回 OpenWrt 需再用电脑 BROM 写入或重刷 | 想尝鲜 OpenWrt，同时希望原厂安卓槽位**一字节都不改** |
+| **`3-dual-full`** ⭐**推荐** | 安卓 + **Magisk Root** + **UFI-TOOLS** + USB 防劫持隔离 | 完整 **OpenWrt 25.12.6**（可选分区大小、6 核心内置模块、Wi-Fi 灯修复、可选 OpenClash） | **任意系统下长按机身物理按键 5 秒，纯硬件双向热切换 (`OpenWrt <-> Android`)**；自动适配随机 A/B 槽位与非全新重刷 | **绝大多数玩家首选**：既要 OpenWrt 科学分流/大空间插件，又要随时一键切回 Root 安卓 |
+
+### 怎样选择 OpenWrt 空间
+
+日常重刷选 **保持当前大小**。已经是 8 GiB 的设备会继续使用 8 GiB。方案 2 保留原厂安卓，不提供修改分区的选项。以下方案 3 的功能目前仅做了离线验证。
+
+1. 先另行备份安卓应用、照片和个人文件，再对这台 MU3356 做完整工具备份。**改分区会让安卓恢复出厂，应用和数据全部清空。工具备份不含这些数据。** 请同时另存 OpenWrt 设置。
+2. 在方案 3 选择 4、8、12、16 GiB 或输入 2～24 的整数。要改回原厂大小选 **恢复为 2 GiB 原厂布局**。这只恢复分区尺寸，仍按方案 3 刷机。
+3. 先看分区预览。核对 OpenWrt、安卓系统、安卓剩余空间和下方可滚动的每个分区。安卓剩余不足 8 GiB 时改选较小容量。当前布局已满足时会跳过改表。
+4. 需要实际调整时，另行勾选已备份提示，输入 **清空安卓数据**，再确认普通刷机。两次确认相互独立。未备份好就取消。
+5. 大分区读回需要较长时间。若中断，保持连接和供电，按[中断处理](recovery-and-safety.md)在原目录继续，切勿强制重启。
+
 
 ---
 
@@ -77,16 +88,16 @@
 ### 第 1 步：打开 PowerShell 并下载代码
 
 1. 按键盘 `Win + S`，搜索 **`PowerShell`**，右键选择 **“以管理员身份运行”**（因为第 3 步装 USB 驱动需要管理员权限）。
-2. 依次复制执行以下命令（新建工作目录并拉取固定发布标签 `v1.4.1`，勿直接拉取可变 `main` 分支）：
+2. 依次复制执行以下命令（新建工作目录并拉取固定发布标签 `v1.4.2`，勿直接拉取可变 `main` 分支）：
 
 ```powershell
 mkdir D:\f50pro-kit -Force
 cd D:\f50pro-kit
-git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 ```
 
-*(提示：如果之前没装 Git，也可以用浏览器打开 `https://github.com/tanjiu90/f50pro-dualboot-kit/releases/tag/v1.4.1` 下载 `f50pro-dualboot-kit-v1.4.1-src.tar.gz` 解压到 `D:\f50pro-kit\f50pro-dualboot-kit`，再 `cd` 进去。)*
+*(提示：如果之前没装 Git，也可以用浏览器打开 `https://github.com/tanjiu90/f50pro-dualboot-kit/releases/tag/v1.4.2` 下载 `f50pro-dualboot-kit-v1.4.2-src.tar.gz` 解压到 `D:\f50pro-kit\f50pro-dualboot-kit`，再 `cd` 进去。)*
 
 ### 第 2 步：运行一键引导脚本（创建 Python 环境 + 按需下载资源包）
 
@@ -150,17 +161,17 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ### 方法 A：稳妥三步走（强烈推荐零基础小白）
 
 #### 步骤 A1：全量只读备份原厂闪存（约 2～5 分钟）
-把下面命令里的 `<你的WebUI密码>` 替换成你登录 `192.168.0.1:8080` 的密码（保留英文双引号）：
+运行下面的命令后，在隐藏输入提示中填写这台设备的原厂后台登录密码。不要把密码写进命令或问题报告。
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\kit.py backup `
+.\.venv\Scripts\python.exe -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .\.venv\Scripts\python.exe scripts\kit.py backup `
   --output-dir build\my-f50pro\backup `
   --authorize-device-reboot `
-  --webui-password "<你的WebUI密码>"
+  --secrets-stdin
 ```
 
 - **期间发生了什么**：脚本会调用原厂 WebUI 接口自动重启设备进入 `SPRD4:AutoD` 模式，并读取全部原厂分区到 `build\my-f50pro\backup\`，然后自动重启回原系统。
-- **如果没有原厂 WebUI 密码怎么办？** 可以去掉 `--webui-password "..."` 参数运行上面命令。当屏幕出现 `Waiting for boot_diag` 提示时，按照对应方式手动触发设备重启/短接进入下载模式即可（前提设备还能重启进 `boot_diag`）。
+- **在上面的隐藏输入提示中填写原厂后台密码，工具才能通过后台自动重启设备**。自动重启没有触发时，工具会提示手动操作。看到提示后，请先核实机身标签为 MU3356、系统可正常启动且只接着这一台设备，再从设备后台重启一次。保持 USB 连接，不要拔插或恢复出厂设置。
 - **成功标志**：输出 JSON 显示 **`"checks_passed": true`**。
 - **⚠️ 重要动作**：备份完成后，把 `D:\f50pro-kit\f50pro-dualboot-kit\build\my-f50pro\backup` 整个文件夹**复制一份存到 D 盘其他位置或网盘**作为保底备份！
 
@@ -183,14 +194,24 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 - 也可以打开 `build\my-f50pro\build\flash_plan.json` 看一眼写入清单，确认被禁止分区（`FORBIDDEN_PARTITIONS`）写入数为 0。
 
 #### 步骤 A3：正式开始刷机与自动配网（加 `--execute`）
+**v1.4.2 的源码版和图形版都已内置发布公钥，这里不用设置。** 只有想自己指定公钥时，才需要先对照正式发布包里的 `pubkey.usign` 核对，再在当前 PowerShell 窗口设置：
+
+```powershell
+$env:F50PRO_PATCH_PUBKEY_HEX = "26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058"
+```
+
+macOS / Linux 用户想自己指定时运行 `export F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058`。需要管理员权限时，把命令开头换成 `sudo env F50PRO_PATCH_PUBKEY_HEX="$F50PRO_PATCH_PUBKEY_HEX" .venv/bin/python scripts/kit.py`，保留原有子命令和参数。如果选择 `--skip-openwrt-updater` 放弃设备端在线更新，就可以跳过公钥设置。
+
+变量设成了空值或写错时，工具会停止。可用 `Remove-Item Env:F50PRO_PATCH_PUBKEY_HEX -ErrorAction SilentlyContinue` 恢复成内置公钥。
+
 确认预览没问题后，执行正式刷入命令。**注意这里强烈建议加上 `--wifi-password` 和 `--generate-password`**，自己定好 OpenWrt 的 Wi-Fi 密码并随机生成安全的管理员 root 密码：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\kit.py auto `
+.\.venv\Scripts\python.exe -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .\.venv\Scripts\python.exe scripts\kit.py auto `
   --profile 3-dual-full `
   --work-dir build\my-f50pro `
   --reuse-backup `
-  --webui-password "<你的WebUI密码>" `
+  --secrets-stdin `
   --wifi-ssid F50Pro-OpenWrt `
   --wifi-password "<你要设置的WiFi密码_至少8位>" `
   --generate-password `
@@ -204,13 +225,13 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 ### 方法 B：单次会话零插拔极速一键（适合想一条命令跑完）
 
-如果你已经确认好备份空间和参数，不想分步敲命令，可以直接省略 `--reuse-backup` 并直接带上 `--execute`。**注意：方法 B 会自己做备份，必须换一个全新的空工作目录；如果已经按方法 A 备份过，请继续用 A3 的命令并保留 `--reuse-backup`，否则会报 `FileExistsError`（备份目录不是空的）。**
+如果你已经确认好备份空间和参数，不想分步敲命令，可以先按步骤 A3 设置公钥（方案 1 不用），再直接省略 `--reuse-backup` 并直接带上 `--execute`。**注意：方法 B 会自己做备份，必须换一个全新的空工作目录；如果已经按方法 A 备份过，请继续用 A3 的命令并保留 `--reuse-backup`，否则会报 `FileExistsError`（备份目录不是空的）。**
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\kit.py auto `
+.\.venv\Scripts\python.exe -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .\.venv\Scripts\python.exe scripts\kit.py auto `
   --profile 3-dual-full `
   --work-dir build\my-f50pro `
-  --webui-password "<你的WebUI密码>" `
+  --secrets-stdin `
   --wifi-ssid F50Pro-OpenWrt `
   --wifi-password "<你要设置的WiFi密码_至少8位>" `
   --generate-password `
@@ -232,7 +253,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 3. **Windows 10 自动串口恢复（如遇到属于正常）**：
    - 部分 Windows 10 电脑上 OpenWrt 默认的 `CDC-NCM` 网卡驱动可能装不上（设备管理器打黄色感叹号）。工具会在等待 5 秒后**自动通过设备的串口 `MI_02` 登录进去把 USB 模式切换为 Windows 原生免驱的 `RNDIS`**，再继续往下配网，全程全自动无需手动干预。
 4. **OpenWrt 自动配网**：
-   - 自动将根文件系统无损在线扩容至完整 **`2 GiB`**；
+   - 按实际分区容量在线扩展根文件系统（原厂 2 GiB，支持 2～24 GiB）；
    - 自动修复插卡版 `board_id=6` 选卡脚本、修复 Wi-Fi 白色指示灯、注入 **长按机身按键 5 秒切换系统** 脚本；
    - 如果加了 `--openclash`，自动离线安装 OpenClash + Mihomo 内核 + 地理库 + 空模板；
    - 自动保存随机生成的 root 密码到 `build\my-f50pro\build\openwrt-credentials.json`。
@@ -285,12 +306,23 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
   - 在 OpenWrt 下长按按键 **5 秒** 可回原厂安卓；但因为原厂安卓未做 Root 改写，从原厂安卓无法直接按键切回 OpenWrt（需要用电脑执行 `wof` 或重刷）。
 
 ### 5. 如何打开安卓侧的 UFI-TOOLS 与网页终端
-- **在方案 3 下**：为了防止安卓侧插回 Windows 时偷跑手机流量或劫持电脑断网，安卓侧默认设置为了 **`charging,adb`（仅充电 + ADB，不向电脑暴露 USB 网卡）**。
-  - 所以切到安卓后，用手机或电脑**连接 F50 Pro 发出的安卓 Wi-Fi 热点**，然后浏览器访问：
+原厂安卓通过 RNDIS 为电脑提供 USB 网卡。图形版方案 1 默认勾选，方案 2 保留原厂设置，方案 3 默认不勾选，仅保留充电和 ADB。需要共享网络时，在「② 方案与密码设置」勾选「开启安卓 USB 网卡（RNDIS）」。开启后电脑可能使用 SIM 流量。更改后请重新预览。
+
+**已刷方案 1 或 3 的设备**
+
+1. 切回安卓并等它启动完成。用数据线连接原刷机电脑，保留原来的 ADB 授权。拔下其他安卓设备。
+2. 打开「④ 故障修复与急救中心」中的「2. 安卓 USB 网卡开关」，先选「读取状态」。选「开启安卓 USB 网卡」或「关闭并保留 ADB」，确认后等 USB 重新连接。无需重刷。
+3. 选择保存在安卓端，优先于刷机方案的默认值。旧版启动脚本可能先恢复原模式，开机完成约 50 秒后再应用选择。若显示未通过核验，请等系统稳定后再次读取状态。
+   如果电脑已识别 RNDIS 却显示「网线未连接」，请用新版工具再选一次「开启安卓 USB 网卡」。这一步会检查实际的 RNDIS 接口并将它接入安卓局域网。看到「已接入局域网」后，再检查电脑能否通过 USB 打开安卓后台和访问外网。
+4. 若安卓显示已开启而电脑仍无网卡，请检查数据线及 Windows 的 RNDIS 驱动。遇到代码 22 时，打开 Windows 设备管理器的「网络适配器」，通过插拔确认对应的 Remote NDIS 网卡，再右键选择「启用设备」。请勿改动电脑主网卡。开启网卡后电脑可能使用蜂窝流量。如仅需管理设备，另选「修复 USB 网卡 + 防断网隔离」。这两个开关不改变 OpenWrt 的 USB 协议。
+
+命令行可运行 `python scripts/kit.py android-usb status`，或明确执行 `android-usb on --execute` / `android-usb off --execute`。使用原工具目录时加 `--tools-dir` 指定目录。命令行新建方案 3 仍默认 `charging,adb`，预览和执行均加 `--usb-mode rndis,adb` 即可启用。中断的旧版刷机计划应先用原版工具完成，随后再用此功能修改。
+
+- **在方案 3 下**，即使关闭 USB 网卡，也可以**连接 F50 Pro 发出的安卓 Wi-Fi 热点**，然后访问下列地址。
     - **UFI-TOOLS 后台**：`http://192.168.0.1:2333`
     - **网页终端 (ttyd)**：`http://192.168.0.1:1146`（默认使用 UFI-TOOLS 应用内设置的登录口令；若应用尚未设置口令，请查看本机生成的随机初始口令文件 `build\<session>\build\android-ttyd-credentials.json`，已彻底移除 APK 硬编码后备口令）
   - 电脑端也可以在 USB 直连时通过 `adb shell` 调试（已自动内置免弹窗 RSA 公钥）。
-- **在方案 1 下**：默认保持 `rndis,serial_smd,diag,adb`，插 USB 即可直接访问 `http://192.168.0.1:2333` 和 `:1146`（初始网页终端随机口令同样保存在 `android-ttyd-credentials.json`）。
+- **在方案 1 下**，初次安装且选择开启网卡时保持 `rndis,serial_smd,diag,adb`，插 USB 即可直接访问 `http://192.168.0.1:2333` 和 `:1146`（初始网页终端随机口令同样保存在 `android-ttyd-credentials.json`）。
 
 ### 6. 电脑端防断网隔离与安全恢复快照
 - 平时把 F50 Pro 通过 USB 插在电脑上管理路由器时，工具会强制维持 **`management` 防断网隔离模式**（固定 `192.168.77.12/24`、无默认网关、无 DNS、关闭 IPv6），**防止抢走电脑原本的宽带/Wi-Fi 路由导致整机断网**。
@@ -310,7 +342,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 1. **Linux（`x86_64` / `aarch64`）**：
    - 安装引导：`bash scripts/bootstrap.sh --interactive`
-   - 安装免 root USB 规则（推荐，避免整套脚本以 root 运行）：
+   - 安装免 root USB 规则前，确认用户有 `plugdev` 组权限或桌面会话授予的设备权限。共享电脑请先检查规则，避免安装允许所有用户读写的旧版规则。
      ```bash
      sudo cp assets/udev/99-unisoc-f50pro.rules /etc/udev/rules.d/
      sudo udevadm control --reload-rules && sudo udevadm trigger
@@ -320,14 +352,18 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 2. **macOS（M 系列 Apple Silicon / Intel 通用）**：
    - 安装引导：`bash scripts/bootstrap.sh --platform macos --interactive`
-   - 由于 macOS 底层 `libusb` 独占 USB 刷机口必须提权，在执行 `backup`、`flash`、`auto --execute` 时需加 `--spd-mode sudo`（会提示输入 Mac 开机密码），例：
+   - macOS 占用 USB 刷机口必须有管理员权限，所以 `backup`、`flash`、`auto --execute` 要**整条命令用 `sudo` 运行**（会提示输入 Mac 开机密码）。不要只加 `--spd-mode sudo`：那样读回的文件归 `root` 所有，后面会报 `Errno 13: Permission denied`。
+   - Mac 读不到 USB 线那头的型号，请先看机身标签，**确认写的是 `MU3356`** 才能加 `--confirm-mu3356`；`MU3353` / `MU5353`（焕新版）一进刷机模式就变砖。例：
      ```bash
-     .venv/bin/python scripts/kit.py auto --profile 3-dual-full --work-dir build/my-f50pro --spd-mode sudo --webui-password "<密码>" --generate-password --execute
+     mkdir -p build/my-device/backup
+     sudo -v && .venv/bin/python -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass('原厂后台密码: '))))" | sudo .venv/bin/python scripts/kit.py backup --output-dir build/my-device/backup --authorize-device-reboot --confirm-mu3356 --secrets-stdin
      ```
+   - 先用普通账户创建上面的目录。确认可以登录 USB 所接设备的原厂后台，必要时连接它的原厂 Wi-Fi。完成 Mac 权限确认后，上面的命令会隐藏输入原厂后台密码。请保留管道和 `--secrets-stdin`。备份成功后按 [macOS 分步说明](multi-platform-host.md)继续生成计划，沿用 `--work-dir build/my-device`。
 
 3. **安卓手机 / 平板 OTG（Termux）**：
    - 请务必从 **F-Droid** 安装 `Termux` 和 `Termux:API`（勿用 Google Play 旧版）。
    - **已 Root 手机**：加 `--spd-mode su`，支持完整 `--kickto 2` 自动抓端口流程。
+   - Termux 也读不到型号，同样要看机身标签确认是 `MU3356`，再加 `--confirm-mu3356`。
    - **未 Root 手机**：`--spd-mode termux-usb` 为**实验性工具**，因系统单次 USB FD 授权在设备重启/重置后即失效，无法自动跑完一键闭环，不推荐零基础小白使用。
 
 ---
@@ -336,10 +372,29 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 ### Q1：刷机途中突然报错中断了怎么办？会变砖吗？
 - **先看屏幕和报错文件，不要慌张反复断电！**
-- 工具在写入/读回比对失败时，会**主动停止且不发送 `reset` 重启命令、不切换槽位**，并生成：
+- **写入或读回中断后保持供电和连接，先不要拔线、长按按键或切槽。** 启动标记写入或读回失败时，下次启动目标可能已经改变。用故障中心的只读核查查看中断状态，并保留以下记录。
   - `build\my-f50pro\build\flash-run\flash_state.json`
   - `build\my-f50pro\build\flash-run\flash_failure_report.json`
-- 绝大多数情况下原本的系统分区（`_a` 槽）丝毫未损！只要确认是连接线松动或读回校验失败，排除线材/USB 口后重新执行带 `--reuse-backup` 的命令或写回原槽引导块即可。
+- 方案 1 会改写当前安卓启动分区，方案 3 也可能正在补写安卓。发现未完成的分区时，保留本机备份、原工作目录和原方案，按核查结果补写并读回验证。只解锁不会修复分区。无法确认状态时请先导出脱敏诊断报告求助。
+- **只有在核查确认相关启动分区完整、下一启动目标安全后**，才可以开机继续未完成的配置。
+  - **v1.4.1 及更早版本请勿直接重跑正式刷入**。旧版 `auto --execute --reuse-backup --resume` 在计划或验收记录不匹配时可能重新刷写。保留原备份、计划和读回记录。确认已完成刷写和读回后，只按[第 6 步](../AGENT-FLASH.md#step-6-os-provisioning)继续尚未完成的配置。无法确认时请停止。
+  - v1.4.2 已修复续跑逻辑。只有确认分区已完整写入并通过校验，才可沿用原工作目录、原计划和原方案进行续跑。程序拒绝续跑时请保留现场，不要去掉 `--resume` 重试。
+  - 升级工具后先用原工作目录重新做离线预览。若显示“旧计划仅可续跑”，图形版只会请求确认续跑。方案 3 若还要写入安卓镜像，请核对预览中含新版回退脚本的 `init_boot` 摘要。命令行沿用 `--reuse-backup --resume --expected-plan-sha256 <原计划摘要>`，另加 `--expected-resume-init-boot-sha256 <预览中 flash.resume_init_boot_sha256 的值>`。已写好且校验匹配的安卓镜像会跳过。不要改动原计划、镜像或刷写记录。
+  - 方案 3 已经进入安卓时，续跑会先核对原计划和 OpenWrt 配置报告。若提示无法确认上次设置，请检查这次填写的 Wi-Fi 名称、密码、时区、USB 网络模式、是否永久保存和 OpenClash 选项。沿用上次设置完成续跑。需要变更时，等设备返回 OpenWrt 后，再按原计划单独运行 `provision-openwrt`。请保留工作目录里的凭据文件，不要上传。
+  - 要永久保存 USB 网络模式，请同时指定 `--usb-net-persist` 和具体的 `--usb-net-mode`，可选 `ncm`、`ecm` 或 `rndis`。如需保持当前模式，省略这两个选项即可。
+  - 旧版报告缺少计划摘要时，重新配置会沿用同一台设备报告中用户未重新指定的 Wi-Fi 名称和时区。图形版在续跑时会忽略未编辑的默认 Wi-Fi 名称。
+  - 若安卓验收通过后切回 OpenWrt 时中断，请保留原工作目录里的 `android_provision_state.json`。若设备仍停在同一次安卓启动，且工具能确认完成标记、原计划和已写入的 OpenWrt 启动选择一致，续跑只补做重启和返回验收。若证据缺失或状态改变，请保留现场，勿手动改写启动标记。
+  - 如果设备已经进入安卓，旧版 OpenWrt 报告又缺少计划摘要，工具会先核对并继续安卓配置，确认返回原机 OpenWrt 后再完成配网和验收。此时自动流程需要返回 OpenWrt，无法使用 `--stay-android`。仅需配置安卓时，请按第 6 步运行 `provision-android`。旧版未标明设备身份的 ttyd 凭据会保存在工作目录的 `build/.previous-ttyd-*/` 下，请妥善保管，勿上传。
+- **提示「拒绝开始：上次刷机写到一半中断了」**：用原来的方案重新刷完，再换别的方案。没写完的系统在补写完整之前不能启动，解锁也不会让它变得能启动。
+
+#### 启动槽急救需要哪些文件？
+
+- **只读检测**可以在没有备份时运行。它会判断两个槽位的状态，不写分区。
+- **执行修复**需要这台设备已有的完整 BROM 备份。图形版读取当前会话目录下的 `backup`。使用 `kit.py rescue-slot` 时，可用 `--backup-dir` 指定原备份目录。工具会复核原有的 `SHA256SUMS.txt`、设备身份以及分区表，再核对获准写入的 32 字节启动控制块。缺少校验清单或身份不符时会停止。
+- 如果备份的 `super` 元数据无法解析，工具仍可显示只读检查结果，但不会据此构建、刷写或回退到无法确认的安卓槽。保留原备份和中断记录，不要自行补写校验清单。
+- 若启动记录中有 `verity_corrupted`，相应槽已被标记为损坏。工具会将它排除在启动和回退目标之外。预检未能确认安全的启动目标时，工具不会发送重启命令，请保持供电和连接并保留诊断记录。
+- 双系统安卓试启动时，工具会确认回退计时器正在运行。若提示 `Android rollback timer is not armed`，请保留原计划和诊断报告，停止配置。不要手动删除回退标记。
+- 双系统安卓试启动时，如果电脑失联，设备在首次 480 秒计时结束后检查配置进度。暂停期间连续 480 秒没有新进度会恢复回退流程。该保护需要用新模板构建镜像，已刷入的旧镜像不会自动更新。不要为了触发回退而拔线或断电。
 
 ### Q2：装驱动报 `No matching device found`，或 F50 Pro 插电脑完全识别不到 / 卡在 `Waiting for boot_diag`？
 1. **运行驱动脚本提示 `No matching device found`**：
@@ -350,23 +405,23 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
    - **优先换数据线和 USB 口**：很多纯充电线不支持高速数据；换一根确认能给手机传数据的 **USB-A 转 Type-C 或双 C 数据线**，直插台式机**主板后置 USB 口**（不要走扩展坞/前置面板）。
    - **检查设备管理器 RNDIS 驱动**：正常开机插上电脑应出现 `VID_19D2&PID_0246`（Remote NDIS 网卡；仅看到「便携设备 -> MTP USB 设备」说明数据线已通，请展开「网络适配器」检查 RNDIS 或进后台把 USB 模式设为自动/RNDIS）。若 RNDIS 带黄色感叹号，右键 **更新驱动程序 -> 浏览我的电脑 -> 让我从计算机上的可用驱动程序列表中选取 -> 网络适配器 -> Microsoft -> 基于远程 NDIS 的 Internet 共享设备**。
 3. **驱动已装仍卡在 `Waiting for boot_diag`，或报错 `0x8b wrong mode`**：
-   - **报错 `0x8b wrong mode`**：上次异常中断后设备常驻在 FDL2 状态。请**彻底拔掉 F50 Pro 数据线断电等待 5 秒**，重新直插主板后置 USB 口待开机后再重试。
-   - 确认你的 `--webui-password` 输入正确（如果修改过原厂密码，请填修改后的现用密码；填错会立刻报 `WebUIAuthError` 退出）；
+   - **报错 `0x8b wrong mode`** 时先按 Q1 核查。只有确认没有未完成写入、启动槽完整且启动目标明确时，才可断电等待 5 秒，再直插主板后置 USB 口。
+   - 隐藏输入时使用当前的原厂后台密码。
    - 如果电脑以前装过老版展锐串口驱动（`SPRD U2S Diag` 抢占了 `1782:4D00`），可用 **Zadig**（`Options -> List All Devices`）在刷机窗口将 `1782:4D00` 强行替换为 **WinUSB**；
-   - 若你不知道原厂 WebUI 密码（也进不去后台），可在出现 `Waiting for boot_diag` 时手动按厂商进线刷模式方式重新插拔上电。
+   - 请按步骤 A1 确认原厂后台地址和密码后再备份。「等待原 USB 端口进入下载模式」表示程序还在尝试自动重启。请等到明确提示「手动重启」后再操作，并确认只接着这一台能正常启动、标签为 MU3356 的设备。全程不要换线、换端口或换设备。
 
 ### Q2.5：升级过中兴官方 OTA，原厂安卓在 `_b` 槽怎么办？
 - `v1.1.5+` 会在离线解析备份 `misc+2048` BCAB 时**自动识别原厂安卓当前所在槽位（`_a` 或 `_b`）**：
   - 绝不会盲目覆盖正在运行的原厂安卓 `_b` 槽；
   - 自动执行对称 `B -> A` BSP 同步、基于 `_b` 槽派生 `trustos_a` 与镜像，并**自动重打包 OpenWrt `initramfs`**（写入 `/etc/mu300-android-slot=b` 并注入 `misc-bc-slot-b.bin` 与 `misc-bc-slot-a-trial.bin`）。
-  - *诚实边界提示*：对称 `_b` 安卓 / `_a` OpenWrt 布局已完成全量离线单测与 CPIO/BCAB 字节校验，但**尚待在真实 OTA 后 B28 物理机上实测验证**，实刷前请务必确认原厂全量备份已完整保存。
+  - *诚实边界提示*：对称 `_b` 安卓 / `_a` OpenWrt 布局已完成全量离线单测与 CPIO/BCAB 字节校验，并有用户反馈在 `B28` 上用 `v1.3.0` 刷成功（#1），作者自己还没有实机验证，实刷前请务必确认原厂全量备份已完整保存。
 
 ### Q3：提示 `Target unit identity mismatch`（设备指纹不匹配）？
 - 说明你拿**A 机器的 `backup`** 去刷 **B 机器** 了！这是安全锁主动救了你一命——请为当前插着的设备新建一个 `--work-dir`（例如 `build\device-2`）重新备份并生成计划。
 
 ### Q4：怎么还原回纯原厂状态？
 - **情况一：卡在 OpenWrt `_b`，只想切回原厂安卓 `_a`**
-  - 若能通过 USB/Wi-Fi 连上 OpenWrt：直接长按按键 5 秒，或在 SSH 里执行 `/opt/mu300/bin/mu300-next-boot android && reboot`。
+  - 能连上 OpenWrt 仅说明当前系统可用。先按 Q1 核查，确认安卓启动分区完整后才可切换。安卓写入中断或状态不明时，禁止长按切槽、手动设置启动标记或执行回退。
   - 若进不去系统但能进 `SPRD4` 下载模式，请使用带设备指纹、GPT、写前槽位状态与读回 SHA-256 校验的受控回退命令切回 `_a`（务必传入步骤 1 干跑输出的 `plan_sha256` 与 `rollback_sha256`）：
     ```powershell
     .\.venv\Scripts\python.exe scripts\kit.py rollback-a --plan build\my-f50pro\build\flash_plan.json
@@ -377,14 +432,14 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
       --execute
     ```
 - **情况二：彻底还原已修改过的系统与 BSP 分区回出厂状态**
-  - **切勿执行未经 GPT / 本机身份 / 读回核验的裸 `spd_dump w ... reset` 命令！**完整还原必须从 `flash_plan.json["operations"]` 派生实际修改过的全部目标分区（含 `_a`/`_b` 引导区、全部同步过的 `_b` 槽 BSP 分区与 `fulldumpdb`），并严格遵循 [docs/recovery-and-safety.md](recovery-and-safety.md) 场景 B 的受控核验与逐分区读回流程。
+  - **切回安卓只调整启动槽，完整还原还要恢复镜像。**合并 `flash_plan.json` 的 `operations` 和 `android_a_stage`，对照写入记录列出实际改动的引导区、同步的 BSP 分区和 `fulldumpdb`。方案 3 还要核对实际安卓槽的 `trustos_a`、`init_boot_a`（反槽为 `trustos_b`、`init_boot_b`）。按 [恢复与安全指南](recovery-and-safety.md) 场景 B 核验本机身份和 GPT，逐分区读回。切勿直接执行 `spd_dump w ... reset`。
 
 ### Q5：运行 `kit.py probe` 进行一键只读体检
 任何时候想检查设备当前双系统、按键配置、OpenClash 和宿主机网络路由是否健康，都可以运行只读巡检（不重启、不改设备）：
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py probe `
-  --profile 3-dual-full `
+  --plan build\my-f50pro\build\flash_plan.json `
   --credentials-file build\my-f50pro\build\openwrt-credentials.json `
   --openclash
 ```
@@ -396,7 +451,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 - 程序不会自动上传任何内容。密码、IMEI、序列号、Wi-Fi 名称和本机路径会自动隐藏，但 GitHub 上的内容所有人都能看到，提交前请自己再看一遍。
 
 ### Q7：提示「没能确认设备型号」或 `the device model is unverified`，怎么办？
-- 这是保护措施，设备没有被改动。程序启动刷机前要**通过 USB 线**从原厂后台读到型号是 `MU3356` 才会继续。设备没开机、已在刷机模式、正在运行 OpenWrt，或在方案 3 的安卓里（默认关闭 USB 网卡）都会读不到；用苹果电脑或安卓手机（Termux）操作也读不到。这些都是正常现象。通过 Wi-Fi 或局域网读到的型号可能是另一台设备的，不能作为依据。
+- 这是保护措施，设备没有被改动。程序启动刷机前要**通过 USB 线**从原厂后台读到型号是 `MU3356` 才会继续。设备没开机、已在刷机模式、正在运行 OpenWrt，或在关闭了 USB 网卡的安卓里都会读不到；用苹果电脑或安卓手机（Termux）操作也读不到。这些都是正常现象。通过 Wi-Fi 或局域网读到的型号可能是另一台设备的，不能作为依据。
 - **先看机身标签上的型号。** `MU3353`（F50 Pro 焕新版）和 `MU5353`（U30 Pro 焕新版）换成了展锐 V610 芯片，**进入刷机模式就会变砖**，请立即拔掉，不要用任何工具尝试。
 - 确认标签是 `MU3356` 后：图形版点「确认是 MU3356」，再重新点刚才的操作，开始前会请你对照标签确认，之后每次操作都会问；命令行版在原命令后加 `--confirm-mu3356` 重新运行，每次运行都要加。
 - 原厂安卓想让程序自己读到型号：等设备完全开机，并用 USB 线连接；改过原厂后台地址的，图形版在「② 方案与密码设置」里填新地址，命令行版加 `--webui-host <地址>`（用 http，不要用 https）。

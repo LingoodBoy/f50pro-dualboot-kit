@@ -31,15 +31,22 @@
 支持全部 3 种配置（推荐 `3-dual-full`）：
 
 ```powershell
-# 完整双系统 + 双向 5 秒按键切换 + 2 GiB 存储 + Wi-Fi 指示灯修复
+# 1. 先做只读全量备份
+.\.venv\Scripts\python.exe scripts\kit.py backup `
+  --output-dir build\b28-session\backup `
+  --authorize-device-reboot `
+  --webui-password "<WEBUI_PASSWORD>"
+
+# 2. 生成预览，不写设备。完整双系统 + 双向 5 秒按键切换 + 2 GiB 存储 + Wi-Fi 指示灯修复
 .\.venv\Scripts\python.exe scripts\kit.py auto `
   --profile 3-dual-full `
   --work-dir build\b28-session `
+  --reuse-backup `
   --webui-password "<WEBUI_PASSWORD>" `
   --generate-password
 ```
 
-检查 `build\b28-session\build\flash_plan.json` 并确认后加 `--execute` 执行。
+检查 `build\b28-session\build\flash_plan.json` 并确认后，在第 2 条命令后面加 `--execute` 执行。从源码运行时要先设置更新公钥，见[新手教程](beginner-guide.md)的步骤 A3。
 
 ## 4. 使用与指示灯状态说明
 

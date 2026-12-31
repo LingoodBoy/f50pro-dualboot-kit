@@ -19,13 +19,18 @@ import struct
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from brom_backup import (
+    _IN_MEMORY_READBACK_MAX,
+    CONFIRM_MU3356_HELP,
     FATAL_SPD_RE,
     SpdSession,
+    _DownloadGate,
     _explain_libusb_error,
+    apply_model_confirmation,
     erase_partition_fenced,
     open_sprd4_session,
     parse_partition_xml,
@@ -34,6 +39,7 @@ from brom_backup import (
     unlink_retrying,
 )
 from common import (
+    ANDROID_STAGE_STATE,
     ASSETS_DIR,
     DEFAULT_TOOLS_DIR,
     F50PRO_VENDOR_BOOT_EXTRA_ARGS,
@@ -45,6 +51,7 @@ from common import (
     AuthContext,
     align_up,
     allowed_brom_ops_for_slots,
+    android_return_hashes,
     android_trial_fallback_bcab_variants,
     bsp_sync_pairs,
     build_slot_bcab_block,
@@ -57,14 +64,22 @@ from common import (
     file_is_all_zero,
     has_link_or_reparse_in_ancestry,
     hash_identity_partition_bytes,
+    usable_identity_data,
+    is_interrupted_write,
     is_link_or_reparse,
+    normalize_sha256,
     opposite_slot,
     parse_avb_footer,
     parse_boot_control,
+    UnsupportedBootControl,
+    preferred_slot,
+    require_android_fallback,
+    validate_openwrt_bcab,
     plan_identity_matches_backup,
-    refuse_interrupted_android_stage,
+    refuse_unfinished_slot,
     parse_newc_cpio,
     read_json,
+    recorded_android_slot,
     repack_boot_v4_with_avb,
     repack_vendor_boot_v4,
     resolve_tool,
@@ -73,9 +88,13 @@ from common import (
     heartbeat_scope,
     pulse_heartbeat,
     session_heartbeat,
+    settle_boot_flag_records,
+    settle_unfinished_partitions,
     sha256_file,
     write_json,
-    write_left_unresolved,
+    unfinished_in_slot,
+    unfinished_partitions,
+    unresolved_write,
 )
 
 
@@ -127,6 +146,40 @@ def _is_expected_openwrt_ext4_drift(live_buf: bytes, bak_hdr: bytes) -> bool:
     bak_mnt = struct.unpack_from("<H", bak_hdr, 0x434)[0]
     live_mnt = struct.unpack_from("<H", live_buf, 0x434)[0]
     return 0 <= (live_mnt - bak_mnt) <= 32
+
+
+def _is_mounted_since(live_hdr: bytes, target_hdr: bytes) -> bool:
+    """A mount count increase is necessary, never sufficient evidence of a completed installation."""
+    return (_is_expected_openwrt_ext4_drift(live_hdr, target_hdr)
+            and struct.unpack_from("<H", live_hdr, 0x434)[0] > struct.unpack_from("<H", target_hdr, 0x434)[0]
+            and live_hdr[:1024] == target_hdr[:1024] and live_hdr[2048:] == target_hdr[2048:])
+
+
+def _verified_before_boot(run_dir: Path, plan_sha: str, unit: str | None, op: dict[str, Any]) -> bool:
+    """A changed image can never serve as its own original readback receipt."""
+    if not unit:
+        return False
+    try:
+        for name in ("flash_result.json", "flash_state.json"):
+            path = run_dir / name
+            if _has_unsafe_link(path):
+                return False
+            record = read_json(path)
+            identity = record["device_identity_verified"]
+            if (record["status"] != "FLASH_AND_READBACK_VERIFIED" or record["plan_sha256"] != plan_sha
+                    or identity["verified"] is not True or identity["unit_identity_sha256"] != unit):
+                return False
+            matches = [r for r in record["verified_partitions"] if r["partition"] == op["partition"]]
+            if len(matches) != 1 or matches[0]["size_bytes"] != op["size_bytes"]:
+                return False
+            item = matches[0]
+            key = {"already_verified": "sha256", "already_verified_post_boot_drift": "original_verified_sha256",
+                   op["op"]: "readback_sha256"}.get(item["method"])
+            if not key or item[key] != op["sha256"]:
+                return False
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    return True
 
 
 def _is_expected_openwrt_boot_log_drift(live_boot: bytes, bak_boot: bytes) -> bool:
@@ -296,8 +349,7 @@ def _open_exclusive_nofollow_wb(path: Path) -> int:
     return fd
 
 
-def _capture_exclusive_pre_overwrite_snapshot(run_dir: Path, part: str, full_live: bytes) -> dict[str, Any]:
-    """Persist an exclusive, fsynced, readback-verified pre-overwrite recovery snapshot without overwriting prior ones."""
+def _new_snapshot_file(run_dir: Path, part: str) -> Path:
     if _has_unsafe_link(run_dir):
         raise ValueError(f"Refusing symlink/reparse flash-run directory: {run_dir}")
     snap_dir = run_dir / "pre_overwrite_snapshots"
@@ -312,12 +364,29 @@ def _capture_exclusive_pre_overwrite_snapshot(run_dir: Path, part: str, full_liv
     if _has_unsafe_link(snap_dir):
         raise ValueError(f"Refusing symlink/reparse pre_overwrite_snapshots directory: {snap_dir}")
 
-    live_snap_sha = sha256_bytes(full_live)
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    stem = f"{part}.{ts}.{secrets.token_hex(6)}.pre_overwrite"
-    snap_file = snap_dir / f"{stem}.img"
-    sha_file = snap_dir / f"{stem}.sha256"
+    return snap_dir / f"{part}.{ts}.{secrets.token_hex(6)}.pre_overwrite.img"
 
+
+def _capture_large_snapshot(sess: Any, run_dir: Path, part: str, size: int) -> dict[str, Any]:
+    """For large OpenWrt partitions, stream straight to disk, with the FDL2 link kept alive while the copy is checked."""
+    if size <= _IN_MEMORY_READBACK_MAX or not hasattr(sess, "read_part_to_file"):
+        data = sess.read_part(part, size, f"{part}_pre_snapshot.bin")
+        sess.safe_unlink(f"{part}_pre_snapshot.bin")
+        return _capture_exclusive_pre_overwrite_snapshot(run_dir, part, data)
+    snap_file = _new_snapshot_file(run_dir, part)
+    sess.read_part_to_file(part, size, snap_file)
+    with heartbeat_scope(session_heartbeat(sess)):
+        digest, total, _ = scan_file_digest_and_zero(snap_file)
+    if is_link_or_reparse(snap_file) or total != size:
+        raise RuntimeError(f"Pre-overwrite {part} snapshot is incomplete: {total} B of {size} B")
+    return _seal_snapshot(snap_file, part, size, str(digest))
+
+
+def _capture_exclusive_pre_overwrite_snapshot(run_dir: Path, part: str, full_live: bytes) -> dict[str, Any]:
+    """Persist an exclusive, fsynced, readback-verified pre-overwrite recovery snapshot without overwriting prior ones."""
+    snap_file = _new_snapshot_file(run_dir, part)
+    live_snap_sha = sha256_bytes(full_live)
     fd_img = _open_exclusive_nofollow_wb(snap_file)
     with os.fdopen(fd_img, "wb") as sfh:
         sfh.write(full_live)
@@ -325,10 +394,14 @@ def _capture_exclusive_pre_overwrite_snapshot(run_dir: Path, part: str, full_liv
         os.fsync(sfh.fileno())
     if is_link_or_reparse(snap_file) or sha256_file(snap_file) != live_snap_sha:
         raise RuntimeError(f"Pre-overwrite {part} snapshot disk verification failed")
+    return _seal_snapshot(snap_file, part, len(full_live), live_snap_sha)
 
+
+def _seal_snapshot(snap_file: Path, part: str, size: int, digest: str) -> dict[str, Any]:
+    sha_file = snap_file.with_suffix(".sha256")
     fd_sha = _open_exclusive_nofollow_wb(sha_file)
     with os.fdopen(fd_sha, "wb") as xfh:
-        xfh.write(f"{live_snap_sha} *{snap_file.name}\n".encode("utf-8"))
+        xfh.write(f"{digest} *{snap_file.name}\n".encode("utf-8"))
         xfh.flush()
         os.fsync(xfh.fileno())
     if is_link_or_reparse(sha_file):
@@ -337,8 +410,8 @@ def _capture_exclusive_pre_overwrite_snapshot(run_dir: Path, part: str, full_liv
     return {
         "file": str(snap_file),
         "sha256_file": str(sha_file),
-        "size_bytes": len(full_live),
-        "sha256": live_snap_sha,
+        "size_bytes": size,
+        "sha256": digest,
     }
 
 
@@ -365,6 +438,89 @@ def _acquire_workspace_locks(workspace_dirs: list[Path]) -> list["_WorkspaceLock
     return locks
 
 
+@dataclass(frozen=True)
+class LegacyTimerResume:
+    """Profile 1 was written in BROM. Only Profile 3 may still need an Android image."""
+
+    init_boot: bytes | None = None
+    # Evidence only. An earlier supplement must never become a new write target.
+    previous_init_boot: bytes | None = None
+
+    @property
+    def digest(self) -> str | None:
+        return sha256_bytes(self.init_boot) if self.init_boot is not None else None
+
+
+def _stage_matches(part: str, slot: str, actual: str, planned: str, legacy: LegacyTimerResume | None) -> bool:
+    actual = actual.lower()
+    if actual == planned.lower():
+        return True
+    if part != f"init_boot_{slot}" or legacy is None:
+        return False
+    return actual == legacy.digest or (
+        legacy.previous_init_boot is not None and actual == sha256_bytes(legacy.previous_init_boot)
+    )
+
+
+def _known_old_timer(script: bytes, slot: str, token: str, known_good: bytes | None) -> bool:
+    """Undo exactly the substitutions made by the old renderer, then identify the complete LF template."""
+    if slot not in ("a", "b") or (token and not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", token)):
+        return False
+    for line, placeholder, value in (
+        (b'[ "__ENABLE_RETURN_B_TIMER__" = "1" ] || exit 0', b"__ENABLE_RETURN_B_TIMER__", b"1" if token else b"0"),
+        (b'[ "$(getprop ro.boot.slot_suffix)" = "__ANDROID_SLOT_SUFFIX__" ] || exit 1', b"__ANDROID_SLOT_SUFFIX__", f"_{slot}".encode()),
+        (b'TOKEN="__ROLLBACK_TOKEN__"', b"__ROLLBACK_TOKEN__", token.encode()),
+    ):
+        rendered = line.replace(placeholder, value)
+        if script.count(rendered) != 1:
+            return False
+        script = script.replace(rendered, line)
+    if sha256_bytes(script) in {
+        "f6d45b7db9cfee67cc2c8305db6e2f344432d9d22a335290bbdf3442efb84dd4",  # v1.4.1
+        "c286cc363f574f3e4444c85e95b1aa91fabf8fce7e11c37acebae8c09b8ed079",  # 48cf4ea
+        "80126a8d1b77cde503a8f2e083d8acd766cc7a1203b8f12e31d1bf52979caf2d",  # ee4695f
+    }:
+        return True
+    # The next revision pinned the payload and all permitted trial states.
+    # Match those values against this plan before checking the entire template.
+    payload = known_good or b""
+    for line, placeholder, value in (
+        (b'[ "$saved" = "__RETURN_BASE64__" ] || exit 1', b"__RETURN_BASE64__", base64.b64encode(payload)),
+        (b'    __TRIAL_HASHES__) ;;', b"__TRIAL_HASHES__", "|".join(android_return_hashes(slot)).encode()),
+        (b'[ "$(block_hash)" = "__RETURN_SHA256__" ] || exit 1', b"__RETURN_SHA256__", sha256_bytes(payload).encode()),
+    ):
+        rendered = line.replace(placeholder, value)
+        if script.count(rendered) != 1:
+            return False
+        script = script.replace(rendered, line)
+    return sha256_bytes(script) == "c4b0a88ae3ef81bc03ac58ec27cf58bf4b0bd21c8cb27ff5a48cbfab335ded9f"  # 0aa48ab
+
+
+class FlashRecordConflict(ValueError):
+    """A new preview must not overwrite the plan when completion evidence conflicts."""
+
+
+def check_flash_on_record(run_dir: Path, plan_sha: str) -> None:
+    paths = [run_dir / name for name in ("flash_result.json", "flash_state.json")]
+    for path in paths:
+        if _has_unsafe_link(path):
+            raise FlashRecordConflict(f"Refusing linked flash record: {path.name}")
+    restore_flash_result(run_dir)
+    records = []
+    for path in paths:
+        try:
+            rec = read_json(path)
+        except (OSError, ValueError):
+            rec = None
+        records.append(rec if isinstance(rec, dict) else {})
+    complete = "FLASH_AND_READBACK_VERIFIED"
+    for path, rec in zip(paths, records):
+        if rec.get("status") != complete or rec.get("plan_sha256") != plan_sha:
+            if any(r.get("status") == complete for r in records) and rec.get("plan_sha256") != plan_sha:
+                raise FlashRecordConflict(f"{path.name} 与原计划或另一份刷写记录不符，请保留原工作目录并核对。")
+            raise ValueError(f"{path.name} 里没有这份计划已经写完并核对通过的记录 / this plan is not on record as completely flashed")
+
+
 def _verify_android_init_boot_provenance(
     cand_bytes: bytes,
     stock_bytes: bytes,
@@ -376,9 +532,10 @@ def _verify_android_init_boot_provenance(
     openwrt_slot: str | None = None,
     env_dir: Path | None = None,
     backup_misc: bytes | None = None,
-) -> None:
+    recorded_plan: tuple[Path, str] | None = None,
+) -> LegacyTimerResume | None:
     """Prove Android Magisk init_boot was re-derived identically from backed-up stock + verified assets & runtime."""
-    from build_images import _render_template
+    from build_images import _render_return_script, _render_template
     from inspect_backup import inspect_init_boot
 
     if plan is None or env_dir is None:
@@ -406,7 +563,10 @@ def _verify_android_init_boot_provenance(
     if not ib_meta.get("already_magisk") or (expected_model and ib_meta.get("model") != expected_model):
         raise ValueError(f"{label} payload fails Magisk/model provenance validation")
 
-    cand_dedup = {e["name"]: e for e in parse_newc_cpio(decompress_lz4_legacy(cand_ram))}
+    entries = parse_newc_cpio(decompress_lz4_legacy(cand_ram))
+    cand_dedup = {e["name"]: e for e in entries}
+    if len(cand_dedup) != len(entries):
+        raise ValueError(f"{label} duplicate ramdisk entries")
     st_k_sz, st_r_sz = struct.unpack_from("<II", stock_bytes, 8)
     st_r_off = 4096 + align_up(st_k_sz, 4096)
     stock_entries = parse_newc_cpio(decompress_lz4_legacy(stock_bytes[st_r_off : st_r_off + st_r_sz]))
@@ -501,6 +661,24 @@ def _verify_android_init_boot_provenance(
     if enable_timer and not rollback_tok:
         raise ValueError(f"{label} missing dual-boot rollback_token in plan metadata")
     scripts_dir = ASSETS_DIR / "android-scripts"
+    exp_known_bcab = None
+    if prof_cfg["openwrt"]:
+        if not backup_misc or len(backup_misc) < MISC_BC_OFFSET + 32:
+            raise ValueError(f"{label} missing backup misc to derive expected known-good BCAB")
+        stock_mc = parse_boot_control(backup_misc)
+        and_boot = bool(stock_mc["slots"][android_slot]["successful"] or stock_mc["slots"][android_slot]["tries_remaining"])
+        t_base = (
+            backup_misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
+            if (stock_mc["suffix"] in (f"_{android_slot}", f"_{ow_slot}") and and_boot)
+            else build_slot_bcab_block(android_slot, trial=False)
+        )
+        exp_known_bcab = build_trial_bcab(t_base, ow_slot, tries=6)
+        kg_ent = cand_dedup.get("overlay.d/sbin/f50pro-known-good-b-bcab.bin")
+        if kg_ent is None or kg_ent["mode"] != 0o100644 or kg_ent["data"] != exp_known_bcab:
+            raise ValueError(f"{label} overlay known-good-{ow_slot} BCAB mismatches backup-derived block")
+    elif "overlay.d/sbin/f50pro-known-good-b-bcab.bin" in cand_dedup:
+        raise ValueError(f"{label} Profile 1 must not include known-good return BCAB")
+
     expected_scripts = {
         "overlay.d/f50pro-root.rc": (0o100644, _render_template(scripts_dir / "overlay-root.rc", {})),
         "overlay.d/sbin/f50pro-root-onboot.sh": (
@@ -512,20 +690,29 @@ def _verify_android_init_boot_provenance(
         ),
         "overlay.d/sbin/f50pro-test-return-b.sh": (
             0o100755,
-            _render_template(
-                scripts_dir / "overlay-return-b.sh.tpl",
-                {
-                    "__ENABLE_RETURN_B_TIMER__": "1" if enable_timer else "0",
-                    "__ROLLBACK_TOKEN__": rollback_tok,
-                    "__ANDROID_SLOT_SUFFIX__": f"_{android_slot}",
-                },
-            ),
+            _render_return_script(android_slot, rollback_tok if enable_timer else "", exp_known_bcab),
         ),
     }
+    legacy = False
+    timer = "overlay.d/sbin/f50pro-test-return-b.sh"
     for s_name, (exp_mode, exp_data) in expected_scripts.items():
         s_ent = cand_dedup.get(s_name)
-        if s_ent is None or s_ent["mode"] != exp_mode or s_ent["data"] != exp_data:
-            raise ValueError(f"{label} overlay script {s_name!r} mismatches verified asset template")
+        if s_ent is not None and s_ent["mode"] == exp_mode:
+            if s_ent["data"] == exp_data:
+                continue
+            if (s_name == timer and recorded_plan is not None
+                    and _known_old_timer(s_ent["data"], android_slot, rollback_tok if enable_timer else "", exp_known_bcab)):
+                path, approved = recorded_plan
+                out = Path(plan["out_dir"])
+                if _has_unsafe_link(path) or _has_unsafe_link(out) or path.resolve() != out.resolve() / "flash_plan.json":
+                    raise ValueError("Legacy resume requires the original flash_plan.json")
+                raw = path.read_bytes()
+                if sha256_bytes(raw) != approved or json.loads(raw.decode("utf-8")) != plan:
+                    raise ValueError("Legacy resume flash_plan.json mismatch")
+                check_flash_on_record(out / "flash-run", approved)
+                legacy = True
+                continue
+        raise ValueError(f"{label} overlay script {s_name!r} mismatches verified asset template")
 
     if cand_dedup.get("overlay.d", {}).get("mode") != 0o040750 or cand_dedup.get("overlay.d/sbin", {}).get("mode") != 0o040750:
         raise ValueError(f"{label} invalid overlay.d directory structure")
@@ -548,23 +735,6 @@ def _verify_android_init_boot_provenance(
     if sha256_bytes(pub_decoded) != exp_adb_sha:
         raise ValueError(f"{label} overlay ADB public key mismatches approved plan fingerprint")
 
-    if prof_cfg["openwrt"]:
-        if not backup_misc or len(backup_misc) < MISC_BC_OFFSET + 32:
-            raise ValueError(f"{label} missing backup misc to derive expected known-good BCAB")
-        stock_mc = parse_boot_control(backup_misc)
-        and_boot = bool(stock_mc["slots"][android_slot]["successful"] or stock_mc["slots"][android_slot]["tries_remaining"])
-        t_base = (
-            backup_misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
-            if (stock_mc["suffix"] in (f"_{android_slot}", f"_{ow_slot}") and and_boot)
-            else build_slot_bcab_block(android_slot, trial=False)
-        )
-        exp_known_bcab = build_trial_bcab(t_base, ow_slot, tries=6)
-        kg_ent = cand_dedup.get("overlay.d/sbin/f50pro-known-good-b-bcab.bin")
-        if kg_ent is None or kg_ent["mode"] != 0o100644 or kg_ent["data"] != exp_known_bcab:
-            raise ValueError(f"{label} overlay known-good-{ow_slot} BCAB mismatches backup-derived block")
-    elif "overlay.d/sbin/f50pro-known-good-b-bcab.bin" in cand_dedup:
-        raise ValueError(f"{label} Profile 1 must not include known-good return BCAB")
-
     overlay_names = [
         "overlay.d",
         "overlay.d/f50pro-root.rc",
@@ -585,6 +755,32 @@ def _verify_android_init_boot_provenance(
         extra = sorted(set(cand_dedup.keys()) - expected_all)
         missing_k = sorted(expected_all - set(cand_dedup.keys()))
         raise ValueError(f"{label} unexpected ramdisk entry set (extra={extra}, missing={missing_k})")
+
+    if not legacy:
+        return None
+    if not enable_timer:
+        return LegacyTimerResume()
+    # Keep the approved image and both receipts intact. Repack only in memory and
+    # check the candidate against today's assets without the compatibility path.
+    def repack_with_timer(script: bytes) -> bytes:
+        cand_dedup[timer]["data"] = script
+        new_ram = encode_lz4_legacy_stored(encode_newc_cpio(entries))
+        return repack_boot_v4_with_avb(stock_bytes, ramdisk=new_ram)[0]
+
+    current = expected_scripts[timer][1]
+    # 0aa48ab also left the original plan intact when supplementing v1.4.1.
+    # Reconstruct that exact image only if its pinned template and all fields match.
+    previous = current.replace(b'[ "$(block_hash)" = "$before" ] || exit 1\n', b"")
+    prior_image = None
+    if (previous != current and previous != cand_dedup[timer]["data"]
+            and _known_old_timer(previous, android_slot, rollback_tok, exp_known_bcab)):
+        prior_image = repack_with_timer(previous)
+    upgraded = repack_with_timer(current)
+    _verify_android_init_boot_provenance(
+        upgraded, stock_bytes, expected_model=expected_model, label=label, plan=plan,
+        android_slot=android_slot, openwrt_slot=ow_slot, env_dir=env_dir, backup_misc=backup_misc,
+    )
+    return LegacyTimerResume(upgraded, previous_init_boot=prior_image)
 
 
 def _redact_topology_val(key: str, val: object) -> str:
@@ -655,16 +851,21 @@ class _WorkspaceLock:
         self.release()
 
 
-def validate_plan_safety(plan: dict[str, Any], *, heartbeat_fn: Callable[[], None] | None = None) -> None:
+def validate_plan_safety(
+    plan: dict[str, Any], *, heartbeat_fn: Callable[[], None] | None = None,
+    recorded_plan: tuple[Path, str] | None = None,
+) -> LegacyTimerResume | None:
     """Enforce profile allowlists, backup-bound symmetric A/B slot roles, provenance, and artifact digests.
 
     ``heartbeat_fn`` (optional) is pulsed per operation and per hashed chunk so a held FDL2 session stays alive.
+    Only preview and post-flash provisioning pass ``recorded_plan``. Live BROM always requires current assets.
     """
     with heartbeat_scope(heartbeat_fn):
-        _validate_plan_safety_impl(plan)
+        return _validate_plan_safety_impl(plan, recorded_plan)
 
 
-def _validate_plan_safety_impl(plan: dict[str, Any]) -> None:
+def _validate_plan_safety_impl(plan: dict[str, Any], recorded_plan: tuple[Path, str] | None) -> LegacyTimerResume | None:
+    legacy = None
     prof_id = plan["profile"]
     prof = PROFILES[prof_id]
     android_slot = str(plan.get("android_slot") or "a")
@@ -686,9 +887,11 @@ def _validate_plan_safety_impl(plan: dict[str, Any]) -> None:
         if xml_p.is_file():
             part_caps = parse_partition_xml(xml_p)
         from build_images import derive_own_trustos_noavb
-        from inspect_backup import inspect_backup_dir, inspect_init_boot, inspect_vendor_boot
+        from inspect_backup import inspect_backup_dir, inspect_init_boot, inspect_vendor_boot, require_bootable_super
 
         hw = inspect_backup_dir(bdir_p)
+        require_android_fallback(parse_boot_control((bdir_p / "misc").read_bytes()), android_slot)
+        require_bootable_super(hw.get("super_slots") or {}, android_slot)
         hw_and_slot = str(hw["android_slot"])
         hw_ow_slot = str(hw["openwrt_slot"])
         if android_slot != hw_and_slot or openwrt_slot != hw_ow_slot:
@@ -719,7 +922,10 @@ def _validate_plan_safety_impl(plan: dict[str, Any]) -> None:
         if not plan_id or not isinstance(plan_id, dict):
             raise ValueError("Flash plan missing mandatory device_identity target binding")
         hw_id = hw.get("device_identity") or {}
-        if plan_id.get("unit_identity_sha256") != hw_id.get("unit_identity_sha256"):
+        if (
+            plan_id.get("unit_identity_sha256") != hw_id.get("unit_identity_sha256")
+            and not (recorded_plan is not None and plan_identity_matches_backup(plan_id, bdir_p))
+        ):
             raise ValueError("Flash plan device_identity.unit_identity_sha256 mismatches backup hardware facts")
         vb_key = f"vendor_boot_{hw_and_slot}_sha256"
         plan_vb = (plan_id.get("firmware_build") or {}).get(vb_key)
@@ -821,14 +1027,7 @@ def _validate_plan_safety_impl(plan: dict[str, Any]) -> None:
                 raise ValueError("OpenWrt trial boot requires backed-up boot control data")
             baseline = (bdir_p / "misc").read_bytes()
             stock = parse_boot_control(baseline)
-            and_bootable = bool(
-                stock["slots"][android_slot]["successful"] or stock["slots"][android_slot]["tries_remaining"]
-            )
-            trial_base = (
-                baseline[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
-                if (stock["suffix"] in (f"_{android_slot}", f"_{openwrt_slot}") and and_bootable)
-                else build_slot_bcab_block(android_slot, trial=False)
-            )
+            trial_base = baseline[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
             trial = build_trial_bcab(trial_base, openwrt_slot)
             fallback = boot_control["slots"][android_slot]
             if (
@@ -916,9 +1115,10 @@ def _validate_plan_safety_impl(plan: dict[str, Any]) -> None:
                 from build_images import verify_magisk_runtime
 
                 rt_manifest_p, _ = verify_magisk_runtime(plan)
-                _verify_android_init_boot_provenance(
+                legacy = _verify_android_init_boot_provenance(
                     fpath.read_bytes(),
                     (bdir_p / f"init_boot_{android_slot}").read_bytes(),
+                    recorded_plan=recorded_plan,
                     expected_model=hw["init_boot_active"].get("model"),
                     label=f"Android '{part}'",
                     plan=plan,
@@ -986,9 +1186,10 @@ def _validate_plan_safety_impl(plan: dict[str, Any]) -> None:
         from build_images import verify_magisk_runtime
 
         rt_manifest_p3, _ = verify_magisk_runtime(plan)
-        _verify_android_init_boot_provenance(
+        legacy = _verify_android_init_boot_provenance(
             ib_st_f.read_bytes(),
             (bdir_p / f"init_boot_{android_slot}").read_bytes(),
+            recorded_plan=recorded_plan,
             expected_model=hw["init_boot_active"].get("model"),
             label=f"Profile 3 staged init_boot_{android_slot}",
             plan=plan,
@@ -1001,6 +1202,7 @@ def _validate_plan_safety_impl(plan: dict[str, Any]) -> None:
         from build_images import verify_magisk_runtime
 
         verify_magisk_runtime(plan)
+    return legacy
 
 
 class _SpdSession(SpdSession):
@@ -1021,6 +1223,8 @@ class _SpdSession(SpdSession):
         log_mode: str = "w",
         webui_host: str = "auto",
         model_checked_before: bool = False,
+        download_gate: _DownloadGate | None = None,
+        reboot_timeout: float = 90.0,
     ):
         super().__init__(
             spd_dump,
@@ -1036,6 +1240,8 @@ class _SpdSession(SpdSession):
             popen_factory=subprocess.Popen,
             webui_host=webui_host,
             model_checked_before=model_checked_before,
+            download_gate=download_gate,
+            reboot_timeout=reboot_timeout,
         )
 
 
@@ -1107,13 +1313,15 @@ def _verify_live_target_identity(
     for pname, spec in sorted(unit_specs.items()):
         sz = int(spec["size_bytes"])
         probe_name = f"_{pname}_id_probe.bin"
-        raw = sess.read_part(pname, sz, probe_name)
-        sess.safe_unlink(probe_name)
+        try:
+            raw = sess.read_part(pname, sz, probe_name)
+        finally:
+            sess.safe_unlink(probe_name)  # numbers of the SIM and the device: not even a failed read leaves them behind
         digest, _ = hash_identity_partition_bytes(
             pname, raw, volatile_mask=spec.get("volatile_mask"), auto_detect=False
         )
-        if not raw or not any(raw):
-            raise RuntimeError(f"Live identity partition '{pname}' unexpectedly all-zero on target")
+        if not usable_identity_data(raw):
+            raise RuntimeError(f"Live identity partition '{pname}' unexpectedly all-zero or erased on target")
         if digest != spec["sha256"]:
             raise RuntimeError(
                 f"Target device identity mismatch on read-only '{pname}': connected hardware is NOT the backup source device"
@@ -1136,8 +1344,10 @@ def _verify_live_target_identity(
         raise RuntimeError(f"Flash plan missing mandatory firmware_build.{vb_part}_sha256 verification digest")
     vb_sz = (Path(plan["backup_dir"]) / vb_part).stat().st_size
     probe_fn = f"_{vb_part}_id_probe.bin"
-    vb_raw = sess.read_part(vb_part, vb_sz, probe_fn)
-    sess.safe_unlink(probe_fn)
+    try:
+        vb_raw = sess.read_part(vb_part, vb_sz, probe_fn)
+    finally:
+        sess.safe_unlink(probe_fn)
     if sha256_bytes(vb_raw) != expected_vb_sha:
         raise RuntimeError(f"Target {vb_part} firmware build digest mismatch against backup/plan")
 
@@ -1169,6 +1379,7 @@ def execute_flash(
     expected_plan_sha256: str | None = None,
     wait_sec: int = 90,
     on_wait_brom: Callable[[], None] | None = None,
+    resize_request: tuple[Any, Path] | None = None,
 ) -> dict[str, Any]:
     """Execute or dry-run a verified flash_plan.json with full readback verification and safe failure handling.
 
@@ -1182,6 +1393,7 @@ def execute_flash(
         raise ValueError(f"Refusing symlink/reparse flash_plan.json: {plan_path}")
     plan_raw = plan_path.read_bytes()
     plan_sha256 = sha256_bytes(plan_raw)
+    expected_plan_sha256 = normalize_sha256(expected_plan_sha256)
     plan: Any = None
     parse_exc: Exception | None = None
     try:
@@ -1196,9 +1408,10 @@ def execute_flash(
             )
         if parse_exc is not None:
             raise parse_exc
-        validate_plan_safety(plan)
+        legacy = validate_plan_safety(plan, recorded_plan=(plan_path, plan_sha256))
         return {
             "dry_run": True,
+            **({"resume_only": True, "resume_init_boot_sha256": legacy.digest} if legacy else {}),
             "device_mutated": False,
             "device_rebooted": False,
             "plan_sha256": plan_sha256,
@@ -1222,15 +1435,6 @@ def execute_flash(
     sess: Any = None
     session_closed = False
     try:
-        # Invalidate any prior checkpoint ONLY AFTER acquiring the shared workspace lock.
-        for fr_dir in (
-            plan_path.parent / "flash-run",
-            (out_dir_p / "flash-run") if out_dir_p is not None else None,
-        ):
-            if fr_dir is not None and not _has_unsafe_link(fr_dir):
-                fr_res = fr_dir / "flash_result.json"
-                if not is_link_or_reparse(fr_res):
-                    fr_res.unlink(missing_ok=True)
         if expected_plan_sha256 and plan_sha256 != expected_plan_sha256:
             raise ValueError(
                 f"Approved flash_plan.json SHA-256 mismatch inside execute_flash: {plan_sha256} != {expected_plan_sha256}"
@@ -1245,6 +1449,18 @@ def execute_flash(
         if not backup_dir_raw:
             raise ValueError("Flash plan missing backup_dir")
         backup_dir = Path(backup_dir_raw)
+        import repartition_tools as rp
+
+        partition_state = rp.pending(plan_path.parent)
+        if resize_request is None and (partition_state or backup_dir.parent.name == rp.RUN_DIR_NAME):
+            raise ValueError("分区计划需要独立确认。" + rp.NEXT_STEP)
+        if resize_request is not None:
+            resize_args, original_backup = resize_request
+            if (not expected_plan_sha256 or allow_dirty_target or plan["profile"] != rp.PROFILE
+                    or expected_plan_sha256 != resize_args.expected_plan_sha256):
+                raise ValueError("分区与刷机批准信息不一致")
+            rp.require_approval(resize_args, rp.plan_repartition(original_backup, plan_path.parent,
+                                size=rp.request(resize_args), profile=resize_args.profile))
         if _has_unsafe_link(backup_dir):
             raise ValueError(f"Refusing symlink/reparse backup_dir: {backup_dir}")
         sums_path = backup_dir / "SHA256SUMS.txt"
@@ -1280,12 +1496,15 @@ def execute_flash(
         if _has_unsafe_link(run_dir):
             raise ValueError(f"Refusing symlink/reparse flash-run directory: {run_dir}")
         run_dir.mkdir(parents=True, exist_ok=True)
-        earlier_write = write_left_unresolved(run_dir / "flash_state.json")
+        earlier, half_written = unresolved_write(run_dir / "flash_state.json"), unfinished_partitions(run_dir)
+        _refuse_plan_that_hides_an_interrupted_write(plan, earlier, half_written, allow_dirty_target=allow_dirty_target)
+        attempt_id = {"plan_sha256": plan_sha256, "unit_identity_sha256": _plan_unit(plan)}
+        # The record of a finished flash stays true, and --resume needs it, until this attempt really writes something.
+        finished_before = _finished_flash_on_record(run_dir)
         stage_dir = _make_private_stage_dir(run_dir, prefix=".stage-")
         fr_run_res = run_dir / "flash_result.json"
         if is_link_or_reparse(fr_run_res):
             raise ValueError(f"Refusing symlink/reparse flash_result.json: {fr_run_res}")
-        fr_run_res.unlink(missing_ok=True)
         prefer_var = "termux-usb" if spd_mode == "termux-usb" else ("su" if spd_mode == "su" else None)
         expected_xml = parse_partition_xml(backup_dir / "partition_list.xml")
 
@@ -1311,7 +1530,7 @@ def execute_flash(
             if any(o.get("partition") == "fulldumpdb" for o in plan["operations"]) and (backup_dir / "fulldumpdb").is_file()
             else 0
         )
-        required_free = max_stage_bytes + snap_reserve + (16 << 20)
+        required_free = 2 * max_stage_bytes + snap_reserve + (32 << 20)  # the staged image and its readback
         avail_free = shutil.disk_usage(stage_dir).free
         if avail_free < required_free:
             raise RuntimeError(
@@ -1351,9 +1570,11 @@ def execute_flash(
                 fail_state = {
                     "status": "FLASH_FAILED",
                     "profile": plan["profile"],
+                    **attempt_id,
                     "failed_stage": "connect_sprd4",
                     "error": str(exc) or "Failed to connect to F50 Pro SPRD4/BROM port",
-                    "device_mutated": earlier_write,
+                    "device_mutated": earlier is not None,
+                    "earlier_interruption": earlier,
                     "reset_sent": False,
                     "slot_switched": False,
                     "auto_rollback_attempted": False,
@@ -1364,8 +1585,9 @@ def execute_flash(
                     ],
                     "log_path": str(run_dir / "spd_dump_flash.log"),
                 }
-                write_json(run_dir / "flash_state.json", fail_state)
-                (run_dir / "flash_result.json").unlink(missing_ok=True)
+                if not finished_before:
+                    write_json(run_dir / "flash_state.json", fail_state)
+                    unlink_retrying(fr_run_res)
                 raise RuntimeError(fail_state["error"]) from exc
 
         prof_cfg = PROFILES[plan["profile"]]
@@ -1384,8 +1606,12 @@ def execute_flash(
         completed_keys: set[tuple[str, str, int]] = set()
         pre_overwrite_snapshots: dict[str, dict[str, Any]] = {}
         pre_read_cache: dict[tuple[str, str, int], bytes] = {}
+        accepted_live_bcab: bytes | None = None
         reconciling_committed_bcab = False
         any_write_attempted = False
+        active_slot = str(plan.get("expected_live_misc_suffix") or f"_{android_slot}")[1:]
+        # A responsive diagnostic channel does not establish a safe boot target.
+        unsafe_boot_control = True
         failed_stage = "precheck_gpt"
 
         def _op_key(o: dict[str, Any]) -> tuple[str, str, int]:
@@ -1395,22 +1621,97 @@ def execute_flash(
             """On disk before the first write: from here on "no record of a write" really means that none was sent."""
             nonlocal any_write_attempted
             if not any_write_attempted:
-                write_json(
-                    run_dir / "flash_state.json",
-                    {
-                        "status": "FLASH_WRITING",
-                        "profile": plan["profile"],
-                        "failed_stage": failed_stage,
-                        "device_mutated": True,
-                        "pending_operations": [
-                            {"op": o["op"], "partition": o["partition"], "offset": o.get("offset", 0), "size_bytes": o["size_bytes"]}
-                            for o in ordered_ops
-                        ],
-                    },
-                )
+                # First, so that a file held by a virus scanner stops this while the records still say "not written".
+                old_result = fr_run_res.read_bytes() if fr_run_res.is_file() else None
+                if not unlink_retrying(fr_run_res):
+                    raise RuntimeError(f"文件被其他程序占用，还没有写入设备，请稍后重试 / file in use, nothing written: {fr_run_res}")
+                writing = {
+                    "status": "FLASH_WRITING",
+                    "profile": plan["profile"],
+                    **attempt_id,
+                    "failed_stage": failed_stage,
+                    "device_mutated": True,
+                    "pending_operations": [
+                        {"op": o["op"], "partition": o["partition"], "offset": o.get("offset", 0), "size_bytes": o["size_bytes"]}
+                        for o in ordered_ops
+                    ],
+                }
+                try:
+                    write_json(run_dir / "flash_state.json", writing)
+                except OSError:
+                    if old_result is not None:  # nothing was sent: the finished flash can still be continued
+                        fr_run_res.write_bytes(old_result)
+                    raise
             any_write_attempted = True
 
+        def _check_offset_write(op: dict[str, Any], before_full: bytes) -> tuple[bytes, bool, bool]:
+            """Refuse an unsafe offset write. Returns its bytes, whether they are there already, and whether an unknown
+            preimage was accepted. Runs before the first write of any partition, and again right before this one."""
+            part, offset, sz = op["partition"], int(op["offset"]), op["size_bytes"]
+            wof_file = Path(op["file"])
+            if is_link_or_reparse(wof_file):
+                raise ValueError(f"Refusing symlink/reparse offset artifact: {wof_file}")
+            data = wof_file.read_bytes()
+            data_sha = sha256_bytes(data)
+            if len(data) != sz or data_sha != op["sha256"]:
+                raise RuntimeError(
+                    f"Offset write artifact changed after plan validation on {part}+{offset}: "
+                    f"len={len(data)}/{sz}, sha={data_sha} != {op['sha256']}"
+                )
+            is_bcab = part == "misc" and offset == MISC_BC_OFFSET
+            live = before_full[offset : offset + sz]
+            if live == data:
+                return data, True, False
+            if (
+                reconciling_committed_bcab
+                and is_bcab
+                and _is_expected_openwrt_bcab_drift(live, data, android_slot=android_slot, openwrt_slot=openwrt_slot)
+            ):
+                openwrt = parse_boot_control(before_full)["slots"][openwrt_slot]
+                # Without any tries left U-Boot does not start OpenWrt any more: write the block again.
+                return data, bool(openwrt["successful"] or openwrt["tries_remaining"]), False
+            live_sha, exp_before = sha256_bytes(live), op.get("expected_before_sha256")
+            if not allow_dirty_target:
+                if not exp_before:
+                    raise RuntimeError(
+                        f"Flash plan missing expected_before_sha256 baseline for {part}+{offset}; "
+                        "rebuild from a complete backup or pass allow_dirty_target=True."
+                    )
+                if live_sha != exp_before:
+                    expected_bcab_drift = (
+                        is_bcab
+                        and is_ow_active_plan
+                        and len(stock_misc_bytes) >= offset + sz
+                        and _is_expected_openwrt_bcab_drift(
+                            live, stock_misc_bytes[offset : offset + sz], android_slot=android_slot, openwrt_slot=openwrt_slot
+                        )
+                    )
+                    if not expected_bcab_drift and live != accepted_live_bcab:
+                        raise RuntimeError(
+                            f"Live {part}+{offset} state differs from verified backup baseline before wof "
+                            f"(live={live_sha} != backup={exp_before}); pass --resume if BROM flash already succeeded or --allow-dirty-target."
+                        )
+                return data, False, False
+            if not is_bcab:
+                return data, False, False
+            bcab = parse_boot_control(before_full)
+            fallback = (bcab.get("slots") or {}).get(android_slot) or {}
+            if fallback.get("verity_corrupted") or bcab.get("suffix") not in (f"_{android_slot}", f"_{openwrt_slot}") or not (
+                fallback.get("successful") or fallback.get("tries_remaining")
+            ):
+                raise RuntimeError(
+                    f"Unsafe live misc+2048 BCAB under allow_dirty_target=True "
+                    f"(suffix={bcab.get('suffix')!r}, missing bootable Android fallback _{android_slot})"
+                )
+            return data, False, not exp_before or live_sha != exp_before
+
+        resize_result = None
         try:
+            if resize_request is not None:
+                failed_stage = "repartition"
+                resize_result = rp.execute_repartition(sess, original_backup, plan_path.parent, resize_args, plan,
+                                                       board_id=board_id, topology=usb_topology)
+                failed_stage = "precheck_gpt"
             before_tbl = sess.table("before.xml")
             if dict(before_tbl) != expected_xml:
                 raise RuntimeError("Live GPT partition table differs from verified backup")
@@ -1433,6 +1734,21 @@ def execute_flash(
             live_misc_pre = sess.read_part("misc", len(stock_misc_bytes), "misc_id_probe_slot.bin")
             sess.safe_unlink("misc_id_probe_slot.bin")
             live_bcab_pre = parse_boot_control(live_misc_pre)
+            active_slot = str(live_bcab_pre.get("suffix") or "")[1:]
+            next_slot = preferred_slot(live_bcab_pre)
+            if live_bcab_pre["slots"][android_slot]["verity_corrupted"]:
+                raise RuntimeError(f"Android _{android_slot} is marked verity_corrupted. Refusing to rely on this slot.")
+            if next_slot and next_slot != active_slot:
+                active_slot = next_slot  # the failure path must protect the slot that would actually boot
+                # Expired OpenWrt trials fall back to Android and can be rearmed after full readback below.
+                # The opposite direction would overwrite the system selected for the next boot.
+                if next_slot == openwrt_slot:
+                    raise RuntimeError("启动标记与下次启动槽不一致，已停止写入。 / Live misc boot priority conflicts with suffix")
+            try:
+                require_android_fallback(live_bcab_pre, android_slot)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
+            unsafe_boot_control = False
             expected_misc_suffix = str(plan.get("expected_live_misc_suffix") or f"_{android_slot}")
             is_ow_active_plan = bool((plan.get("non_fresh_detected") or {}).get("openwrt_active_in_misc")) and (
                 expected_misc_suffix == f"_{openwrt_slot}"
@@ -1482,7 +1798,9 @@ def execute_flash(
                         live_slice, stock_slice, android_slot=android_slot, openwrt_slot=openwrt_slot
                     )
                 if live_slice != stock_slice:
-                    if not live_matches_stock_drift:
+                    if live_matches_stock_drift:
+                        accepted_live_bcab = live_slice  # the last write must not refuse what was accepted before the first
+                    else:
                         if is_ow_active_plan and live_matches_planned:
                             reconciling_committed_bcab = True
                         if not reconciling_committed_bcab and not allow_dirty_target:
@@ -1506,7 +1824,10 @@ def execute_flash(
                         pre_read_cache[_op_key(op_probe)] = raw_probe
                         probe_sha = sha256_bytes(raw_probe)
                         if probe_sha == op_probe["sha256"]:
-                            if op_probe.get("expected_before_sha256") and probe_sha != op_probe["expected_before_sha256"]:
+                            # Only as much as the backup holds: spd_dump saves signed images without their padding.
+                            before_len = int(op_probe.get("expected_before_size_bytes") or sz_probe)
+                            before_sha = sha256_bytes(raw_probe[:before_len])
+                            if op_probe.get("expected_before_sha256") and before_sha != op_probe["expected_before_sha256"]:
                                 any_target_proven = True
                             continue
                         if p_probe == f"boot_{openwrt_slot}":
@@ -1528,7 +1849,7 @@ def execute_flash(
                             all_exact_target = False
                             with f_probe.open("rb") as tfh:
                                 target_hdr_p = tfh.read(4096)
-                            if _is_expected_openwrt_ext4_drift(raw_probe[:4096], target_hdr_p):
+                            if _is_mounted_since(raw_probe[:4096], target_hdr_p):
                                 if (backup_dir / "fulldumpdb").is_file():
                                     with (backup_dir / "fulldumpdb").open("rb") as bfh:
                                         bak_hdr_p = bfh.read(4096)
@@ -1610,10 +1931,12 @@ def execute_flash(
                 if live_dsp_sha != exp_before and not _is_interrupted_zero_wipe(live_dsp, bak_zero_p):
                     raise RuntimeError(
                         f"Live partition {part} differs from verified backup baseline before write "
-                        f"(live={live_dsp_sha} != backup={exp_before}); take a fresh backup or pass allow_dirty_target=True."
+                        f"(live={live_dsp_sha} != backup={exp_before}); take a fresh backup into a new directory and rebuild the plan."
                     )
 
-            # Write full partitions first (fulldumpdb before init_boot_<openwrt_slot>, which uses w_force + guard)
+            # Every partition is read, checked and, where needed, saved before the first write: a refusal then leaves
+            # the device as it was, not with half of the partitions replaced.
+            todo: list[tuple[dict[str, Any], str | None]] = []
             for op in w_ops:
                 part = op["partition"]
                 fpath = Path(op["file"])
@@ -1636,20 +1959,32 @@ def execute_flash(
                     completed_keys.add(opk)
                     continue
                 if reconciling_committed_bcab:
+                    unsafe_boot_control = True
                     post_boot_drift_ok = False
                     drift_scope = ""
+                    if part in half_written or not _verified_before_boot(run_dir, plan_sha256, _plan_unit(plan), op):
+                        raise RuntimeError(f"Live misc+2048 already holds committed OpenWrt trial BCAB, but partition "
+                                           f"'{part}' does not match target digest and has no uninterrupted full readback "
+                                           "for this device and plan. "
+                                           "Keep power connected. Refusing to overwrite or skip it.")
                     if part == f"boot_{openwrt_slot}":
                         post_boot_drift_ok = _is_expected_openwrt_boot_log_drift(existing, fpath.read_bytes())
                         drift_scope = "boot_log_bounded_window"
                     elif part == "fulldumpdb":
                         with fpath.open("rb") as tfh:
                             target_hdr = tfh.read(4096)
-                        post_boot_drift_ok = _is_expected_openwrt_ext4_drift(existing[:4096], target_hdr)
+                            post_boot_drift_ok = _is_mounted_since(existing[:4096], target_hdr)
+                            for pos in range(4096, len(existing), 1 << 20):
+                                if not post_boot_drift_ok or tfh.read(1 << 20) != existing[pos:pos + (1 << 20)]:
+                                    post_boot_drift_ok = False
+                                    break
+                            post_boot_drift_ok = post_boot_drift_ok and not tfh.read(1)
                         drift_scope = "ext4_superblock_header"
                     if post_boot_drift_ok:
                         rec = {
                             "partition": part,
                             "method": "already_verified_post_boot_drift",
+                            "original_verified_sha256": exp_sha,
                             "size_bytes": sz,
                             "observed_sha256": existing_sha,
                             "expected_sha256": exp_sha,
@@ -1673,6 +2008,7 @@ def execute_flash(
                 live_before_sha = sha256_bytes(existing[:before_len]) if before_len < len(existing) else existing_sha
                 need_fulldump_snapshot = False
                 resumed_zero_wipe = False
+                resumed_write = False
                 if not allow_dirty_target or is_must_zero:
                     if not exp_before:
                         raise RuntimeError(
@@ -1708,7 +2044,20 @@ def execute_flash(
                             with (backup_dir / part).open("rb") as bfh:
                                 bak_boot = bfh.read(len(existing))
                             boot_log_expected = _is_expected_openwrt_boot_log_drift(existing, bak_boot)
-                        if not rw_ext4_expected and not boot_log_expected:
+                        if not rw_ext4_expected and not boot_log_expected and not is_must_zero and (backup_dir / part).is_file():
+                            # Power or cable lost in the middle of this very write: finish it.
+                            with (backup_dir / part).open("rb") as bfh:
+                                resumed_write = is_interrupted_write(existing, fpath.read_bytes(), bfh.read(len(existing)))
+                            if not resumed_write and is_ow_active_plan and part in half_written:
+                                # Our own record says that it was never finished, and the half-written OpenWrt may have
+                                # started since and changed it. Nobody can use what is there; it is saved all the same.
+                                resumed_write = True
+                                failed_stage = f"snapshot_pre_overwrite:{part}"
+                                if part == "fulldumpdb":
+                                    need_fulldump_snapshot = True
+                                else:
+                                    pre_overwrite_snapshots[part] = _capture_exclusive_pre_overwrite_snapshot(run_dir, part, existing)
+                        if not rw_ext4_expected and not boot_log_expected and not resumed_write:
                             raise RuntimeError(
                                 f"Live partition {part} differs from verified backup baseline before write "
                                 f"(live={live_before_sha} != backup={exp_before}); take a fresh backup or pass allow_dirty_target=True."
@@ -1727,16 +2076,29 @@ def execute_flash(
                 if need_fulldump_snapshot:
                     failed_stage = "snapshot_pre_overwrite:fulldumpdb"
                     full_cap = int(expected_xml.get("fulldumpdb") or (backup_dir / "fulldumpdb").stat().st_size)
-                    full_live = (
-                        existing
+                    pre_overwrite_snapshots["fulldumpdb"] = (
+                        _capture_exclusive_pre_overwrite_snapshot(run_dir, "fulldumpdb", existing)
                         if len(existing) == full_cap
-                        else sess.read_part("fulldumpdb", full_cap, "fulldumpdb_pre_snapshot.bin")
+                        else _capture_large_snapshot(sess, run_dir, "fulldumpdb", full_cap)
                     )
-                    if len(existing) != full_cap:
-                        sess.safe_unlink("fulldumpdb_pre_snapshot.bin")
-                    pre_overwrite_snapshots["fulldumpdb"] = _capture_exclusive_pre_overwrite_snapshot(
-                        run_dir, "fulldumpdb", full_live
-                    )
+
+                if before_len < len(existing) and part not in pre_overwrite_snapshots and any(existing[before_len:]):
+                    # The backup ends with the signed image; keep what lies behind it before it is overwritten.
+                    failed_stage = f"snapshot_pre_overwrite:{part}"
+                    pre_overwrite_snapshots[part] = _capture_exclusive_pre_overwrite_snapshot(run_dir, part, existing)
+                todo.append((op, "interrupted_zero_wipe" if resumed_zero_wipe else "interrupted_write" if resumed_write else None))
+
+            for op in wof_ops:
+                failed_stage = f"precheck_offset:{op['partition']}+{op['offset']}"
+                _check_offset_write(op, live_misc_pre)  # misc is the only partition with an offset write
+
+            # fulldumpdb comes before init_boot_<openwrt_slot>, which uses w_force + guard.
+            for op, preimage in todo:
+                part = op["partition"]
+                fpath = Path(op["file"])
+                sz = op["size_bytes"]
+                exp_sha = op["sha256"]
+                is_must_zero = bool(allowlist[part].get("must_be_all_zero"))
 
                 failed_stage = f"stage_verified:{part}"
                 if is_link_or_reparse(fpath):
@@ -1772,6 +2134,8 @@ def execute_flash(
 
                         failed_stage = f"write:{part}"
                         _write_starts()
+                        if part == "fulldumpdb":
+                            _retire_openwrt_host_key(Path(plan["out_dir"]))
                         if op["op"] == "w_force":
                             sess.cmd(["w_force", part, str(staged_img)], f"Force Write {part} Done", timeout=300)
                             failed_stage = f"gpt_recheck_after_force:{part}"
@@ -1799,88 +2163,33 @@ def execute_flash(
 
                 rec = {"partition": part, "method": exec_method, "size_bytes": sz, "readback_sha256": rb_sha}
                 results[part] = {"method": exec_method, "size_bytes": sz, "readback_sha256": rb_sha}
-                if resumed_zero_wipe:
-                    rec["observed_preimage"] = results[part]["observed_preimage"] = "interrupted_zero_wipe"
+                if preimage:
+                    rec["observed_preimage"] = results[part]["observed_preimage"] = preimage
                 verified_partitions.append(rec)
                 completed_keys.add(_op_key(op))
 
             # Offset writes (e.g. misc+2048 BCAB trial block) written LAST after all partitions verify
+            final_misc = None
             for op in wof_ops:
                 part = op["partition"]
-                offset = op["offset"]
+                offset = int(op["offset"])
                 sz = op["size_bytes"]
                 exp_wof_sha = op["sha256"]
-                wof_file = Path(op["file"])
-                if is_link_or_reparse(wof_file):
-                    raise ValueError(f"Refusing symlink/reparse offset artifact: {wof_file}")
-                data = wof_file.read_bytes()
-                data_sha = sha256_bytes(data)
-                if len(data) != sz or data_sha != exp_wof_sha:
-                    raise RuntimeError(
-                        f"Offset write artifact changed after plan validation on {part}+{offset}: "
-                        f"len={len(data)}/{sz}, sha={data_sha} != {exp_wof_sha}"
-                    )
+                unsafe_boot_control = True
                 failed_stage = f"offset_pre_read:{part}+{offset}"
                 before_full = sess.read_part(part, (backup_dir / part).stat().st_size, f"{part}_before.bin")
                 sess.safe_unlink(f"{part}_before.bin")
-                live_bcab_wof = parse_boot_control(before_full) if part == "misc" else {}
-                live_slice_bytes = before_full[offset : offset + sz]
-                live_slice_sha = sha256_bytes(live_slice_bytes)
-                reconciled_drift = (
-                    reconciling_committed_bcab
-                    and part == "misc"
-                    and offset == MISC_BC_OFFSET
-                    and _is_expected_openwrt_bcab_drift(
-                        live_slice_bytes, data, android_slot=android_slot, openwrt_slot=openwrt_slot
-                    )
-                )
-                if live_slice_sha == exp_wof_sha or reconciled_drift:
+                live_slice_sha = sha256_bytes(before_full[offset : offset + sz])
+                data, already_there, wof_preimage_override = _check_offset_write(op, before_full)
+                if already_there:
+                    final_misc = before_full
                     rec = {"partition": f"{part}+{offset}", "method": "already_verified", "size_bytes": sz, "sha256": live_slice_sha}
                     results[f"{part}+{offset}"] = {"method": "already_verified", "sha256": live_slice_sha}
                     verified_partitions.append(rec)
                     completed_keys.add(_op_key(op))
                     continue
-                exp_before_slice = op.get("expected_before_sha256")
-                wof_preimage_override = False
-                if not allow_dirty_target:
-                    if not exp_before_slice:
-                        raise RuntimeError(
-                            f"Flash plan missing expected_before_sha256 baseline for {part}+{offset}; "
-                            "rebuild from a complete backup or pass allow_dirty_target=True."
-                        )
-                    if live_slice_sha != exp_before_slice:
-                        expected_bcab_drift = (
-                            part == "misc"
-                            and offset == MISC_BC_OFFSET
-                            and is_ow_active_plan
-                            and len(stock_misc_bytes) >= offset + sz
-                            and _is_expected_openwrt_bcab_drift(
-                                live_slice_bytes,
-                                stock_misc_bytes[offset : offset + sz],
-                                android_slot=android_slot,
-                                openwrt_slot=openwrt_slot,
-                            )
-                        )
-                        if not expected_bcab_drift:
-                            raise RuntimeError(
-                                f"Live {part}+{offset} state differs from verified backup baseline before wof "
-                                f"(live={live_slice_sha} != backup={exp_before_slice}); pass --resume if BROM flash already succeeded or --allow-dirty-target."
-                            )
-                elif part == "misc" and offset == MISC_BC_OFFSET:
-                    slots_wof = live_bcab_wof.get("slots") or {}
-                    and_wof = slots_wof.get(android_slot) or {}
-                    if live_bcab_wof.get("suffix") not in (f"_{android_slot}", f"_{openwrt_slot}") or not (
-                        and_wof.get("successful") or and_wof.get("tries_remaining")
-                    ):
-                        raise RuntimeError(
-                            f"Unsafe live misc+2048 BCAB under allow_dirty_target=True "
-                            f"(suffix={live_bcab_wof.get('suffix')!r}, missing bootable Android fallback _{android_slot})"
-                        )
-                    if not exp_before_slice or live_slice_sha != exp_before_slice:
-                        wof_preimage_override = True
-                        pre_overwrite_snapshots["misc"] = _capture_exclusive_pre_overwrite_snapshot(
-                            run_dir, "misc", before_full
-                        )
+                if wof_preimage_override:
+                    pre_overwrite_snapshots["misc"] = _capture_exclusive_pre_overwrite_snapshot(run_dir, "misc", before_full)
                 staged_wof = stage_dir / f"{secrets.token_hex(8)}_{part}_{offset}_verified.bin"
                 try:
                     staged_wof.write_bytes(data)
@@ -1894,6 +2203,7 @@ def execute_flash(
                     sess.cmd(["wof", part, offset, str(staged_wof)], "w_mem_to_part_offset: wrote to", timeout=60)
                     failed_stage = f"offset_readback:{part}+{offset}"
                     after_full = sess.read_part(part, len(before_full), f"{part}_after.bin")
+                    final_misc = after_full
                     sess.safe_unlink(f"{part}_after.bin")
                     after_slice_sha = sha256_bytes(after_full[offset : offset + sz])
                     if after_slice_sha != exp_wof_sha or after_full != before_full[:offset] + data + before_full[offset + sz :]:
@@ -1915,13 +2225,44 @@ def execute_flash(
                 verified_partitions.append(rec)
                 completed_keys.add(_op_key(op))
 
-            # Explicit success path: all writes and readbacks verified before attempting session reset/close.
+            # Use the last full misc readback. Profile 1 never writes misc.
+            failed_stage = "verify_next_boot"
+            unsafe_boot_control = True
+            if final_misc is None:
+                final_misc = sess.read_part("misc", len(stock_misc_bytes), "misc_final.bin")
+                sess.safe_unlink("misc_final.bin")
+            final_control = parse_boot_control(final_misc)
+            try:
+                require_android_fallback(final_control, android_slot)
+                if prof_cfg["openwrt"]:
+                    validate_openwrt_bcab(final_misc[MISC_BC_OFFSET:MISC_BC_OFFSET + 32], openwrt_slot)
+                elif preferred_slot(final_control) != android_slot or final_control["suffix"] != f"_{android_slot}":
+                    raise ValueError("No bootable Android target after flash")
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
             failed_stage = "completed"
+            if any(o["partition"] == "misc" and int(o.get("offset", 0)) == MISC_BC_OFFSET for o in wof_ops):
+                settle_boot_flag_records(run_dir)
+            # l_agdsp of the OpenWrt slot is left out of a plan when it is empty already, which was checked above.
+            dsp_done = [f"l_agdsp_{openwrt_slot}"] if prof_cfg["openwrt"] else []
+            settle_unfinished_partitions(run_dir, [*(o["partition"] for o in w_ops), *dsp_done])
+            if not prof_cfg["openwrt"]:  # profile 1 has just rewritten the whole Android slot
+                _settle_android_stage(run_dir, sorted(o["partition"] for o in w_ops))
         except Exception as exc:
             diag = _probe_failure_diag(sess, exc)
             session_closed = True
+            at_risk = set(half_written)
+            # The saved interruption predates this run. A command may have written even when it raised.
+            phase, _, target = failed_stage.partition(":")
+            if any_write_attempted and phase in ("write", "readback", "gpt_recheck_after_force"):
+                at_risk.add(target)
+            boots_half_written = bool(
+                unfinished_in_slot(at_risk, active_slot, "android" if active_slot == android_slot else "openwrt")
+            )
             safe_abort_reboot = bool(
-                not any_write_attempted
+                resize_request is None and not any_write_attempted
+                and not unsafe_boot_control
+                and not boots_half_written
                 and diag.get("responsive") is True
                 and diag.get("transport_lost") is False
             )
@@ -1934,13 +2275,22 @@ def execute_flash(
             if safe_abort_reboot:
                 raw_rst = getattr(sess, "_reset_written", None)
                 abort_reset_sent = raw_rst if isinstance(raw_rst, bool) else (close_err is None)
-                diag["note"] = (
-                    "Zero flash writes attempted; sent FDL2 reset to return device cleanly to its untouched OS."
-                    if abort_reset_sent
-                    else "Zero flash writes attempted, but FDL2 reset was not confirmed; power-cycle USB before retrying."
-                )
+                diag["note"] = _abort_note(abort_reset_sent, earlier)
             else:
                 abort_reset_sent = False
+                if resize_request is not None:
+                    diag["note"] = rp.NEXT_STEP
+                    print("[WARN] " + rp.NEXT_STEP, file=sys.stderr, flush=True)
+                elif unsafe_boot_control and not any_write_attempted:
+                    diag["note"] = "未能确认安全的下次启动目标，未写入，也未发送重启命令。"
+                    print(f"[WARN] {diag['note']}", file=sys.stderr, flush=True)
+                elif boots_half_written and not any_write_attempted:
+                    diag["note"] = (
+                        f"这次没有写入，也没有让设备重启：它要启动的 _{active_slot} 槽上次没有写完整。"
+                        "请先解决上面的错误，再用同一个方案重新刷完 / nothing written and not restarted: "
+                        f"slot _{active_slot}, which it would boot, is still half written."
+                    )
+                    print(f"[WARN] {diag['note']}", file=sys.stderr, flush=True)
             pending = [
                 {
                     "op": o["op"],
@@ -1954,9 +2304,12 @@ def execute_flash(
             fail_state = {
                 "status": "FLASH_FAILED",
                 "profile": plan["profile"],
+                **attempt_id,
+                "boots_half_written": boots_half_written,
                 "failed_stage": failed_stage,
                 "error": str(exc),
-                "device_mutated": bool(any_write_attempted or earlier_write),
+                "device_mutated": bool(any_write_attempted or earlier or (resize_request is not None and rp.pending(plan_path.parent))),
+                "earlier_interruption": None if any_write_attempted else earlier,
                 "safe_abort_reboot": bool(safe_abort_reboot),
                 "reset_sent": bool(abort_reset_sent),
                 "slot_switched": None if failed_stage.startswith(("offset_write:", "offset_readback:")) else False,
@@ -1966,9 +2319,13 @@ def execute_flash(
                 "diagnostic_channel": diag,
                 "log_path": str(run_dir / ("spd_dump_session.log" if reused_session else "spd_dump_flash.log")),
             }
-            write_json(run_dir / "flash_state.json", fail_state)
+            if resize_request is not None:
+                fail_state["resize_in_progress"] = True
+                fail_state["next_step"] = rp.NEXT_STEP
+            if any_write_attempted or not finished_before:
+                write_json(run_dir / "flash_state.json", fail_state)
+                unlink_retrying(fr_run_res)
             write_json(run_dir / "flash_failure_report.json", fail_state)
-            (run_dir / "flash_result.json").unlink(missing_ok=True)
             raise
 
         # Persist BOTH flash_state.json and flash_result.json BEFORE attempting session close/reboot,
@@ -1991,8 +2348,12 @@ def execute_flash(
             "results": results,
             "log_path": str(run_dir / ("spd_dump_session.log" if reused_session else "spd_dump_flash.log")),
         }
+        if resize_result is not None:
+            summary["repartition"] = resize_result
         write_json(run_dir / "flash_state.json", summary)
         write_json(run_dir / "flash_result.json", summary)
+        if resize_result is not None:
+            rp.finish(plan_path.parent, plan_sha256)
 
         def _persist_reset_sent() -> None:
             summary["reset_sent"] = True
@@ -2031,6 +2392,188 @@ def execute_flash(
             lk.release()
 
 
+def restore_flash_result(run_dir: Path) -> None:
+    """flash_state.json is written first: when the power goes between the two files, only the second one is missing."""
+    state, result = run_dir / "flash_state.json", run_dir / "flash_result.json"
+    try:
+        rec, written = read_json(state), state.stat()
+        if rec["status"] == "FLASH_AND_READBACK_VERIFIED" and not result.exists():
+            write_json(result, rec)
+            os.utime(result, ns=(written.st_atime_ns, written.st_mtime_ns))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
+def _finished_flash_on_record(run_dir: Path) -> bool:
+    restore_flash_result(run_dir)
+    try:
+        records = [read_json(run_dir / name) for name in ("flash_state.json", "flash_result.json")]
+        return all(rec["status"] == "FLASH_AND_READBACK_VERIFIED" for rec in records)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _settle_android_stage(run_dir: Path, done: list[str]) -> None:
+    """The Android slot was just written and read back: that answers a record of an earlier write that was cut off.
+
+    Also one about the boot flag: profile 1 only starts writing when a valid misc+2048 points to the Android slot.
+    """
+    settle_unfinished_partitions(run_dir, [*done, "android"])
+    record = run_dir / ANDROID_STAGE_STATE
+    if record.is_file() and not is_link_or_reparse(record):
+        settled = {"status": "ANDROID_STAGE_VERIFIED", "device_mutated": True, "failed_stage": None}
+        write_json(record, {**settled, "completed_partitions": done, "pending_partitions": []})
+
+
+def _plan_unit(plan: dict[str, Any]) -> str | None:
+    return (plan.get("device_identity") or {}).get("unit_identity_sha256")
+
+
+def refuse_profile_over_interrupted_write(out_dir: Path, profile: str, *, allow_dirty_target: bool = False) -> None:
+    """The same refusal as in execute_flash, before a run without a plan reboots the device to make a new backup."""
+    run_dir = out_dir / "flash-run"
+    earlier = unresolved_write(run_dir / "flash_state.json")
+    if earlier:
+        earlier.pop("unit_identity_sha256", None)  # which device it is shows only once there is a backup
+    _refuse_plan_that_hides_an_interrupted_write(
+        {"profile": profile, "android_slot": recorded_android_slot(out_dir)},
+        earlier,
+        unfinished_partitions(run_dir),
+        allow_dirty_target=allow_dirty_target,
+    )
+
+
+def _refuse_plan_that_hides_an_interrupted_write(
+    plan: dict[str, Any], earlier: dict[str, Any] | None, half_written: set[str], *, allow_dirty_target: bool = False
+) -> None:
+    """Success replaces the record of an earlier write, so this plan has to rewrite everything that one left half done.
+
+    An OpenWrt that does not start falls back to Android: with a half-written Android slot that is no way back.
+    """
+    android_only = plan["profile"] == "1-android-ufi"
+    if earlier and earlier.get("status") == "UNREADABLE_RECORD":
+        raise ValueError(
+            "拒绝开始：上次的刷机记录文件已损坏，看不出写到了哪一步。请到「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」"
+            "核查并解锁后再刷 / Refusing: flash_state.json is damaged; run `kit.py reconcile-state` first."
+        )
+    unit = (earlier or {}).get("unit_identity_sha256")
+    if unit and unit != _plan_unit(plan):
+        raise ValueError(
+            "拒绝开始：这个工作目录里有另一台设备没有写完的记录，继续刷会把它盖掉。请给这台设备换一个新的空目录，重新备份后再刷；"
+            "确认就是同一台设备的话，先到「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」核查并解锁 / Refusing: this directory "
+            "records an unfinished write on another device; use a new directory for this one."
+        )
+    if earlier and (earlier.get("profile") == "1-android-ufi") != android_only:
+        if android_only:
+            way_out = (
+                "OpenWrt 可能只写了一部分，而方案 1 不会修复它。请用原来的方案重新刷完；不要 OpenWrt 了，就先到"
+                "「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」核查并解锁，再刷方案 1"
+            )
+        else:  # unlocking would not help: the Android slot stays incomplete
+            way_out = "安卓可能只写了一部分，而现在选的方案不会修复它。请先用方案 1 重新刷完，再换方案"
+        raise ValueError(
+            f"拒绝开始：上次刷机写到一半中断了，{way_out} / Refusing: an earlier write was cut off and this profile does not "
+            f"repair it; finish the earlier profile{', or run `kit.py reconcile-state`' if android_only else ''} first."
+        )
+    android = str(plan.get("android_slot") or "a")
+    if android_only or not unfinished_in_slot(half_written, android, "android"):
+        return
+    if plan["profile"] == "2-dual-stock-openwrt":
+        raise ValueError(
+            "拒绝开始：上次写安卓系统时中断了，安卓可能只写了一部分，而它是 OpenWrt 起不来时的退路，方案 2 不会修复它。"
+            "请用方案 3 重新刷完（上次用的是方案 1，就用方案 1），安卓写完整后再换方案 / Refusing: the Android slot is half "
+            "written and this profile does not repair it; finish the earlier profile first."
+        )
+    if not unfinished_in_slot(half_written, opposite_slot(android), "openwrt") and not allow_dirty_target:
+        raise ValueError(
+            "拒绝开始：安卓系统上次没有写完整，而它是 OpenWrt 起不来时的退路，现在重写 OpenWrt 不安全，这次没有写入设备。请先把安卓写完："
+            "上次用的是方案 3，就接着做（图形版选「是」，命令行版加 --resume）；上次用的是方案 1，就用方案 1 重新刷完。"
+            "OpenWrt 开不了机时，先用「故障 1」只读检测，选 OpenWrt 槽修复启动。两个系统都确定开不了机，才在命令行版加 "
+            "--allow-dirty-target 重写 / Refusing: the Android slot, which OpenWrt falls back to, is half written; finish it "
+            "first (--resume, or profile 1), or pass --allow-dirty-target if neither system starts any more."
+        )
+
+
+def _abort_note(reset_sent: bool, earlier: dict[str, Any] | None) -> str:
+    if earlier:
+        what = "Nothing was written in this attempt; an earlier write is still unfinished"
+    else:
+        what = "Zero flash writes attempted"
+    if not reset_sent:
+        return f"{what}, but FDL2 reset was not confirmed; power-cycle USB before retrying."
+    return f"{what}; sent FDL2 reset to return device cleanly to its {'previous' if earlier else 'untouched'} OS."
+
+
+def _retire_openwrt_host_key(out_dir: Path) -> None:
+    """The root filesystem written next makes a new SSH host key; the recorded one would lock the user out."""
+    pin = out_dir / "openwrt-host-key.json"
+    try:
+        for name in ("openwrt-credentials.json", "openwrt-credentials.pending.json"):
+            cred = out_dir / name
+            rec = read_json(cred) if cred.is_file() else None
+            if isinstance(rec, dict) and rec.pop("ssh_host_key_sha256", None):
+                write_json(cred, rec)
+        if pin.is_file() and not is_link_or_reparse(pin):
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            pin.replace(out_dir / f"openwrt-host-key.replaced-{stamp}.json")
+    except (OSError, ValueError) as exc:  # not worth stopping a write that is under way
+        print(f"[WARN] 旧的 SSH 主机指纹没有清除，稍后连接新系统可能报指纹不符：{exc}", file=sys.stderr, flush=True)
+
+
+def _verify_rollback_target(
+    sess: Any,
+    plan: dict[str, Any],
+    sums: dict[str, str],
+    run_dir: Path,
+    *,
+    expected_xml: dict[str, int] | None = None,
+    legacy: LegacyTimerResume | None = None,
+    stage_validation_error: Exception | None = None,
+) -> None:
+    """Require the verified stock images or the plan's verified Android stage, never a mixture."""
+    slot = plan["android_slot"]
+    backup = Path(plan["backup_dir"])
+    stage = plan.get("android_a_stage") or {}
+    staged = {f"trustos_{slot}", f"init_boot_{slot}"}
+    part_caps = expected_xml if expected_xml is not None else parse_partition_xml(backup / "partition_list.xml")
+    possible = {"stock", "staged"}
+    # vendor_boot was checked as part of target identity. Hash super through
+    # the streaming path so an intact LP header cannot hide missing data.
+    for part in (f"boot_{slot}", f"trustos_{slot}", f"init_boot_{slot}", "super"):
+        backup_size = (backup / part).stat().st_size
+        spec = stage.get(part) if part in staged else None
+        digest, empty = read_partition_digest(sess, part, backup_size, "rollback", tmp_dir=run_dir)
+        if empty or digest != sums.get(part):
+            if not spec:
+                raise RuntimeError(f"Cannot verify rollback target {part} against backup. Keep power connected.")
+            possible.discard("stock")
+        if spec:
+            stage_size = int(spec["size_bytes"])
+            cap = int(part_caps.get(part) or 0)
+            if not 0 < stage_size <= cap:
+                if "stock" not in possible:
+                    raise RuntimeError(f"Invalid rollback stage size for {part}")
+                possible.discard("staged")
+            else:
+                if stage_size == backup_size:
+                    stage_digest, stage_empty = digest, empty
+                else:
+                    stage_digest, stage_empty = read_partition_digest(
+                        sess, part, stage_size, "rollback_stage", tmp_dir=run_dir,
+                    )
+                if stage_empty or not _stage_matches(part, slot, stage_digest, str(spec["sha256"]), legacy):
+                    possible.discard("staged")
+        elif part in staged:
+            possible.discard("staged")
+    if not possible:
+        raise RuntimeError("Android rollback target does not match stock or completed stage. Keep power connected.")
+    if "stock" not in possible:
+        if plan["profile"] != "3-dual-full":
+            raise RuntimeError("Unexpected Android stage during rollback")
+        if stage_validation_error is not None:
+            raise stage_validation_error
+
+
 def execute_rollback_a(
     plan_path: Path,
     *,
@@ -2049,11 +2592,13 @@ def execute_rollback_a(
     expected_rollback_sha256: str | None = None,
     active_session: SpdSession | None = None,
 ) -> dict[str, Any]:
-    """Controlled, identity- and readback-verified rollback of misc+2048 BCAB back to stock Android slot _a."""
+    """Controlled, identity- and readback-verified switch of misc+2048 back to the stock Android slot of the plan."""
     if _has_unsafe_link(plan_path):
         raise ValueError(f"Refusing symlink/reparse flash_plan.json: {plan_path}")
     plan_raw = plan_path.read_bytes()
     plan_sha256 = sha256_bytes(plan_raw)
+    expected_plan_sha256 = normalize_sha256(expected_plan_sha256)
+    expected_rollback_sha256 = normalize_sha256(expected_rollback_sha256)
     if expected_plan_sha256 and plan_sha256 != expected_plan_sha256:
         raise ValueError(
             f"Approved rollback flash_plan.json SHA-256 mismatch: {plan_sha256} != {expected_plan_sha256}"
@@ -2070,7 +2615,7 @@ def execute_rollback_a(
         raise ValueError("Refusing symlink/reparse backup_dir or out_dir during rollback")
     if _has_unsafe_link(plan_path.parent):
         raise ValueError(f"Refusing symlink/reparse plan directory: {plan_path.parent}")
-    refuse_interrupted_android_stage(out_dir)
+    refuse_unfinished_slot(out_dir, str(plan.get("android_slot") or "a"), "android")
     ws_locks = _acquire_workspace_locks([plan_path.parent, out_dir]) if execute else []
     rb_stage_dir: Path | None = None
     sess: Any = None
@@ -2082,7 +2627,7 @@ def execute_rollback_a(
             raise ValueError("Flash plan missing backup_sha256sums_sha256; cannot authorize controlled rollback.")
 
         from brom_backup import _parse_sha256sums, verify_backup_dir
-        from inspect_backup import inspect_backup_dir
+        from inspect_backup import inspect_backup_dir, require_bootable_super
 
         rb_held_hb = session_heartbeat(active_session)
         bak_rep = verify_backup_dir(
@@ -2095,11 +2640,14 @@ def execute_rollback_a(
             hw_rb = inspect_backup_dir(backup_dir)
         android_slot = str(plan.get("android_slot") or "a")
         openwrt_slot = str(plan.get("openwrt_slot") or opposite_slot(android_slot))
+        require_bootable_super(hw_rb.get("super_slots") or {}, android_slot)
         if android_slot != hw_rb["android_slot"] or openwrt_slot != hw_rb["openwrt_slot"]:
             raise ValueError(
                 f"Rollback plan slot roles (android=_{android_slot}, openwrt=_{openwrt_slot}) mismatch verified backup "
                 f"(android=_{hw_rb['android_slot']}, openwrt=_{hw_rb['openwrt_slot']})"
             )
+        if out_dir.resolve() != plan_path.parent.resolve():
+            raise ValueError("计划目录与记录的输出目录不一致，请使用原工作目录。 / Rollback plan directory differs from out_dir")
         plan_identity = plan.get("device_identity") or plan.get("target_identity") or {}
         plan_uid = plan_identity.get("unit_identity_sha256")
         hw_uid = (hw_rb.get("device_identity") or {}).get("unit_identity_sha256")
@@ -2148,12 +2696,16 @@ def execute_rollback_a(
             raise ValueError("Backup misc SHA-256 changed after SHA256SUMS.txt verification (TOCTOU guard)")
         if len(stock_misc) < 2080:
             raise ValueError(f"Backup misc partition too small: {len(stock_misc)} B")
-        parse_boot_control(stock_misc)
+        stock_misc_info = parse_boot_control(stock_misc)
+        require_android_fallback(stock_misc_info, android_slot)
         stock_bcab = stock_misc[2048:2080]
         expected_rb = derive_expected_rollback_bcab(stock_bcab, android_slot)
         if rb_data != expected_rb:
             raise ValueError(f"{rollback_bin.name} does not match expected Android slot rollback BCAB")
         bcab_info = parse_boot_control(b"\x00" * 2048 + rb_data)
+        require_android_fallback(bcab_info, android_slot)
+        if preferred_slot(bcab_info) != android_slot:
+            raise ValueError("No bootable Android target in approved rollback block")
         if bcab_info.get("suffix") != target_suffix:
             raise ValueError(
                 f"Refusing rollback block whose BCAB target suffix is {bcab_info.get('suffix')!r}, not {target_suffix!r}"
@@ -2183,18 +2735,30 @@ def execute_rollback_a(
         if _has_unsafe_link(run_dir):
             raise ValueError(f"Refusing symlink/reparse rollback-run directory: {run_dir}")
         run_dir.mkdir(parents=True, exist_ok=True)
-        earlier_write = write_left_unresolved(run_dir / "rollback_state.json")
+        earlier = unresolved_write(run_dir / "rollback_state.json")
         write_json(
             run_dir / "rollback_state.json",
             {
                 "status": "ROLLBACK_STARTED",
-                "device_mutated": earlier_write,
+                "device_mutated": earlier is not None,
+                "earlier_interruption": earlier,
                 "write_recorded_first": True,
                 "target_slot": target_suffix,
             },
         )
         rb_stage_dir = _make_private_stage_dir(run_dir, prefix=".rbstage-")
         expected_xml = parse_partition_xml(backup_dir / "partition_list.xml")
+        stage_legacy: LegacyTimerResume | None = None
+        stage_validation_error: Exception | None = None
+        if plan.get("profile") == "3-dual-full" and plan.get("android_a_stage"):
+            # Resolve legacy timer resume images offline once against the original on-disk plan
+            # before opening a live BROM session; failures only block non-stock device states.
+            try:
+                stage_legacy = validate_plan_safety(
+                    plan, recorded_plan=(plan_path, plan_sha256), heartbeat_fn=rb_held_hb
+                )
+            except Exception as exc:
+                stage_validation_error = exc
 
         sess = active_session
         rb_snapshots: dict[str, dict[str, Any]] = {}
@@ -2222,6 +2786,8 @@ def execute_rollback_a(
             )
 
         any_write_attempted = False
+        rollback_boot_unsafe = bool(unfinished_partitions(out_dir / "flash-run"))
+        rollback_boot_confirmed = False
         failed_stage = "precheck_gpt"
         try:
             before_tbl = sess.table("before.xml")
@@ -2235,9 +2801,33 @@ def execute_rollback_a(
                 confirm_weak_identity=confirm_weak_identity,
             )
 
+            failed_stage = "verify_rollback_target"
+            _verify_rollback_target(
+                sess,
+                plan,
+                verified_sums,
+                run_dir,
+                expected_xml=expected_xml,
+                legacy=stage_legacy,
+                stage_validation_error=stage_validation_error,
+            )
             failed_stage = "pre_read:misc"
             before_full = sess.read_part("misc", len(stock_misc), "misc_before.bin")
-            live_bcab = parse_boot_control(before_full)
+            sess.safe_unlink("misc_before.bin")
+            try:
+                live_bcab = parse_boot_control(before_full)
+            except UnsupportedBootControl:
+                raise
+            except ValueError as exc:  # damaged: like every other unexpected state, --allow-unexpected-misc replaces it
+                live_bcab = {"suffix": f"damaged: {exc}"}
+            else:
+                if live_bcab["slots"][android_slot]["verity_corrupted"]:
+                    raise RuntimeError(f"Cannot roll back to Android _{android_slot} marked verity_corrupted.")
+                current = before_full[2048:2080]
+                if any(current[i] != rb_data[i] for i in (9, 10, 11, 13, 15, *range(16, 28))):
+                    raise RuntimeError("Live damage flags or reserved bytes conflict with approved rollback. "
+                                       "Keep power connected and preview again.")
+                rollback_boot_confirmed = preferred_slot(live_bcab) == android_slot
             live_slice = before_full[2048:2080]
             live_misc_state = "unexpected"
             if live_slice == rb_data:
@@ -2245,19 +2835,11 @@ def execute_rollback_a(
                 live_misc_state = "android_rollback_block"
             else:
                 slots = live_bcab.get("slots") or {}
-                android_verity_idx = 13 if android_slot == "a" else 15
                 expected_ow_bytes = openwrt_suffix.encode("ascii") + b"\x00\x00"
-                canonical_hdr = b"BCAB\x01\x02\x00\x00"
-                canonical_tail = b"\x00" * 12
-                hdr_ok = (live_slice[4:12] == rb_data[4:12]) or (live_slice[4:12] == canonical_hdr)
-                verity_ok = (live_slice[android_verity_idx] == rb_data[android_verity_idx]) or (live_slice[android_verity_idx] == 0)
-                tail_ok = (live_slice[16:28] == rb_data[16:28]) or (live_slice[16:28] == canonical_tail)
+                # Parsing and the conflict check above already covered format, damage flags and reserved bytes.
                 compatible_openwrt_slot = (
                     live_slice[:4] == expected_ow_bytes
                     and live_bcab.get("suffix") == openwrt_suffix
-                    and hdr_ok
-                    and verity_ok
-                    and tail_ok
                     and int((slots.get(openwrt_slot) or {}).get("priority", 0))
                     >= int((slots.get(android_slot) or {}).get("priority", 0))
                 )
@@ -2311,8 +2893,11 @@ def execute_rollback_a(
         except Exception as exc:
             diag = _probe_failure_diag(sess, exc)
             rb_session_closed = True
+            # Before a successful rollback the next boot may still target the interrupted system.
             safe_abort_reboot = bool(
                 not any_write_attempted
+                and rollback_boot_confirmed
+                and not rollback_boot_unsafe
                 and diag.get("responsive") is True
                 and diag.get("transport_lost") is False
             )
@@ -2325,18 +2910,16 @@ def execute_rollback_a(
             if safe_abort_reboot:
                 raw_rst = getattr(sess, "_reset_written", None)
                 abort_reset_sent = raw_rst if isinstance(raw_rst, bool) else (close_err is None)
-                diag["note"] = (
-                    "Zero flash writes attempted; sent FDL2 reset to return device cleanly to its untouched OS."
-                    if abort_reset_sent
-                    else "Zero flash writes attempted, but FDL2 reset was not confirmed; power-cycle USB before retrying."
-                )
+                diag["note"] = _abort_note(abort_reset_sent, earlier)
             else:
                 abort_reset_sent = False
             fail_state = {
                 "status": "ROLLBACK_FAILED",
+                "boots_half_written": rollback_boot_unsafe,
                 "failed_stage": failed_stage,
                 "error": str(exc),
-                "device_mutated": bool(any_write_attempted or earlier_write),
+                "device_mutated": bool(any_write_attempted or earlier),
+                "earlier_interruption": None if any_write_attempted else earlier,
                 "safe_abort_reboot": bool(safe_abort_reboot),
                 "reset_sent": bool(abort_reset_sent),
                 "diagnostic_channel": diag,
@@ -2357,6 +2940,7 @@ def execute_rollback_a(
             "reset_stage": "pending_reset",
         }
         write_json(run_dir / "rollback_state.json", summary)
+        settle_boot_flag_records(run_dir.with_name("flash-run"))
 
         def _persist_rb_reset_sent() -> None:
             summary["reset_sent"] = True
@@ -2411,9 +2995,11 @@ def main() -> int:
     parser.add_argument("--board-id", help="Expected target board_id (0..6)")
     parser.add_argument("--expected-plan-sha256", help="Require flash_plan.json SHA-256 to match an approved dry-run digest")
     parser.add_argument("--execute", action="store_true", help="Actually flash device (default is dry-run)")
+    parser.add_argument("--confirm-mu3356", action="store_true", help=CONFIRM_MU3356_HELP)
     args = parser.parse_args()
+    apply_model_confirmation(args.confirm_mu3356)
     p = args.plan if args.plan.is_absolute() else (REPO_ROOT / args.plan)
-    exp_fl_sha = str(args.expected_plan_sha256 or "").strip()
+    exp_fl_sha = normalize_sha256(args.expected_plan_sha256)
     if args.execute and not exp_fl_sha:
         raise ValueError("Live `flash_images.py --execute` requires `--expected-plan-sha256` from an approved dry-run preview.")
     res = execute_flash(
@@ -2429,7 +3015,7 @@ def main() -> int:
         confirm_weak_identity=args.confirm_weak_identity,
         allow_dirty_target=args.allow_dirty_target,
         board_id=args.board_id,
-        expected_plan_sha256=exp_fl_sha or None,
+        expected_plan_sha256=exp_fl_sha,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 1 if args.execute and res.get("reset_sent") is not True else 0

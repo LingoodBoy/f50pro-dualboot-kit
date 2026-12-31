@@ -104,10 +104,11 @@ def test_p0_1_flash_failure_never_reboots_or_switches_slot(
     ):
         with pytest.raises(RuntimeError, match="Live GPT partition table differs"):
             execute_flash(out2 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
-    sess2.close.assert_called_once_with(reboot=True)
+    sess2.close.assert_called_once_with(reboot=False)
     sess2.cmd.assert_not_called()
     state2 = json.loads((out2 / "flash-run" / "flash_state.json").read_text(encoding="utf-8"))
-    assert state2["device_mutated"] is False and state2["safe_abort_reboot"] is True and state2["reset_sent"] is True and state2["failed_stage"] == "precheck_gpt"
+    assert state2["device_mutated"] is False and state2["safe_abort_reboot"] is False
+    assert state2["reset_sent"] is False and state2["failed_stage"] == "precheck_gpt"
 
     # Scenario 3: USB disconnect mid-write (LIBUSB_ERROR_NO_DEVICE) -> stops writes, skips diagnostic probe, no reset
     out3 = synthetic_env["out_dir"] / "p0_1_usb"
@@ -120,12 +121,8 @@ def test_p0_1_flash_failure_never_reboots_or_switches_slot(
     sess3 = MagicMock()
     sess3.table.return_value = good_tbl
 
-    def _dev_a_then_zeros(part: str, sz: int, fname: str) -> bytes:
-        if "_id_probe" in fname:
-            return (synthetic_env["backup_dir"] / part).read_bytes()[:sz]
-        return b"\x00" * sz
-
-    sess3.read_part.side_effect = _dev_a_then_zeros
+    # Every partition still holds what the backup says: only the first write fails.
+    sess3.read_part.side_effect = lambda part, sz, _fname: (synthetic_env["backup_dir"] / part).read_bytes()[:sz]
     sess3.cmd.side_effect = RuntimeError("Fatal spd_dump output: LIBUSB_ERROR_NO_DEVICE")
     with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch(
         "flash_images._SpdSession", return_value=sess3
@@ -149,7 +146,7 @@ def test_p0_1_flash_failure_never_reboots_or_switches_slot(
     )
     sess4 = MagicMock()
     sess4.table.return_value = good_tbl
-    sess4.read_part.side_effect = _dev_a_then_zeros
+    sess4.read_part.side_effect = sess3.read_part.side_effect
     sess4.cmd.side_effect = TimeoutError("Timed out waiting for Write Part Done")
     with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch(
         "flash_images._SpdSession", return_value=sess4
@@ -210,12 +207,12 @@ def test_p0_2_swapped_identical_model_device_rejected(
             execute_flash(out_a / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
 
     sess_b.cmd.assert_not_called()
-    sess_b.close.assert_called_once_with(reboot=True)
+    sess_b.close.assert_called_once_with(reboot=False)
     state = json.loads((out_a / "flash-run" / "flash_state.json").read_text(encoding="utf-8"))
     assert state["failed_stage"] == "precheck_identity"
     assert state["device_mutated"] is False
-    assert state["safe_abort_reboot"] is True
-    assert state["reset_sent"] is True
+    assert state["safe_abort_reboot"] is False
+    assert state["reset_sent"] is False
 
     # Same Device A hardware, but board_id or USB topology mismatch must ALSO abort before writes
     sess_a = MagicMock()
@@ -385,7 +382,9 @@ def test_p0_3_targeted_nic_selection_ignores_phone_tether_usb_dock_and_wifi_192_
         "nm_connection": "F50",
         "nm_state": {},
     }
-    with patch("host_network._snapshot_linux_iface", return_value=user_edited_state), patch(
+    with patch(
+        "host_network._check_linux_f50_usb_disconnected", return_value={"query_ok": True, "connected_count": 0}
+    ), patch("host_network._snapshot_linux_iface", return_value=user_edited_state), patch(
         "host_network._run_priv_posix"
     ) as priv_spy2:
         rest = restore_network_snapshot(snap_path, force=False)
@@ -447,8 +446,8 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
                     f"MISC_HEAD={'0' * 64}\nMISC_BCAB={bcab_b.hex()}\nMISC_TAIL={'f' * 64}\n",
                     "",
                 )
-            if "board_id=" in cmd and "usb_mode=" in cmd:
-                return 0, f"board_id={board_id}\nusb_mode={usb_mode}\nhost_hash={host_hash}\nlinux_slot=b\n", ""
+            if "board_id=" in cmd and "usb_get=" in cmd:
+                return 0, f"board_id={board_id}\nusb_get={{\"net_current\":\"{usb_mode}\"}}\nhost_hash={host_hash}\nlinux_slot=b\n", ""
             if "f50pro-rootfs-grow.py" in cmd:
                 return 0, json.dumps({"filesystem_bytes": 2147483648}), ""
             return 0, "", ""
@@ -609,7 +608,7 @@ def test_p0_5_auth_context_verify_verdicts_and_preflight_gate(
                 "",
             )
         if "board_id=" in cmd:
-            return 0, "board_id=6\nusb_mode=ncm\nhost_hash=unit_hash_a\nlinux_slot=b\n", ""
+            return 0, "board_id=6\nusb_get={\"net_current\":\"ncm\"}\nhost_hash=unit_hash_a\nlinux_slot=b\n", ""
         if "MISC_BCAB=" in cmd:
             return (
                 0,
@@ -635,6 +634,9 @@ def test_p0_5_auth_context_verify_verdicts_and_preflight_gate(
 
     class _FakeResp:
         status = 200
+
+        def read(self, limit):
+            return b'<form action="/cgi-bin/luci/"></form>'[:limit]
 
         def __enter__(self):
             return self
@@ -743,8 +745,8 @@ def test_p0_5_auth_context_verify_verdicts_and_preflight_gate(
 
     # 5. Android missing su root or missing UFI-TOOLS (:2333/:1146) -> FAIL + non-zero exit
     for bad_android, fail_key in (
-        ({"reachable": True, "slot_suffix": "_a", "su_id": "2000", "ports": ":2333 :1146"}, "android_su_root"),
-        ({"reachable": True, "slot_suffix": "_a", "su_id": "0", "ports": ":2333"}, "android_ufi_services"),
+        ({"reachable": True, "slot_suffix": "_a", "boot_completed": "1", "su_id": "2000", "ports": "*:2333 127.0.0.1:1146"}, "android_su_root"),
+        ({"reachable": True, "slot_suffix": "_a", "boot_completed": "1", "su_id": "0", "ports": "*:2333"}, "android_ufi_services"),
     ):
         ev_bad = evaluate_e2e_checks(
             profile_id="1-android-ufi",
@@ -878,6 +880,9 @@ def test_p0_6_offline_plan_dry_run_and_probe_boundaries(
     class _FakeResp:
         status = 200
 
+        def read(self, limit):
+            return b'<form action="/cgi-bin/luci/"></form>'[:limit]
+
         def __enter__(self):
             return self
 
@@ -927,7 +932,7 @@ def test_real_b15_openwrt_cmdline_board_id_and_device_usb_get(tmp_path: Path) ->
     parsed = _parse_openwrt_boot_evidence(
         "model=f50pro\nboard_id=\nwifi_device=phy0-ap0\nopenwrt_id=OpenWrt\n"
         "cmdline=console=ttyS1 sprdboot.slot_suffix=_b sprdboot.flash=emmc zteboot.zte_boardid=1\n"
-        "bootargs=\nbutton_long=system-switch\nusb_mode=rndis\n"
+        "bootargs=\nbutton_long=system-switch\nusb_get={\"net_current\":\"rndis\"}\n"
         "/dev/mmcblk0p62 2022600 168392 1837824 8% /mnt/mu300-disk\n"
     )
     assert parsed["board_id"] == "1"
@@ -981,6 +986,7 @@ def test_real_b15_openwrt_cmdline_board_id_and_device_usb_get(tmp_path: Path) ->
     assert any("device-usb set-net 'rndis' once 1" in c for c in captured)
 
 
+@pytest.mark.usefixtures("bootable_stock")
 def test_brom_backup_retries_only_pre_handshake_connection_race(
     synthetic_env: dict[str, Path], tmp_path: Path
 ) -> None:
@@ -1003,20 +1009,23 @@ def test_brom_backup_retries_only_pre_handshake_connection_race(
     # Case 1: attempt 1 hits pre-handshake 'Connection failed'; attempt 2 succeeds cleanly
     p1 = _RaceProc(["Waiting for boot_diag/cali_diag/dl_diag connection (120s)\n", "Connection failed\n"], rc=1)
     p2 = _RaceProc(
-        ["Waiting for boot_diag/cali_diag/dl_diag connection (120s)\n", 'BSL_REP_VER: "SPRD4:AutoD\\0"\n', "save dir is ...\n"],
+        ["Waiting for boot_diag/cali_diag/dl_diag connection (120s)\n", 'BSL_REP_VER: "SPRD4:AutoD\\0"\n']
+        + ["save dir is ...\n"] * 3,
         rc=0,
     )
     out1 = tmp_path / "bak_retry_ok"
     calls = {"n": 0}
 
     def _spawn1(*a, **k):
+        import shutil
         calls["n"] += 1
+        if calls["n"] == 2:
+            shutil.copytree(synthetic_env["backup_dir"], out1, dirs_exist_ok=True)
         return p1 if calls["n"] == 1 else p2
 
     with (
         patch("brom_backup.build_spd_invocation", return_value=([str(fake_exe)], {"mode": "direct"})),
         patch("brom_backup.subprocess.Popen", side_effect=_spawn1),
-        patch("brom_backup.verify_backup_dir", return_value={"checks_passed": True}),
         patch("brom_backup.time.sleep"),
     ):
         res = run_brom_backup(out1, tools_dir=tools, authorize_device_reboot=True)
@@ -1045,6 +1054,7 @@ def test_brom_backup_retries_only_pre_handshake_connection_race(
     assert calls2["n"] == 1
 
 
+@pytest.mark.usefixtures("bootable_stock")
 def test_single_session_auto_execute_no_mid_reboot_and_fail_close(
     synthetic_env: dict[str, Path], tmp_path: Path
 ) -> None:
@@ -1262,8 +1272,12 @@ def test_multi_transport_reboot_and_delayed_webui_retry(
         return clock["t"]
 
     with (
+        patch("brom_backup.detect_host_platform", return_value="linux-x64"),  # Windows starts the tool first
         patch("brom_backup.build_spd_invocation", return_value=([str(fake_exe)], {"mode": "direct"})),
         patch("brom_backup.subprocess.Popen", side_effect=_spawn_delayed),
+        patch("brom_backup._usb_port_snapshot", side_effect=lambda: [
+            ("port", 0x1782, 0x4D00, "") if webui_calls["n"] >= 3 else ("port", 0x19D2, 0x0246, "one")
+        ]),
         patch("brom_backup._attempt_zte_webui_reboot_once", side_effect=_delayed_webui),
         patch("brom_backup._try_openwrt_ssh_reboot_once", return_value=None),
         patch("brom_backup._try_adb_reboot_once", return_value=None),
@@ -1287,8 +1301,10 @@ def test_multi_transport_reboot_and_delayed_webui_retry(
     q_auth.put("Waiting for boot_diag/cali_diag/dl_diag connection (120s)\n")
     auth_proc = _DelayedBootProc(q_auth, rc=1)
     with (
+        patch("brom_backup.detect_host_platform", return_value="linux-x64"),
         patch("brom_backup.build_spd_invocation", return_value=([str(fake_exe)], {"mode": "direct"})),
-        patch("brom_backup.subprocess.Popen", return_value=auth_proc),
+        patch("brom_backup._usb_port_snapshot", return_value=[("port", 0x19D2, 0x0246, "one")]),
+        patch("brom_backup.subprocess.Popen", side_effect=AssertionError("spawn before authentication")),
         patch("brom_backup._attempt_zte_webui_reboot_once", side_effect=brom_backup.WebUIAuthError("WebUI login failed")),
         patch("brom_backup.time.sleep"),
     ):
@@ -1612,13 +1628,16 @@ def test_win10_broken_ncm_serial_recovery_and_detached_usb_switch(tmp_path: Path
         patch("provision_openwrt.time.monotonic", side_effect=lambda: next(mono_vals, 9.0)),
         patch("provision_openwrt.time.sleep"),
     ):
-        assert wait_for_openwrt_ssh("192.168.77.1", timeout=30, expected_plan=ser_plan) is ssh_ok
+        assert wait_for_openwrt_ssh(
+            "192.168.77.1", timeout=30, expected_plan=ser_plan, retire_reports_in=(tmp_path,)
+        ) is ssh_ok
     mock_find.assert_called_once()
     mock_rec.assert_called_once_with(
         "COM7",
         passwords=("", "root"),
         expected_plan=ser_plan,
         confirm_weak_identity=False,
+        retire_reports_in=(tmp_path,),
     )
 
     # Linux never triggers Win10 serial recovery
@@ -1640,8 +1659,11 @@ def test_win10_broken_ncm_serial_recovery_and_detached_usb_switch(tmp_path: Path
 
     def _sw_ssh(client, cmd, *, check=True, timeout=60.0):
         sw_cmds.append(cmd)
+        if cmd.startswith("cat /proc/sys/kernel/random/boot_id"):
+            boot_id = "11111111-1111-1111-1111-111111111111" if client is ssh_pre else "22222222-2222-2222-2222-222222222222"
+            return 0, boot_id, ""
         if "board_id=" in cmd:
-            return 0, "board_id=1\nusb_mode=rndis\nhost_hash=unit_b15\n", ""
+            return 0, "board_id=1\nusb_get={\"net_current\":\"rndis\"}\nhost_hash=unit_b15\n", ""
         return 0, "", ""
 
     plan_sw = resolve_host_usb_net_plan(
@@ -1696,7 +1718,7 @@ def test_provision_openwrt_early_next_boot_timezone_and_pty_passwd_fallback(
                 "",
             )
         if "board_id=" in cmd:
-            return 0, "board_id=1\nusb_mode=rndis\nhost_hash=h1\nlinux_slot=b\n", ""
+            return 0, "board_id=1\nusb_get={\"net_current\":\"rndis\"}\nhost_hash=h1\nlinux_slot=b\n", ""
         if "f50pro-rootfs-grow.py" in cmd:
             return 0, json.dumps({"filesystem_bytes": 2147483648}), ""
         return 0, "", ""

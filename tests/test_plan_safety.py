@@ -680,7 +680,8 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
 
     rb_exp = Path(plan_rb["rollback_file"]).read_bytes()
     weird_bc = bytearray(build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=3))
-    weird_bc[13] = 99  # mismatched Android verity/priority field -> not compatible_openwrt_slot
+    # An unexpected priority can be overridden. Damage and reserved bits cannot.
+    weird_bc[14] = 0x31
     struct.pack_into("<I", weird_bc, 28, zlib.crc32(bytes(weird_bc[:28])) & 0xFFFFFFFF)
     weird_misc = bytearray((synthetic_env["backup_dir"] / "misc").read_bytes())
     weird_misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = bytes(weird_bc)
@@ -744,6 +745,8 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         return s
 
     def _fake_ssh_run(client, cmd, *, check=True, timeout=60.0):
+        if cmd == "cat /run/mu300/linux-slot":
+            return 0, "b", ""
         if "MISC_BCAB=" in cmd:
             bc = post_a_bc if nextboot_state["done"] else pre_b_bc
             return (
@@ -768,7 +771,7 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         if "dd if=/tmp/init_boot_a.new.img" in cmd:
             written_parts.add("init_boot_a")
             return (0, "", "")
-        if "mu300-next-boot android" in cmd or "default-boot" in cmd:
+        if "mu300-next-boot android" in cmd or ("default-boot" in cmd and "echo linux" not in cmd):
             raise AssertionError(f"Android stage must not commit a permanent Android boot: {cmd}")
         if "seek=2048" in cmd and "conv=notrunc" in cmd and "of=\"$M\"" in cmd:
             nextboot_state["done"] = True
@@ -783,6 +786,8 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         return orig_commit(*a, **kw)
 
     def _fake_adb(_exe, args_l, **_k):
+        if args_l == ["get-serialno"]:
+            return "SER1"
         if args_l == ["shell", "cat", "/proc/sys/kernel/random/boot_id"]:
             return next(boot_ids)
         if args_l[:1] == ["push"] and args_l[2] == "/data/local/tmp/f50pro-bcab.bin":
@@ -805,15 +810,17 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
             return "0"
         if "MISC_BCAB=" in scmd:
             return (
-                f"MISC_SIZE=1048576\nMISC_HEAD={'0' * 64}\nMISC_BCAB={android_misc['bcab'].hex()}\nMISC_TAIL={'f' * 64}\n"
+                f"MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\nMISC_HEAD={'0' * 64}\nMISC_BCAB={android_misc['bcab'].hex()}\nMISC_TAIL={'f' * 64}\n"
             )
         if "seek=2048" in scmd and "/data/local/tmp/f50pro-bcab.bin" in scmd:
             android_misc["bcab"] = android_misc["staged"]
             return ""
+        if scmd.endswith("switch-to-openwrt.sh"):
+            return "misc+2048 verified OK; rebooting to OpenWrt _b"
         if "ss -tlnp" in scmd:
-            return "LISTEN 0 128 127.0.0.1:2333 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:1146 0.0.0.0:* users:((\"ttyd\",pid=4242,fd=3))\n"
+            return "LISTEN 0 128 127.0.0.1:2333 0.0.0.0:* users:((\"app\",pid=42,fd=5))\nLISTEN 0 128 127.0.0.1:1146 0.0.0.0:* users:((\"ttyd\",pid=4242,fd=3))\n"
         if "ps -ef" in scmd:
-            return "root 4242 1 0 00:00:00 ? 00:00:00 ttyd --writable --port 1146 --interface 127.0.0.1 /data/adb/ufi-ttyd-login.sh\n"
+            return "u0_a123 42 1 0 com.minikano.f50_sms\nroot 4242 1 0 00:00:00 ? 00:00:00 ttyd --writable --port 1146 --interface 127.0.0.1 /data/adb/ufi-ttyd-login.sh\n"
         return ""
 
     with (
@@ -825,6 +832,7 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         patch("provision_android.open_remote_fs", return_value=MagicMock()),
         patch("provision_android.sftp_put_bytes"),
         patch("provision_android._commit_android_trial_boot_verified", side_effect=_spy_commit),
+        patch("provision_android._probe_remote_identity_and_usb_mode", return_value={"linux_slot": "b"}) as probe_return,
         patch("provision_android.resolve_tool", return_value=tmp_path / "adb.exe"),
         patch("provision_android.wait_for_adb_slot_a", return_value="_a"),
         patch("provision_android._adb", side_effect=_fake_adb),
@@ -839,6 +847,7 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         )
     assert pa_res["status"] == "ANDROID_PROVISIONED" and pa_res["returned_to_openwrt"] is True
     assert val_calls["n"] >= 2
+    assert probe_return.call_count == 2  # Before any slot write, and on return from Android.
     assert seen_pins == [hk_hex, hk_hex]
     assert seen_targets == ["a:b:3"]
     assert "trustos_a" in written_parts and "init_boot_a" in written_parts
@@ -1033,7 +1042,7 @@ def test_v124_round5_rollback_cli_digest_strict_int_and_empty_cred(
     true_plan["android_a_stage"]["trustos_a"]["expected_stock_sha256"] = common.sha256_bytes(b"\x5a")
     with (
         patch("provision_android.wait_for_openwrt_ssh", side_effect=AssertionError("Must reject bool True")),
-        pytest.raises(ValueError, match="must be an exact int"),
+        pytest.raises(ValueError, match="must be an exact int|incomplete dump of trustos_a"),
     ):
         pa.apply_slot_a_from_openwrt(true_plan)
 

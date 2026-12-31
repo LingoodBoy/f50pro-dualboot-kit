@@ -24,6 +24,7 @@ from common import (
     parse_dhtb_header,
     parse_newc_cpio,
     parse_simghdr,
+    preferred_slot,
     sha256_bytes,
     write_json,
 )
@@ -364,7 +365,25 @@ def _spans_overlap(spans_a: list[tuple[int, int, int]], spans_b: list[tuple[int,
     return False
 
 
-def inspect_super_slots(super_path: Path) -> dict[str, Any]:
+def require_bootable_super(super_slots: dict[str, Any], slot: str) -> None:
+    """A read-only inspection can describe unknown metadata. A write plan must prove bootability."""
+    if not super_slots.get("lp_parsed"):
+        raise ValueError("无法解析备份的 super 动态分区 (liblp)，不能确认安卓槽可启动。请核对备份和固件版本。")
+    if not (super_slots.get("slots") or {}).get(slot, {}).get("bootable"):
+        s = slot
+        slot_meta = (super_slots.get("slots") or {}).get(s) or {}
+        bootable_slots = list(super_slots.get("bootable_slots") or [])
+        raise ValueError(
+            f"Refusing operation: super dynamic partition (liblp) has an empty target Android slot _{s}: "
+            f"system_{s}={int(slot_meta.get('system_bytes') or 0)} B, vendor_{s}={int(slot_meta.get('vendor_bytes') or 0)} B "
+            f"(super_bootable_slots={bootable_slots}). Flashing would make Android fail to mount system/vendor at boot "
+            f"and reboot endlessly (USB bouncing). "
+            f"拒绝操作：super 动态分区在目标安卓 _{s} 槽缺失 system_{s} / vendor_{s}（0 字节，"
+            f"可用的 super 槽位：{bootable_slots or '无'}），继续刷机必然导致安卓开机挂载失败并无限重启（疯狂跳 USB）。"
+        )
+
+
+def inspect_super_slots(super_path: Path, *, partition_bytes: int | None = None) -> dict[str, Any]:
     """Parse Android liblp super metadata per-slot (slot 0 -> _a, slot 1 -> _b, with backup fallback) and report bytes.
 
     Factory units that never took an OTA only populate *_a; post-OTA Virtual A/B units on _b populate *_b in
@@ -440,6 +459,14 @@ def inspect_super_slots(super_path: Path) -> dict[str, Any]:
                 src_b = "none"
     except (OSError, struct.error):
         return unparsed
+
+    # This device has a single physical super device. Rescue reads only the metadata prefix,
+    # so use its live GPT capacity, never the size of that prefix, as the physical limit.
+    capacity = file_size if partition_bytes is None else partition_bytes
+    reserved_end = LP_PRIMARY_METADATA_OFFSET + 2 * metadata_slot_count * metadata_max_size
+    for source, start, end in (*spans_a, *spans_b):
+        if source != 0 or start * 512 < reserved_end or end * 512 > capacity:
+            raise ValueError("super dynamic partition extent outside physical data area; refuse to select a boot slot")
 
     per_slot_resolved = {"a": parts_a, "b": parts_b}
     slots: dict[str, Any] = {}
@@ -526,8 +553,22 @@ def inspect_backup_dir(
     android_candidates = [s for s in ("a", "b") if slot_probes[s]["is_valid_android"]]
     if len(android_candidates) == 1:
         android_slot = android_candidates[0]
+        chosen = preferred_slot(misc_info)
+        if chosen and raw_suffix != f"_{chosen}":
+            raise ValueError(
+                "启动标记与下次启动槽不一致，请先确认试启动或系统更新的结果。 / "
+                f"misc disagrees about the running slot (suffix {raw_suffix}, priority _{chosen})"
+            )
     else:
         android_slot = "a" if raw_suffix == "_a" else "b"
+        chosen = preferred_slot(misc_info)
+        if len(android_candidates) == 2 and chosen not in (None, android_slot):
+            # After a system update that is not finished, or was given up. The other slot will be overwritten: do not guess.
+            raise ValueError(
+                f"两个槽里都有安卓，而启动标记自相矛盾：当前槽写的是 _{android_slot}，优先启动的却是 _{chosen}（多半是系统更新还没做完）。"
+                "无法确定哪个槽要留给安卓，已停止，没有写入设备。请让设备正常开机进入安卓，等更新做完，再用新的空目录重新备份 / "
+                f"Both slots hold Android and misc disagrees about the running one (suffix _{android_slot}, priority _{chosen})."
+            )
     openwrt_slot = opposite_slot(android_slot)
     opp_probe = slot_probes[openwrt_slot]
 

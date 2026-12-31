@@ -39,7 +39,7 @@ function safe_pack(val) {
 function safe_mirror(val) {
 	let s = trim(sprintf('%s', val || ''));
 	if (length(s) == 0) return '';
-	if (!match(s, /^https:\/\/[^\s\x00-\x1f]+$/)) return null;
+	if (!match(s, /^https:\/\/[^[:space:][:cntrl:]]+$/)) return null;
 	return s;
 }
 

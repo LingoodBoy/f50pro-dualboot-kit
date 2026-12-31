@@ -258,7 +258,7 @@ def test_openwrt_updater_assets_engine_allowlist_syntax_and_rollback(tmp_path: P
         if "MISC_BCAB=" in c:
             return (0, _misc_probe_ok("b"), "")
         if "cat /etc/f50pro-updater/version.json" in c:
-            return (0, '{"core_version":"v1.2.0"}', "")
+            return (0, '{"core_version":"v99.0.0"}', "")
         return (0, "", "")
 
     with (
@@ -272,7 +272,7 @@ def test_openwrt_updater_assets_engine_allowlist_syntax_and_rollback(tmp_path: P
         patch.object(po, "_ensure_capacity_ui", side_effect=AssertionError("Must not overwrite newer core UI")),
         patch.object(po, "_ensure_5s_buttons", side_effect=AssertionError("Must not overwrite newer core buttons")),
         patch.object(po, "_ensure_wifi_repeater", side_effect=AssertionError("Must not overwrite newer core repeater")),
-        patch.object(po, "_ensure_openwrt_updater", return_value={"installed": False, "skipped_newer_version": "v1.2.0", "pubkey_installed": True}) as mock_upd_inst,
+        patch.object(po, "_ensure_openwrt_updater", return_value={"installed": False, "skipped_newer_version": "v99.0.0", "pubkey_installed": True}) as mock_upd_inst,
         patch.object(po, "sftp_put_bytes"),
         patch.object(po, "sftp_get_bytes", return_value=b"\x00" * 16 + b"\x00" * 16),
         patch.object(po, "ssh_run", side_effect=_prov_newer_ssh),
@@ -2546,7 +2546,7 @@ def shlex_quote(s: str) -> str:
     return "'" + s.replace("'", "'\"'\"'") + "'"
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def _isolate_import_state(tmp_path: Path):
     """Snapshot and exactly restore sys.path / sys.modules / sys.meta_path so bundled-root copies in tmp_path cannot leak into later tests."""
     saved_path = list(sys.path)
@@ -2573,7 +2573,6 @@ def _isolate_import_state(tmp_path: Path):
         importlib.invalidate_caches()
 
 
-@pytest.mark.usefixtures("_isolate_import_state")
 def test_pass8_remediations(tmp_path: Path, capsys) -> None:
     """Verify Pass 8 security & spec fixes across host-tools spool/ADB, frozen RAM lex binding, ENOSPC rollback, OpenWrt optional-pack removal, WSL enablement rollback, process-tree timeout, and rescue redirections/heredocs."""
     import ctypes
@@ -4279,6 +4278,9 @@ def test_pass11_remediations(tmp_path: Path, capsys) -> None:
     pa_tools = tmp_path / "pa_tools"
     (pa_tools / "openwrt-base").mkdir(parents=True)
     (pa_tools / "openwrt-base" / "mu300-keys").write_bytes(b"KEYS")
+    (pa_tools / "android-pkgs").mkdir()
+    for apk in ("UFI-TOOLS.apk", "Magisk-canary-28103.apk"):
+        (pa_tools / "android-pkgs" / apk).write_bytes(b"APK")
     pa_plan = pa_out / "flash_plan.json"
     pa_plan.write_text(json.dumps({"profile": "3-dual-full", "out_dir": str(pa_out), "android_slot": "a", "openwrt_slot": "b"}), encoding="utf-8")
     pa_cred = pa_out / "openwrt-credentials.json"
@@ -5627,7 +5629,7 @@ def test_pass14_remediations(tmp_path: Path, capsys) -> None:
     orig_stage14b = tx14b["stage_id"]
 
     with patch.object(Path, "unlink", _block_bg_unlink14):
-        with pytest.raises(RuntimeError, match="检测到上次未完成的补丁激活事务日志"):
+        with pytest.raises(RuntimeError, match="上次安装补丁时中断了"):
             pm.install_signed_patch_archive(fp14_b2, kit_store_dir=store14b, min_tag="v1.1.0", pubkey_hex=pub_hex)
     assert json.loads((store14b / ".activation_tx.json").read_text(encoding="utf-8"))["stage_id"] == orig_stage14b
 
@@ -7279,7 +7281,17 @@ def test_unified_modular_openwrt_builder_and_provisioner(tmp_path: Path) -> None
     )
 
     # Verify provision_openwrt detects modular BSP and skips ALL legacy clobbering functions
+    registered = []
     def fake_ssh_run(_ssh, cmd, **_kw):
+        if "modules.builtin" in cmd:
+            return 0, ("installed=kmod-inet-diag\nkernel/drivers/net/tun.ko\n"
+                       "kernel/net/netfilter/nf_conntrack_netlink.ko\n"
+                       "kernel/net/ipv4/netfilter/nf_tproxy_ipv4.ko\n"
+                       "kernel/net/netfilter/not_nft_tproxy.ko\n"), ""
+        if "apk add" in cmd:
+            assert "--no-network" in cmd and "--no-scripts" in cmd and "apk info -e" in cmd
+            registered.append(cmd)
+            return 0, "", ""
         if "MISC_BCAB=" in cmd:
             return (0, _misc_probe_ok("b"), "")
         if "F50PRO_MODULAR=" in cmd:
@@ -7308,7 +7320,7 @@ def test_unified_modular_openwrt_builder_and_provisioner(tmp_path: Path) -> None
         patch.object(po, "_ensure_wifi_repeater", side_effect=AssertionError("must skip legacy repeater")) as m_rep,
         patch.object(po, "_ensure_openwrt_updater", side_effect=AssertionError("must skip legacy updater")) as m_upd,
         patch.object(po, "_ensure_modular_store_pubkey", return_value={"modular_store_pubkey_synced": True, "pubkey_installed": True}) as m_mod_pub,
-        patch.object(po, "_verify_remote_modular_store_ubus") as m_mod_chk,
+        patch.object(po, "_verify_remote_modular_store_ubus", return_value=True) as m_mod_chk,
     ):
         res = po.provision_openwrt(
             profile_id="2-dual-stock-openwrt",
@@ -7318,10 +7330,16 @@ def test_unified_modular_openwrt_builder_and_provisioner(tmp_path: Path) -> None
             allow_planless_dev=True,
         )
         assert res["modular_openwrt"]["is_modular"] is True
+        kmods = res["modular_openwrt"]["builtin_kmods"]
+        assert set(kmods["registered"]) == {"kmod-tun", "kmod-nf-conntrack-netlink"}
+        assert set(kmods["unverified"]) == {"kmod-nft-tproxy", "kmod-nf-tproxy"}
+        assert len(registered) == 2 and all("tproxy" not in cmd and "inet-diag" not in cmd for cmd in registered)
         assert m_b6.call_count == 0 and m_cap.call_count == 0 and m_btn.call_count == 0
         assert m_rep.call_count == 0 and m_upd.call_count == 0
         assert m_mod_pub.call_count == 1
         assert m_mod_chk.call_count == 1
+        report = json.loads((tmp_path / "mod_prov" / "openwrt_provision_report.json").read_text(encoding="utf-8"))
+        assert report["openwrt_updater"]["store_verified"] is True
 
 
 def test_v124_shell_abi_v2_blocks_abi1_hot_patch_advertisement(tmp_path: Path) -> None:
@@ -7370,3 +7388,31 @@ def test_v124_shell_abi_v2_blocks_abi1_hot_patch_advertisement(tmp_path: Path) -
         assert chk["update_kind"] == "full_installer"
         with pytest.raises(RuntimeError, match="运行壳 ABI"):
             pm.install_signed_patch_archive(arc_p, kit_store_dir=tmp_path / "kits", pubkey_hex=pub_hex)
+
+
+def test_daemon_retries_outage_then_resumes_normal_interval(monkeypatch):
+    from types import SimpleNamespace
+
+    updater = _load_openwrt_updater_module()
+    now = 0
+    calls = []
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+        if now > 45 + 900 + 12 * 3600:
+            raise StopIteration
+
+    def check():
+        calls.append(now)
+        if len(calls) < 3:
+            raise OSError("offline")
+        return {"ok": True}
+
+    monkeypatch.setattr(updater, "time", SimpleNamespace(sleep=advance, monotonic=lambda: now))
+    monkeypatch.setattr(updater, "_ensure_private_runtime_dir", lambda: None)
+    monkeypatch.setattr(updater, "load_config", lambda: {"auto_check": True, "check_interval_hours": 12})
+    monkeypatch.setattr(updater, "check_for_updates", check)
+    with pytest.raises(StopIteration):
+        updater._run_daemon()
+    assert calls == [45, 345, 945, 945 + 12 * 3600]

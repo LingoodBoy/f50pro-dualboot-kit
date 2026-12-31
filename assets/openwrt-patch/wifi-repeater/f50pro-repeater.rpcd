@@ -120,18 +120,20 @@ function parse_default_route() {
 }
 
 function find_uci_sections(c) {
-    let sta_sec = null, ap_sec = null;
+    let sta_sec = null, ap_sec = null, conflict = false;
     c.foreach('wireless', 'wifi-iface', (s) => {
         if (s.device != 'radio0') return;
         if (s.mode == 'sta') {
-            if (!sta_sec || s['.name'] == 'wwan_sta' || s.disabled != '1')
+            if (s['.name'] == 'wwan_sta')
                 sta_sec = s;
+            else if (s.disabled != '1')
+                conflict = true;
         } else if (s.mode == 'ap') {
             if (!ap_sec || s['.name'] == 'default_radio0')
                 ap_sec = s;
         }
     });
-    return { sta: sta_sec, ap: ap_sec };
+    return { sta: sta_sec, ap: ap_sec, conflict: conflict };
 }
 
 function get_iface_status(conn, name) {
@@ -166,6 +168,7 @@ function do_status() {
 
     let sta_enabled = !!(secs.sta && secs.sta.disabled != '1');
     let sta_net = (secs.sta && secs.sta.network) ? secs.sta.network : 'wwan';
+    if (type(sta_net) == 'array') sta_net = sta_net[0] || 'wwan';
     let link = parse_sta_link(sta_if ? sta_if.name : '');
     let wwan_st = get_iface_status(conn, sta_net);
     let wan_st = get_iface_status(conn, 'wan');
@@ -390,7 +393,7 @@ function ensure_wwan_network_and_fw(c) {
         c.set('network', 'wwan', 'interface');
         c.set('network', 'wwan', 'proto', 'dhcp');
         c.set('network', 'wwan', 'metric', '40');
-        c.commit('network');
+        if (!c.commit('network')) return false;
     }
     let fw_changed = false;
     c.foreach('firewall', 'zone', (z) => {
@@ -404,7 +407,46 @@ function ensure_wwan_network_and_fw(c) {
             fw_changed = true;
         }
     });
-    if (fw_changed) c.commit('firewall');
+    if (fw_changed) {
+        if (!c.commit('firewall')) return false;
+        // fw4 only picks up the new zone member on a reload.
+        system('/etc/init.d/firewall reload >/dev/null 2>&1');
+    }
+    return true;
+}
+
+function generate_random_ap_key() {
+    let alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+    let alen = length(alphabet);
+    let limit = 256 - (256 % alen);
+    let f = fs.open('/dev/urandom', 'r');
+    if (!f) return null;
+    let out = '';
+    while (length(out) < 16) {
+        let chunk = f.read(32);
+        if (!chunk || length(chunk) == 0) break;
+        for (let i = 0; i < length(chunk) && length(out) < 16; i++) {
+            let b = ord(chunk, i);
+            if (b != null && b < limit)
+                out += substr(alphabet, b % alen, 1);
+        }
+    }
+    f.close();
+    return length(out) == 16 ? out : null;
+}
+
+function ensure_ap_section(c, ap_name) {
+    if (c.get('wireless', ap_name)) return true;
+    let key = generate_random_ap_key();
+    if (!key) return false;
+    c.set('wireless', ap_name, 'wifi-iface');
+    c.set('wireless', ap_name, 'device', 'radio0');
+    c.set('wireless', ap_name, 'mode', 'ap');
+    c.set('wireless', ap_name, 'network', 'lan');
+    c.set('wireless', ap_name, 'ssid', 'F50Pro-OpenWrt');
+    c.set('wireless', ap_name, 'encryption', 'psk2');
+    c.set('wireless', ap_name, 'key', key);
+    return true;
 }
 
 function async_trigger_reload() {
@@ -412,7 +454,24 @@ function async_trigger_reload() {
 }
 
 function has_ctrl(s) {
-    return (index(s, '\n') >= 0 || index(s, '\r') >= 0 || index(s, chr(0)) >= 0);
+    for (let i = 0; i < length(s); i++) {
+        let b = ord(s, i);
+        if (b == null || b < 32 || b == 127) return true;
+    }
+    return false;
+}
+
+// WPA passphrases are printable ASCII only; hostapd refuses to start with anything else.
+function bad_key(s) {
+    if (has_ctrl(s)) return true;
+    for (let i = 0; i < length(s); i++)
+        if (ord(s, i) > 126) return true;
+    return false;
+}
+
+function valid_channel(band, ch) {
+    if (band == '2g') return ch >= 1 && ch <= 13;
+    return (ch >= 36 && ch <= 64 && ch % 4 == 0) || (ch >= 100 && ch <= 144 && ch % 4 == 0) || (ch >= 149 && ch <= 165 && ch % 4 == 1);
 }
 
 function do_connect(args) {
@@ -420,7 +479,7 @@ function do_connect(args) {
     if (length(ssid) < 1 || length(ssid) > 32)
         return { ok: 0, error: 'Wi-Fi 名称不能为空且不超过 32 字节' };
     if (has_ctrl(ssid))
-        return { ok: 0, error: 'Wi-Fi 名称不能包含换行符' };
+        return { ok: 0, error: 'Wi-Fi 名称不能包含换行等控制字符' };
 
     let enc = args.encryption || 'psk2';
     let allowed_enc = ['none', 'psk', 'psk2', 'psk-mixed', 'sae', 'sae-mixed'];
@@ -429,9 +488,11 @@ function do_connect(args) {
 
     let c = uci.cursor();
     let secs = find_uci_sections(c);
+    if (secs.conflict)
+        return { ok: 0, error: '另一个无线客户端正在使用 radio0，请先在无线设置中停用该连接' };
     let key = args.key || '';
-    if (has_ctrl(key))
-        return { ok: 0, error: '密码不能包含换行符' };
+    if (bad_key(key))
+        return { ok: 0, error: '密码只能用英文字母、数字和英文符号' };
     if (enc != 'none') {
         if (length(key) == 0 && secs.sta && secs.sta.ssid == ssid && length(secs.sta.key || '') >= 8) {
             key = secs.sta.key;
@@ -442,34 +503,22 @@ function do_connect(args) {
 
     let ch_raw = trim(sprintf('%s', args.channel || 'auto'));
     let ch_num = match(ch_raw, /^\d+$/) ? int(ch_raw) : 0;
-    let band = (args.band == '5g' || ch_num > 14) ? '5g' : '2g';
+    let band = (args.band == '5g' || (!args.band && ch_num > 14)) ? '5g' : '2g';
     let htmode = (band == '5g') ? 'VHT20' : 'HT20';
+    if (ch_raw != 'auto' && !valid_channel(band, ch_num))
+        return { ok: 0, error: '信道不正确：2.4G 为 1~13，5G 为 36~165 中的有效信道，不确定请填 auto' };
     let ch_set = (ch_num > 0) ? sprintf('%d', ch_num) : 'auto';
 
     let macs = get_macs();
-    ensure_wwan_network_and_fw(c);
+    if (!ensure_wwan_network_and_fw(c))
+        return { ok: 0, error: '保存网络或防火墙配置失败，请检查可用空间' };
 
     // Ensure AP section exists and has distinct MAC
     let ap_name = secs.ap ? secs.ap['.name'] : 'default_radio0';
-    if (!c.get('wireless', ap_name)) {
-        c.set('wireless', ap_name, 'wifi-iface');
-        c.set('wireless', ap_name, 'device', 'radio0');
-        c.set('wireless', ap_name, 'mode', 'ap');
-        c.set('wireless', ap_name, 'network', 'lan');
-        c.set('wireless', ap_name, 'ssid', 'F50Pro-OpenWrt');
-        c.set('wireless', ap_name, 'encryption', 'psk2');
-        c.set('wireless', ap_name, 'key', 'openwrt1234');
-    }
+    if (!ensure_ap_section(c, ap_name))
+        return { ok: 0, error: '无法生成安全的默认热点密码' };
     c.set('wireless', ap_name, 'disabled', '0');
     c.set('wireless', ap_name, 'macaddr', macs.ap);
-
-    // Remove duplicate STA sections except wwan_sta
-    let stale = [];
-    c.foreach('wireless', 'wifi-iface', (s) => {
-        if (s.device == 'radio0' && s.mode == 'sta' && s['.name'] != 'wwan_sta')
-            push(stale, s['.name']);
-    });
-    for (let st in stale) c.delete('wireless', st);
 
     // Configure radio0
     c.set('wireless', 'radio0', 'disabled', '0');
@@ -490,7 +539,7 @@ function do_connect(args) {
     c.set('wireless', 'wwan_sta', 'macaddr', macs.sta);
     c.set('wireless', 'wwan_sta', 'disabled', '0');
 
-    c.commit('wireless');
+    if (!c.commit('wireless')) return { ok: 0, error: '保存无线配置失败，请检查可用空间' };
     async_trigger_reload();
     return { ok: 1, band: band, channel: ch_set };
 }
@@ -500,13 +549,12 @@ function do_disconnect(args) {
     let c = uci.cursor();
     let macs = get_macs();
 
-    c.foreach('wireless', 'wifi-iface', (s) => {
-        if (s.device == 'radio0' && s.mode == 'sta')
-            c.set('wireless', s['.name'], 'disabled', '1');
-    });
-
     let secs = find_uci_sections(c);
+    if (secs.sta)
+        c.set('wireless', 'wwan_sta', 'disabled', '1');
     let ap_name = secs.ap ? secs.ap['.name'] : 'default_radio0';
+    if (!ensure_ap_section(c, ap_name))
+        return { ok: 0, error: '无法生成安全的默认热点密码' };
     c.set('wireless', ap_name, 'disabled', '0');
     c.set('wireless', ap_name, 'macaddr', macs.ap);
 
@@ -521,7 +569,7 @@ function do_disconnect(args) {
         c.set('wireless', 'radio0', 'htmode', 'HT20');
     }
 
-    c.commit('wireless');
+    if (!c.commit('wireless')) return { ok: 0, error: '保存无线配置失败，请检查可用空间' };
     async_trigger_reload();
     return { ok: 1, ap_band: ap_band };
 }
@@ -529,9 +577,11 @@ function do_disconnect(args) {
 function do_route_mode(args) {
     let mode = args.mode || '';
     let c = uci.cursor();
-    ensure_wwan_network_and_fw(c);
+    if (!ensure_wwan_network_and_fw(c))
+        return { ok: 0, error: '保存网络或防火墙配置失败，请检查可用空间' };
     let secs = find_uci_sections(c);
     let sta_net = (secs.sta && secs.sta.network) ? secs.sta.network : 'wwan';
+    if (type(sta_net) == 'array') sta_net = sta_net[0] || 'wwan';
 
     if (mode == 'cell_first') {
         c.set('network', 'wan', 'disabled', '0');
@@ -548,7 +598,7 @@ function do_route_mode(args) {
         return { ok: 0, error: '无效的出口模式' };
     }
 
-    c.commit('network');
+    if (!c.commit('network')) return { ok: 0, error: '保存网络配置失败，请检查可用空间' };
     let conn = ubus.connect();
     conn.call('network', 'reload', {});
     conn.disconnect();
@@ -560,7 +610,7 @@ function do_ap_config(args) {
     if (length(ssid) < 1 || length(ssid) > 32)
         return { ok: 0, error: '热点名称不能为空且不超过 32 字节' };
     if (has_ctrl(ssid))
-        return { ok: 0, error: '热点名称不能包含换行符' };
+        return { ok: 0, error: '热点名称不能包含换行等控制字符' };
 
     let enc = args.encryption || 'psk2';
     let allowed_enc = ['none', 'psk2', 'sae-mixed'];
@@ -571,8 +621,8 @@ function do_ap_config(args) {
     let secs = find_uci_sections(c);
     let ap_name = secs.ap ? secs.ap['.name'] : 'default_radio0';
     let key = args.key || '';
-    if (has_ctrl(key))
-        return { ok: 0, error: '热点密码不能包含换行符' };
+    if (bad_key(key))
+        return { ok: 0, error: '热点密码只能用英文字母、数字和英文符号' };
 
     if (enc != 'none') {
         if (length(key) == 0 && secs.ap && length(secs.ap.key || '') >= 8) {
@@ -583,13 +633,16 @@ function do_ap_config(args) {
     }
 
     let macs = get_macs();
+    if (!ensure_ap_section(c, ap_name))
+        return { ok: 0, error: '无法生成安全的默认热点密码' };
+    c.set('wireless', 'radio0', 'disabled', '0');
     c.set('wireless', ap_name, 'ssid', ssid);
     c.set('wireless', ap_name, 'encryption', enc);
     if (enc == 'none') c.delete('wireless', ap_name, 'key');
     else c.set('wireless', ap_name, 'key', key);
     c.set('wireless', ap_name, 'macaddr', macs.ap);
     c.set('wireless', ap_name, 'disabled', '0');
-    c.commit('wireless');
+    if (!c.commit('wireless')) return { ok: 0, error: '保存无线配置失败，请检查可用空间' };
 
     async_trigger_reload();
     return { ok: 1 };
@@ -598,6 +651,8 @@ function do_ap_config(args) {
 function do_retry() {
     let c = uci.cursor();
     let secs = find_uci_sections(c);
+    if (secs.conflict)
+        return { ok: 0, error: '另一个无线客户端正在使用 radio0，请先在无线设置中停用该连接' };
     if (!secs.sta || length(secs.sta.ssid || '') == 0)
         return { ok: 0, error: '尚未配置上级 Wi-Fi' };
     let macs = get_macs();
@@ -608,7 +663,7 @@ function do_retry() {
     c.set('wireless', 'radio0', 'htmode', saved_band == '5g' ? 'VHT20' : 'HT20');
     c.set('wireless', secs.sta['.name'], 'macaddr', macs.sta);
     c.set('wireless', secs.sta['.name'], 'disabled', '0');
-    c.commit('wireless');
+    if (!c.commit('wireless')) return { ok: 0, error: '保存无线配置失败，请检查可用空间' };
     async_trigger_reload();
     return { ok: 1, band: saved_band };
 }

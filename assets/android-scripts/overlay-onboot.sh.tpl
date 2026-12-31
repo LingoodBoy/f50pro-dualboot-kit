@@ -49,6 +49,13 @@ setprop service.adb.tcp.port -1
 setprop service.adb.root 1
 
 TARGET_USB="__USB_MODE__"
+# Only accept the two network preferences, never arbitrary USB functions.
+if [ -f /data/adb/f50pro-usb-net.conf ]; then
+    case "$(cat /data/adb/f50pro-usb-net.conf)" in
+        on) TARGET_USB=rndis,adb ;;
+        off) TARGET_USB=charging,adb ;;
+    esac
+fi
 setprop persist.sys.usb.config "$TARGET_USB"
 setprop sys.usb.config none
 i=0
@@ -58,7 +65,41 @@ while [ "$(getprop sys.usb.state)" != "none" ] && [ "$i" -lt 10 ]; do
 done
 setprop sys.usb.config "$TARGET_USB"
 start adbd
+# Keep a recovery transport if this Android build rejects the RNDIS composition.
+if [ "$TARGET_USB" = rndis,adb ]; then
+    i=0
+    while [ "$(getprop sys.usb.state)" != "$TARGET_USB" ] && [ "$i" -lt 12 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    if [ "$(getprop sys.usb.state)" != "$TARGET_USB" ]; then
+        TARGET_USB=charging,adb
+        setprop persist.sys.usb.config "$TARGET_USB"
+        setprop sys.usb.config none
+        sleep 1
+        setprop sys.usb.config "$TARGET_USB"
+        start adbd
+    fi
+fi
 touch /dev/.f50pro-usb-root-ready
+touch /dev/.f50pro-usb-net-aware
+case "$TARGET_USB" in
+    rndis,adb|rndis,serial_smd,diag,adb)
+        # The vendor LAN starts later than adbd. Keep the recovery path responsive.
+        (
+            # __RNDIS_LAN_FUNCTIONS__
+            n=0
+            while [ "$(getprop sys.boot_completed)" != 1 ]; do
+                [ "$n" -lt 120 ] || exit 1
+                n=$((n+1))
+                sleep 1
+            done
+            mkdir /dev/.f50pro-usb-net-switch || exit 0
+            trap 'rmdir /dev/.f50pro-usb-net-switch' EXIT
+            rndis_wait_lan "$TARGET_USB" || echo "rndis_lan_unavailable=1"
+        ) &
+        ;;
+esac
 echo "usb_adb_requested=1 mode=$TARGET_USB auth=1"
 
 (

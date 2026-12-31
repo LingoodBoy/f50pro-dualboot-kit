@@ -21,8 +21,9 @@ This document defines the strict deterministic execution protocol for any AI cod
 - **`MU3353` (F50 Pro 焕新版) and `MU5353` (U30 Pro 焕新版) are never supported.** They use the Unisoc V610, do not run Android, and brick when `spd_dump` kicks them into download mode. Never start `spd_dump` next to one, never relax the model check, and never retry with other flashing tools.
 - If the kit stops with `the device model is unverified`, ask the human to read the model on the device label. The kit accepts only a model read over the USB cable from a device booted into Android; a model read over Wi-Fi or the LAN may belong to another device. The label is the only way on macOS and Termux, and when the device runs OpenWrt or Profile 3 Android, or is already in download mode. A changed WebUI address needs `--webui-host` (HTTP, not HTTPS). Pass `--confirm-mu3356` **only** after they confirm it says `MU3356`; never on your own judgement, and ask again for every command after a device may have been swapped.
 - If it stops with `more than one device it could catch`, have the human unplug every other ZTE / OpenWrt device. There is no flag to skip this.
-- Source checkouts need `F50PRO_PATCH_PUBKEY_HEX` (the Release `pubkey.usign` key) for `provision-openwrt` / `auto --execute`, or `--skip-openwrt-updater`.
+- For profiles 2 and 3 with in-device updates enabled, the v1.4.2 tag used in Step 1 already contains the release public key. Set `F50PRO_PATCH_PUBKEY_HEX` only to pin a key you verified against the Release `pubkey.usign`; empty or malformed values are rejected.
 - After a standalone `kit.py backup`, continue with `kit.py auto --reuse-backup` on the same `--work-dir`; `auto` without it refuses to back up into a non-empty directory.
+- Keep the original backup, plan and readback records. `auto --execute --reuse-backup --resume` stops when the records do not match; do not drop `--resume` to get past that. (v1.4.1 and older could flash again instead.) Only after confirming the flash completed, the readback passed and the boot target is safe, continue with the authorized unfinished operation in Step 6 using the original plan. Stop if the evidence is incomplete.
 
 ## Step 1: Pinned Clone, Bootstrap (Per-Platform Selectable) & Strict Preflight
 
@@ -30,7 +31,7 @@ Pin an explicit Release tag (or verified commit SHA) — never pull mutable `mai
 
 - **Windows PC**:
   ```powershell
-  git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+  git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
   cd f50pro-dualboot-kit
   .\scripts\bootstrap.ps1 -Profile <PROFILE_ID>  # add -SkipOpenClash if unused
   .\scripts\install_unisoc_drivers.bat           # Admin once: pre-installs & verifies 1782:4D00 / 1782:4D03 WinUSB (--force --all)
@@ -39,7 +40,7 @@ Pin an explicit Release tag (or verified commit SHA) — never pull mutable `mai
   ```
 - **Linux (`x86_64` / `arm64`) / macOS (`Universal`) / Android Termux (`arm64`)**:
   ```bash
-  git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+  git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
   cd f50pro-dualboot-kit
   bash scripts/bootstrap.sh --profile <PROFILE_ID>  # add --no-openclash if unused
   .venv/bin/python -m pytest -v
@@ -51,8 +52,8 @@ Expected assertions before proceeding:
 - `preflight` confirms `paramiko=true`, `serial=true`, `spd_dump` resolved (`spd_dump_termux_usb` also checked on `android-arm64`), `adb` resolved, and `adb_pubkey_present=true`.
 - Host-specific USB access checks:
   - **Windows**: `.\scripts\install_unisoc_drivers.bat` (or `qmk_driver_installer.exe --force --all unisoc_drivers.txt` as Administrator) pre-installs WinUSB for `1782:4D00` / `1782:4D03` even before entering BROM mode.
-  - **Linux**: install `assets/udev/99-unisoc-f50pro.rules` into `/etc/udev/rules.d/` (or pass `--spd-mode sudo` in Steps 2 & 5). On `linux-arm64`, install distro `adb` (`android-tools-adb`).
-  - **macOS**: pass `--spd-mode sudo` (or run under `sudo`) during Steps 2 & 5 because macOS `libusb` requires root to claim `1782:4D00`.
+  - **Linux**: install `assets/udev/99-unisoc-f50pro.rules` into `/etc/udev/rules.d/` (or run Steps 2 & 5 entirely under `sudo`). On `linux-arm64`, install distro `adb` (`android-tools-adb`).
+  - **macOS**: run Steps 2 & 5 entirely under `sudo` because macOS `libusb` requires root to claim `1782:4D00`; with `--spd-mode sudo` alone the readback files belong to root and the kit cannot open them.
   - **Android Termux**: use `--spd-mode su` on rooted phones (full `--kickto 2` support); `--spd-mode termux-usb` on non-root phones is **EXPERIMENTAL** and requires target already enumerated in `1782:4D00` autodloader mode + `--adb-serial 192.168.0.1:5555` (or `termux-adb`).
 
 ---
@@ -62,15 +63,15 @@ Expected assertions before proceeding:
 Ask the user for:
 - Which profile they want: `1-android-ufi`, `2-dual-stock-openwrt`, or `3-dual-full` (default recommendation: `3-dual-full`)
 - Whether to include clean offline OpenClash (`--openclash`)
-- Stock ZTE WebUI password (if automated reboot-into-BROM is desired; otherwise instruct user to trigger BROM physically when `Waiting for boot_diag` appears)
+- Have the user enter the stock WebUI password locally via the hidden prompt for automated reboot. If the automatic reboot does not happen, the kit prompts for a manual restart. Act only on that explicit instruction, with a single verified, bootable MU3356 connected. Never swap devices.
 
-Run read-only BROM dump (on macOS or Linux without udev rules add `--spd-mode sudo`; on rooted Android Termux add `--spd-mode su`; on non-root Termux add `--spd-mode termux-usb --usb-dev /dev/bus/usb/XXX/YYY` with target already in `1782:4d00` autodloader):
+Run read-only BROM dump (on macOS or Linux without udev rules run the whole command under `sudo`; on rooted Android Termux add `--spd-mode su`; on non-root Termux add `--spd-mode termux-usb --usb-dev /dev/bus/usb/XXX/YYY` with target already in `1782:4d00` autodloader):
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\kit.py backup `
+.\.venv\Scripts\python.exe -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .\.venv\Scripts\python.exe scripts\kit.py backup `
   --output-dir build\device-session\backup `
   --authorize-device-reboot `
-  --webui-password "<WEBUI_PASSWORD>"
+  --secrets-stdin
 ```
 
 Verify output JSON shows `"checks_passed": true` and `SHA256SUMS.txt` was written.
@@ -118,14 +119,14 @@ Wait for confirmation, then proceed to Step 5 (pass the recorded `plan_sha256` t
 ## Step 5: Flash with Readback Verification
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\kit.py flash `
+.\.venv\Scripts\python.exe -c "import getpass,json; print(json.dumps(dict(webui_password=getpass.getpass())))" | .\.venv\Scripts\python.exe scripts\kit.py flash `
   --plan build\device-session\build\flash_plan.json `
   --expected-plan-sha256 "<PLAN_SHA256>" `
-  --webui-password "<WEBUI_PASSWORD>" `
+  --secrets-stdin `
   --execute
 ```
 
-> Pass `--spd-mode sudo` (macOS/Linux without udev) or `--spd-mode su` / `--spd-mode termux-usb` (Android Termux) matching Step 2. If the stock WebUI LAN IP was customized, `--webui-host auto` (default) auto-discovers it from the `VID_19D2` USB adapter, or pass `--webui-host <IP:PORT>` explicitly.
+> Run the whole command under `sudo` (macOS/Linux without udev) or pass `--spd-mode su` / `--spd-mode termux-usb` (Android Termux) matching Step 2. If the stock WebUI LAN IP was customized, `--webui-host auto` (default) auto-discovers it from the `VID_19D2` USB adapter, or pass `--webui-host <IP:PORT>` explicitly.
 
 Confirm output reports `"status": "FLASH_AND_READBACK_VERIFIED"`. Every written partition is automatically read back and SHA-256 verified before moving `misc+2048` (`BCAB`).
 
@@ -135,7 +136,7 @@ Confirm output reports `"status": "FLASH_AND_READBACK_VERIFIED"`. Every written 
 
 ### If Profile `2-dual-stock-openwrt` or `3-dual-full` (OpenWrt on `_{openwrt_slot}`):
 
-- OpenWrt in-device patch updater installation (`provision-openwrt`, as well as `auto` on Profiles `2` & `3`) requires a 64-hex Ed25519 publisher public key (`$env:F50PRO_PATCH_PUBKEY_HEX` or a key embedded in release builds). For keyless source-tree testing, explicitly pass `--skip-openwrt-updater`.
+- The updater uses the release public key contained in the source. To pin another verified 64-hex key, pass `F50PRO_PATCH_PUBKEY_HEX` to the process running `provision-openwrt` or `auto --execute`. See the [README](README.md) for shell and `sudo` examples. Empty or malformed overrides are rejected.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py provision-openwrt `
@@ -145,14 +146,14 @@ Confirm output reports `"status": "FLASH_AND_READBACK_VERIFIED"`. Every written 
   --generate-password `
   --out-dir build\device-session\build `
   --openclash   # include only if requested
-  # add --skip-openwrt-updater if running from a source checkout without F50PRO_PATCH_PUBKEY_HEX
+  # --skip-openwrt-updater omits in-device updates
 ```
 
 Confirm:
 - `board_id` reported (`1` or `6`).
 - `rootfs_grow.filesystem_bytes == 2147483648` (`2 GiB`).
 - `wifi_device == "phy0-ap0"` and `f50pro-leds` active.
-- `buttons.long_action == "system-switch"` (`5s` physical button configured).
+- Check for `buttons.long_action == "system-switch"` on legacy installs. When the kit preserves a newer core or modular button service, verify the live 5-second action separately before reporting success.
 - Live `known-good-{openwrt_slot}-bcab.bin` captured (`suffix == "_{openwrt_slot}"`).
 - Report saved `openwrt-credentials.json` path (NEVER paste raw secrets into Git).
 

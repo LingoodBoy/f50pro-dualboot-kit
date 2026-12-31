@@ -32,12 +32,13 @@ _KIT_VERSION_RE = re.compile(r"^(?:v\d+\.\d+\.\d+|bundled|local)$")
 _GENERIC_ERROR_TYPES = frozenset({"RuntimeError", "ValueError", "OSError", "SystemExit", "Exception", "FileNotFoundError", "KeyError"})
 
 _KEPT_URL_HOSTS = frozenset({"github.com", "api.github.com", "ghfast.top", "gh-proxy.com"})
-_WINDOWS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+[^\r\n\"'<>|:*?]*")
-_UNC_PATH_RE = re.compile(r"(?<![\\\w:])\\\\[^\s\\\"'<>|:*?]+\\[^\r\n\"'<>|:*?]*")
-_UNIX_PATH_RE = re.compile(r"(?<![\w.<>/])/(?:Users|home|Volumes|media|private|run/media|mnt/[a-z])/[^\r\n\"'<>|:*?]*")
+_PATH_TAIL = r"(?:(?!(?<![A-Za-z0-9_])[A-Za-z]:[\\/])(?:[^\r\n\"'<>|:*?]|'(?=[\w.\\/-])))*"
+_WINDOWS_PATH_RE = re.compile(rf"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+{_PATH_TAIL}")
+_UNC_PATH_RE = re.compile(rf"(?<![\\A-Za-z0-9_:])\\\\[^\s\\\"'<>|:*?]+\\{_PATH_TAIL}")
+_UNIX_PATH_RE = re.compile(rf"(?<![A-Za-z0-9_.<>/])/(?:Users|home|Volumes|media|private|run/media|mnt/[a-z])/{_PATH_TAIL}")
 # Text copied from the local log: its sanitizer stops at the first space, so the rest of the path is still there.
 _HALF_MASKED_PATH_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+Users[\\/]+|/(?:Users|home)/)?(?:<LOCAL_PATH_REDACTED>|<USER>)+(?:[^\r\n\"'<>|:*?]*[\\/][^\r\n\"'<>|:*?]*)?"
+    rf"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+Users[\\/]+|/(?:Users|home)/)?(?:<LOCAL_PATH_REDACTED>|<USER>)+(?:{_PATH_TAIL}[\\/]{_PATH_TAIL})?"
 )
 _KEPT_FILE_RE = re.compile(
     r"^(?:[a-z][a-z0-9_]{1,30}_[ab]|misc|super|splloader|fulldumpdb|[A-Za-z0-9_-]{1,40}\.(?:py|json|xml|exe))(?=\s|[,;)\]}.]|$)"
@@ -51,13 +52,22 @@ def _mask_path(match: re.Match[str]) -> str:
     return f"<PATH>/{kept.group(0)}" if kept else "<PATH>"
 
 
+def _mask_ipv6(match: re.Match[str]) -> str:
+    token = match.group(0)
+    try:
+        ipaddress.IPv6Address(token)
+    except ValueError:
+        return "<IP>" if token.count(":") >= 3 else token  # two colons that are no address: a time of day
+    return token if token in ("::", "::1") else "<IP>"
+
+
 def _mask_url_host(match: re.Match[str]) -> str:
-    host = match.group(2).lower()
+    host = match.group(2).lower().strip("[]")
     try:
         keep = ipaddress.ip_address(host).is_private
     except ValueError:
         keep = host in _KEPT_URL_HOSTS
-    return match.group(0) if keep else f"{match.group(1)}<HOST>"
+    return match.group(1) + (match.group(2) if keep else "<HOST>")  # never the user name in front of it
 
 
 def _mask_ipv4(match: re.Match[str]) -> str:
@@ -67,45 +77,87 @@ def _mask_ipv4(match: re.Match[str]) -> str:
         return match.group(0)
 
 
-def sanitize_public_text(
-    text: str,
-    *,
-    secrets: list[str] | None = None,
-    redact_paths: list[str | Path] | None = None,
-) -> str:
-    """Scrub free-form error text for a public issue: stricter than the local log sanitizer, and idempotent."""
-    out = str(text or "")
-    for sec in sorted({s for s in secrets or [] if s and len(s) >= 2}, key=len, reverse=True):
-        out = out.replace(sec, "<REDACTED>")
-    # Before the shared sanitizer, which stops at the first space inside a path.
+# Account and computer names that say nothing about a person, but are part of many of our own messages.
+_COMMON_NAMES = frozenset(
+    {"管理员", "用户", "root", "admin", "administrator", "user", "guest", "system", "default", "workgroup", "localhost", "runner"}
+)
+_PLACEHOLDER = r"(?-i:<(?:NAME|USER|PATH|HOST|EMAIL|SERIAL|REDACTED|[A-Z_]+_REDACTED)>)"
+_DOUBLE_QUOTED, _SINGLE_QUOTED = r'"(?:\\.|[^"\\\r\n])*"?', r"'(?:\\.|[^'\\\r\n])*'?"
+_QUOTED = rf"(?:{_DOUBLE_QUOTED}|{_SINGLE_QUOTED}|“[^”\r\n]*”?|”[^“”\r\n]*[“”]?)"  # some input methods open with ”
+_GAP = r"[^\S\r\n]*"  # never into the next line, which is the error itself
+_LABEL = rf"(?:(?<![A-Za-z0-9])SSID|Wi-?Fi{_GAP}名称|热点名称(?:{_GAP}[(（]SSID[)）])?|密码|口令)"
+_SEPARATOR = rf"[\"'”]?{_GAP}[:：=]{_GAP}"  # {'ssid': 'x'} as well
+_LABELLED_QUOTED_RE = re.compile(
+    # In “热点名称：”不能为空 the second mark closes the label: it does not open a value.
+    rf"((?<!“){_LABEL}{_SEPARATOR}|{_LABEL}{_SEPARATOR}(?!”)|(?:pass(?:word|wd|phrase)|psk){_SEPARATOR}){_QUOTED}", re.I
+)
+_LABELLED_RE = re.compile(rf"({_LABEL}{_SEPARATOR})(?!{_PLACEHOLDER})(?![\"'“”\s])[^\r\n,;，；]+", re.I)
+_SSID_WORD_RE = re.compile(rf"(?<![A-Za-z0-9])(SSID[^\S\r\n]+)(?:{_QUOTED}|(?!{_PLACEHOLDER})(?![\"'“”])[^\s,;:=：]+)", re.I)
+
+
+def _public_pre_plain_scrub(text: str) -> str:
+    """Public-only masking that runs before core path/credential redaction (preserves recognised leaves and multi-word labels)."""
+    # Mask URL authorities first (after shared URL credential redaction, matching up to the last '@' in authority).
+    out = re.sub(
+        r"((?:https?|socks[45]h?|socks|ftp|ssh)://)(?:<USER>:<REDACTED>@|[^/\s?#\"'<>\\]+@)?(\[[0-9a-f:.]+\]|[^/\s:\"'<>\[]+)",
+        _mask_url_host,
+        text,
+        flags=re.I,
+    )
+    # Mask URL authorities first. A path with spaces could swallow the scheme or the next drive letter.
     for pat in (_HALF_MASKED_PATH_RE, _WINDOWS_PATH_RE, _UNC_PATH_RE, _UNIX_PATH_RE):
         out = pat.sub(_mask_path, out)
-    out = _diag.sanitize_diagnostic_text(out, secrets=secrets, extra_redact_paths=redact_paths)
+    # After a label the value runs to the end of the line: names and passwords may contain spaces.
+    for pat in (_LABELLED_QUOTED_RE, _LABELLED_RE):
+        out = pat.sub(r"\1<REDACTED>", out)
+    return out
 
+
+def _public_post_plain_scrub(out: str) -> str:
+    """Public-only stricter redaction applied after the shared core pipeline."""
     for var in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"):
         name = os.environ.get(var, "").strip()
-        if len(name) >= 3:
-            out = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", "<NAME>", out, flags=re.I)
-    out = re.sub(r"(https?://)([^/\s:\"'<>]+)", _mask_url_host, out, flags=re.I)
+        if name.lower() in _COMMON_NAMES:
+            continue
+        if len(name) >= 3 or (len(name) == 2 and not name.isascii()):  # two Chinese characters are a full name
+            # Chinese text has no spaces: only a Latin letter or digit next to a Latin name makes it another word.
+            edge = r"[A-Za-z0-9_]" if name.isascii() else r"(?!)"
+            found = rf"{_PLACEHOLDER}|((?<!{edge}){re.escape(name)}(?!{edge}))"
+            out = re.sub(found, lambda m: "<NAME>" if m.group(1) else m.group(0), out, flags=re.I)
     out = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "<EMAIL>", out)
-    out = re.sub(r"\b(SSID)(\s*[:=]?\s*)(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|(?!<)[^\s,;:=]+)", r"\1\2<REDACTED>", out, flags=re.I)
+    out = _SSID_WORD_RE.sub(r"\1<REDACTED>", out)
     out = re.sub(
-        r"((?<![A-Za-z0-9])(?:serial(?:\s?(?:number|no))?|sn)(?![A-Za-z0-9])|序列号)(['\"]?\s*[:=#：]?\s*['\"]?)(?=[A-Za-z0-9._:-]*\d)[A-Za-z0-9._:-]{5,}",
+        r"((?<![A-Za-z0-9])(?:serial(?:\s?(?:number|no))?|s/?n)(?![A-Za-z0-9])|序列号)(['\"]?\s*[:=#：]?\s*['\"]?)(?=[A-Za-z0-9._:-]*\d)[A-Za-z0-9._:-]{5,}",
         r"\1\2<SERIAL>",
         out,
         flags=re.I,
     )
-    # adb prints the serial number as `device 'X' not found`, and our own messages echo `adb -s X ...`.
-    out = re.sub(r"\b(device\s+)(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\")", r"\1'<SERIAL>'", out, flags=re.I)
-    out = re.sub(r"(?<!\S)(-s\s+)(?![<-])\S+", r"\1<SERIAL>", out)
-    out = re.sub(r"(?<![\w:])(?:[0-9a-f]{0,4}:){3,7}[0-9a-f]{0,4}(?![\w:])", "<IP>", out, flags=re.I)
-    out = re.sub(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.]*\d)", _mask_ipv4, out)
+    out = re.sub(r"(?<![A-Za-z0-9_:.])(?=[0-9a-f]*:[0-9a-f]*:)[0-9a-f:]+(?:(?:\.\d{1,3}){3})?(?![A-Za-z0-9_:])", _mask_ipv6, out, flags=re.I)
+    out = re.sub(r"(?<![A-Za-z0-9_.])\d{1,3}(?:\.\d{1,3}){3}(?![A-Za-z0-9_.]*\d)", _mask_ipv4, out)
+    out = re.sub(r"(?i)enx[0-9a-f]{12}", "enx***", out)
     # Serial numbers, phone/SIM numbers, digests and keys: none of them help to locate a bug.
     out = re.sub(r"(?<![A-Za-z0-9])(?:0x)?[0-9a-fA-F]{12,}(?![A-Za-z0-9])", "<ID>", out)
     out = re.sub(r"(?<![A-Za-z0-9])\d{9,}(?![A-Za-z0-9])", "<ID>", out)
     out = re.sub(r"(?<![A-Za-z0-9])(?=(?:[A-Za-z]*\d){5})[A-Za-z0-9]{12,}(?![A-Za-z0-9])", "<ID>", out)
     out = re.sub(r"(?<![A-Za-z0-9+/=_-])(?=[A-Za-z+/=_-]*\d)[A-Za-z0-9+/=_-]{40,}(?![A-Za-z0-9+/=_-])", "<ID>", out)
     return out
+
+
+def sanitize_public_text(
+    text: str,
+    *,
+    secrets: list[str] | None = None,
+    redact_paths: list[str | Path] | None = None,
+) -> str:
+    """Scrub free-form error text for a public issue via the shared redaction pipeline plus public-only rules."""
+    return _diag._redact_text_pipeline(
+        str(text or ""),
+        secrets=secrets,
+        extra_redact_paths=redact_paths,
+        pre_plain_hook=_public_pre_plain_scrub,
+        post_plain_hook=_public_post_plain_scrub,
+        extra_json_prefix_block=lambda s: bool(_LABELLED_RE.search(s)),
+    )
 
 
 def failure_location(exc: BaseException) -> str:

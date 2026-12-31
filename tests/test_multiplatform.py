@@ -25,8 +25,8 @@ def test_plan_verify_skips_unrelated_android_after_openwrt_match(tmp_path: Path)
     plan = tmp_path / "flash_plan.json"
     write_json(plan, {"profile": "3-dual-full", "android_slot": "a", "openwrt_slot": "b"})
     openwrt = {
-        "reachable": True, "plan_identity_verified": True, "model": "f50pro",
-        "slot_suffix": "_b", "luci_http_status": 200,
+        "reachable": True, "plan_identity_verified": True, "model": "f50pro", "active_os": "openwrt",
+        "slot_suffix": "_b", "luci_http_status": 200, "luci_login_detected": True,
     }
     with (
         patch("verify_e2e.audit_default_routes", return_value={"usb_default_route_leak": False}),
@@ -46,7 +46,7 @@ def test_plan_verify_termux_checks_live_usb_state(
     write_json(plan, {"profile": "3-dual-full", "android_slot": "a", "openwrt_slot": "b"})
     android = {
         "reachable": True, "plan_identity_verified": True, "slot_suffix": "_a", "su_id": "0",
-        "ports": ":2333 :1146", "usb_config": "charging,adb", "usb_state": live_usb_state,
+        "boot_completed": "1", "ports": "*:2333 127.0.0.1:1146", "ufi_services_verified": True, "usb_config": "charging,adb", "usb_state": live_usb_state,
     }
     with (
         patch("verify_e2e.audit_default_routes", return_value={
@@ -414,6 +414,7 @@ def test_v124_adb_binding_ssh_pinning_planless_guards_and_network_restore(tmp_pa
         "entries": [{"platform": "linux", "iface": "usb0", "nm_connection": "F50", "nm_state": {"ipv4.method": "auto"}}],
     })
     with (
+        patch("host_network._check_linux_f50_usb_disconnected", return_value={"query_ok": True, "connected_count": 0}),
         patch("host_network._snapshot_linux_iface", return_value={"platform": "linux", "iface": "usb0", "ip_addr_json": [{"addr_info": [{"local": "192.168.77.12"}]}]}),
         patch("host_network.shutil.which", return_value="/usr/bin/nmcli"),
         patch(
@@ -657,6 +658,7 @@ def test_v124_round2_ssh_pin_adb_serial_nextboot_e2e_and_net_restore(
         },
     )
     with (
+        patch("host_network._check_linux_f50_usb_disconnected", return_value={"query_ok": True, "connected_count": 0}),
         patch(
             "host_network._snapshot_linux_iface",
             side_effect=[
@@ -828,7 +830,7 @@ def test_v124_round3_ssh_pin_serial_slot_conflict_verify_and_net_restore(
     with patch.object(
         po,
         "ssh_run",
-        return_value=(0, "board_id=6\ncmdline=androidboot.slot_suffix=_a\nbootargs=androidboot.slot_suffix=_b\nlinux_slot=b\nandroid_slot=a\nusb_mode=ncm\nhost_hash=h\n", ""),
+        return_value=(0, "board_id=6\ncmdline=androidboot.slot_suffix=_a\nbootargs=androidboot.slot_suffix=_b\nlinux_slot=b\nandroid_slot=a\nusb_get={\"net_current\":\"ncm\"}\nhost_hash=h\n", ""),
     ):
         probe_conf = po._probe_remote_identity_and_usb_mode(ssh_conf)
     assert probe_conf["linux_slot"] == "conflict" and probe_conf.get("slot_evidence_conflict") is True
@@ -909,6 +911,7 @@ def test_v124_round3_ssh_pin_serial_slot_conflict_verify_and_net_restore(
         }],
     })
     with (
+        patch.object(hn, "_check_linux_f50_usb_disconnected", return_value={"query_ok": True, "connected_count": 0}),
         patch.object(
             hn,
             "_snapshot_linux_iface",

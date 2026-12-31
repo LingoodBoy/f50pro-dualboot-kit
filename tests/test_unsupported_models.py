@@ -5,6 +5,9 @@ import io
 import json
 import os
 import plistlib
+import queue
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -14,6 +17,8 @@ import pytest
 import brom_backup as bb
 from brom_backup import refuse_unsupported_model_before_spd_dump as real_guard  # bound before conftest stubs it
 from brom_backup import spd_candidate_usb_devices as _real_usb_devices
+from brom_backup import _usb_port_snapshot as _real_snapshot
+from brom_backup import _usb_probe_route as _real_probe_route
 from gui.diagnostics import diagnose_failure, parse_pnp_usb_devices
 
 
@@ -76,7 +81,54 @@ def _world(
         return {"model_name": model} if model else None
 
     monkeypatch.setattr(bb, "probe_zte_webui_host", answer)
+    # Linux asks its real routing table, which knows none of these adapters; see the two route tests below.
+    monkeypatch.setattr(bb, "_usb_probe_route", lambda adapter, _target: bool(adapter.get("source_ip")))
     monkeypatch.delenv(bb.CONFIRMED_MODEL_ENV, raising=False)
+
+
+@pytest.mark.parametrize(
+    ("answer", "proven"),
+    [
+        ('[{"dst":"192.168.0.1","from":"192.168.0.100","dev":"usb0","flags":[],"cache":[]}]', True),
+        ('[{"dst":"192.168.0.1","from":"192.168.0.100","dev":"wlan0","flags":[],"cache":[]}]', False),
+        ("[]", False),
+        ("RTNETLINK answers: Network is unreachable", False),
+        (None, False),
+    ],
+)
+def test_linux_only_trusts_the_interface_the_route_really_uses(
+    monkeypatch: pytest.MonkeyPatch, answer: str | None, proven: bool
+) -> None:
+    asked: list[list[str]] = []
+
+    def run(cmd: list[str], **_k: object) -> object:
+        asked.append(cmd)
+        if answer is None:
+            raise FileNotFoundError("ip")
+        return bb.subprocess.CompletedProcess(cmd, 0, answer, "")
+
+    monkeypatch.setattr(bb.subprocess, "run", run)
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "linux-x86_64")
+    adapter = {"adapter_id": "usb0", "source_ip": "192.168.0.100"}
+    assert _real_probe_route(adapter, "192.168.0.1") is proven
+    assert asked == [["ip", "-j", "-4", "route", "get", "192.168.0.1", "from", "192.168.0.100"]]
+    assert _real_probe_route({**adapter, "source_ip": None}, "192.168.0.1") is False
+    assert _real_probe_route(adapter, "not an address") is False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("ip"), reason="Linux routing table")
+def test_linux_route_is_read_from_the_real_system() -> None:
+    def ip(*args: str) -> list[dict]:
+        out = subprocess.run(["ip", "-j", "-4", *args], capture_output=True, text=True, timeout=10, check=True).stdout
+        return json.loads(out or "[]")
+
+    default = next((r for r in ip("route", "show", "default") if r.get("gateway") and r.get("dev")), None)
+    if default is None:
+        pytest.skip("no default route")
+    source = next(a["local"] for i in ip("addr", "show", "dev", default["dev"]) for a in i.get("addr_info", []) if a.get("local"))
+    adapter = {"adapter_id": default["dev"], "source_ip": source}
+    assert _real_probe_route(adapter, default["gateway"]) is True
+    assert _real_probe_route({**adapter, "adapter_id": "usb0"}, default["gateway"]) is False
 
 
 def test_a_typed_webui_address_cannot_vouch_for_another_device_on_the_cable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -175,6 +227,8 @@ def test_usb_device_list_has_devices_not_interfaces(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(bb, "detect_host_platform", lambda: "win64")
     monkeypatch.setattr(bb, "_present_usb_pnp_ids", lambda: ids)
     assert listed() == [stock]
+    monkeypatch.setattr(bb, "_windows_usb_location", lambda instance: ("hub-port", instance.upper() + ":42"))
+    assert _real_snapshot() == [("hub-port", *stock, ids[0].upper() + ":42")]
     for vid, pid in ((0x19D2, 0x1405), (0x1D6B, 0x0104), (0x1782, 0x4D00)):
         monkeypatch.setattr(bb, "_present_usb_pnp_ids", lambda: [*ids, rf"USB\VID_{vid:04X}&PID_{pid:04X}\x"])  # noqa: B023
         assert listed() == [stock, (vid, pid)]
@@ -193,6 +247,9 @@ def test_usb_device_list_has_devices_not_interfaces(monkeypatch: pytest.MonkeyPa
     (tmp_path / "1-1_1.0").mkdir()  # an interface has no idVendor
     monkeypatch.setattr(bb, "_SYS_USB_DEVICES", tmp_path)
     assert sorted(listed()) == [stock, (0x1D6B, 0x0104)], "root hubs are 1D6B as well"
+    for name in ("1-1", "1-2"):
+        (tmp_path / name / "devnum").write_text("5\n", encoding="ascii")
+    assert sorted(_real_snapshot()) == [("1-1", *stock, "5"), ("1-2", 0x1D6B, 0x0104, "5")]
     monkeypatch.setattr(bb, "_SYS_USB_DEVICES", tmp_path / "missing")
     assert listed() is None
 
@@ -203,7 +260,11 @@ def test_usb_device_list_has_devices_not_interfaces(monkeypatch: pytest.MonkeyPa
     # agy review P1-1: one MU3356 counted once per interface locked every Mac out.
     interfaces = [{"idVendor": 0x19D2, "idProduct": 0x0246, "bInterfaceNumber": n} for n in range(4)]
     composite = {**zte, "IORegistryEntryChildren": [{"IORegistryEntryName": "driver", "IORegistryEntryChildren": interfaces}]}
-    assert bb._ioreg_usb_devices(plistlib.dumps([composite, {**hub, "IORegistryEntryChildren": [composite]}])) == [stock, (0x05E3, 1)]
+    xml = plistlib.dumps([composite, {**hub, "IORegistryEntryChildren": [composite]}])
+    assert bb._ioreg_usb_devices(xml) == [stock, (0x05E3, 1)]
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "macos")
+    monkeypatch.setattr(bb.subprocess, "run", lambda *a, **kw: bb.subprocess.CompletedProcess([], 0, xml))
+    assert _real_snapshot() == [("7", *stock, "")]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows device list")
@@ -518,54 +579,68 @@ def test_gui_keeps_the_write_lock_unless_nothing_was_written(
     _run_gui_hook(monkeypatch, tmp_path, hook)
 
 
-def test_an_unfinished_write_keeps_the_lock_whatever_its_file_time(tmp_path: Path) -> None:
-    """agy review P1-3: FAT32 rounds file times down to 2 s, which made a record written just now look like an old one."""
-    from gui.flasher_app import _earlier_unfinished_attempt, _settle_failed_write_intent
+def test_an_unfinished_write_keeps_the_lock_whatever_the_clock_says(tmp_path: Path) -> None:
+    """agy review P1-3 and P1-4: file times are rounded on FAT32, and a clock set back made a finished write look old."""
+    from gui.flasher_app import _WriteLock
 
     run = tmp_path / "flash-run"
     run.mkdir()
     lock, state, stage = run / "active_write_intent.json", run / "flash_state.json", run / "android_stage_state.json"
-    started = time.time()
 
-    def released(status: str, mutated: bool, age: float) -> bool:
-        lock.write_text("{}", encoding="utf-8")
-        state.write_text(json.dumps({"status": status, "device_mutated": mutated}), encoding="utf-8")
-        os.utime(state, (started - age, started - age))
-        done = _settle_failed_write_intent(lock, state, {"started_epoch": started}, previous=None)
+    def attempt(**written: tuple[str, bool]) -> bool:
+        """One failed attempt that writes the given records; an hour is taken off their times, as a clock set back would."""
+        held = _WriteLock(run, state="flash_state.json", report="flash_failure_report.json", operation="auto_flash")
+        assert json.loads(lock.read_text(encoding="utf-8"))["state"] == "in_progress"
+        for name, (status, mutated) in written.items():
+            path = run / f"{name}.json"
+            path.write_text(json.dumps({"status": status, "device_mutated": mutated}), encoding="utf-8")
+            os.utime(path, (time.time() - 3600,) * 2)
+        done = held.settle_failure(rc=1)
         assert done is not lock.exists()
+        lock.unlink(missing_ok=True)
         return done
 
-    assert not released("FLASH_WRITING", True, 1.9) and not released("FLASH_WRITING", True, 3600)
-    assert not released("FLASH_AND_READBACK_VERIFIED", True, 1.9), "written by this attempt, which failed later"
-    assert released("FLASH_AND_READBACK_VERIFIED", True, 3600)
-    assert released("FLASH_FAILED", False, 0)
+    assert attempt()
+    assert not attempt(flash_state=("FLASH_WRITING", True))
+    assert not attempt(), "still unfinished, whoever left it"
+    assert attempt(flash_state=("FLASH_AND_READBACK_VERIFIED", True)), "nothing is half written: the set-up can go on"
+    assert attempt(), "an earlier attempt finished that write"
+    assert attempt(flash_state=("ROLLBACK_WRITTEN_RESET_UNCONFIRMED", True)), "read back; only the restart is not confirmed"
+    assert attempt(flash_state=("FLASH_FAILED", False))
     for status in ("ANDROID_STAGE_WRITING", "ANDROID_BOOT_FLAG_WRITING"):
-        stage.write_text(json.dumps({"status": status, "device_mutated": True}), encoding="utf-8")
-        assert not released("FLASH_AND_READBACK_VERIFIED", True, 3600)
-    stage.write_text(json.dumps({"status": "ANDROID_STAGE_VERIFIED", "device_mutated": True}), encoding="utf-8")
-    assert released("FLASH_FAILED", False, 0)
+        assert not attempt(android_stage_state=(status, True))
+    assert attempt(android_stage_state=("ANDROID_STAGE_VERIFIED", True))
+    assert attempt(flash_state=("FLASH_FAILED", False))
+    assert not attempt(openwrt_boot_flag_state=("OPENWRT_BOOT_FLAG_WRITING", True))
+    (run / "openwrt_boot_flag_state.json").unlink()
 
     # A repair that never reached the device: the earlier lock and its record go back together (a v1.4.0 record here,
     # which does not prove that nothing was written).
-    def left_behind(path: Path, text: str) -> None:
-        path.write_text(text, encoding="utf-8")
-        os.utime(path, (started - 900, started - 900))
-
     lock_text, old_record = '{"state": "in_progress"}', '{"status": "ROLLBACK_STARTED", "device_mutated": false}'
     for had_record in (True, False):
-        left_behind(lock, lock_text)
-        state.unlink()
-        if had_record:
-            left_behind(state, old_record)
-        previous = _earlier_unfinished_attempt(lock, state)
+        state.unlink(missing_ok=True)
+        for path, text in ((lock, lock_text), *([(state, old_record)] if had_record else [])):
+            path.write_text(text, encoding="utf-8")
+            os.utime(path, (time.time() - 900,) * 2)
+        held = _WriteLock(run, state="flash_state.json", report="flash_failure_report.json", operation="auto_flash")
         state.write_text('{"status": "ROLLBACK_STARTED", "device_mutated": false, "write_recorded_first": true}', encoding="utf-8")
-        assert not _settle_failed_write_intent(lock, state, {"started_epoch": started}, previous=previous)
-        assert lock.read_text(encoding="utf-8") == lock_text and abs(lock.stat().st_mtime - (started - 900)) < 3
+        assert not held.settle_failure(rc=1)
+        assert lock.read_text(encoding="utf-8") == lock_text and abs(lock.stat().st_mtime - (time.time() - 900)) < 60
         assert state.exists() is had_record and (not had_record or state.read_text(encoding="utf-8") == old_record)
     lock.unlink()
-    assert _earlier_unfinished_attempt(lock, state) is None
     state.write_text('{"status": "FLASH_WR', encoding="utf-8")
-    assert not _settle_failed_write_intent(lock, state, {"started_epoch": started}, previous=None)
+    assert not attempt()
+
+
+def test_the_earlier_lock_survives_a_full_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from gui.flasher_app import _WriteLock
+
+    lock = tmp_path / "active_write_intent.json"
+    lock.write_text('{"attempt_id": "earlier"}', encoding="utf-8")
+    monkeypatch.setattr(Path, "write_text", lambda *_a, **_k: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    with pytest.raises(OSError):
+        _WriteLock(tmp_path, state="flash_state.json", report="flash_failure_report.json", operation="auto_flash")
+    assert lock.read_text(encoding="utf-8") == '{"attempt_id": "earlier"}'
 
 
 def test_gui_does_not_flash_over_a_write_the_command_line_left_unfinished(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -759,3 +834,385 @@ def test_cli_still_offers_a_report_for_real_failures(capsys: pytest.CaptureFixtu
         kit._report_cli_failure(exc)
     err = capsys.readouterr().err
     assert "Traceback" in err and "ValueError" in err and "反馈问题" in err
+
+
+@pytest.mark.parametrize("backup", [True, False])
+@pytest.mark.parametrize("switch", ["different_port", "same_mode_replacement", "second_device", "unreadable"])
+def test_no_native_waiter_when_usb_target_changes_during_reboot(monkeypatch, tmp_path, backup, switch):
+    original = ("port-a", 0x19D2, 0x0246, "first")
+    changed = {
+        "different_port": [("port-b", 0x1782, 0x4D00, "")],
+        "same_mode_replacement": [("port-a", 0x19D2, 0x0246, "another")],
+        "second_device": [original, ("port-b", 0x1782, 0x4D00, "")],
+        "unreadable": None,
+    }
+    rebooted = []
+    tools = []
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "win64")
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: changed[switch] if rebooted else [original], raising=False)
+    monkeypatch.setattr(bb, "trigger_online_reboot_once",
+                        lambda **kw: rebooted.append([t.poll() for t in tools]) or {"method": "test"})
+    monkeypatch.setattr(bb, "build_spd_invocation", lambda *a, **kw: (["fake"], {"mode": "direct"}))
+    monkeypatch.setattr(bb.subprocess, "Popen", lambda *a, **kw: tools.append(_ScanningTool()) or tools[-1])
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        if backup:
+            bb.run_brom_backup(tmp_path / "bak", authorize_device_reboot=True, wait_sec=2)
+        else:
+            bb.open_sprd4_session(tmp_path / "fake", tmp_path / "work", wait_sec=2)
+    # Started once, scanning before the only reboot, and stopped as soon as the port was not the expected one.
+    assert rebooted == [[None]]
+    assert [t.poll() for t in tools] == [1]
+
+
+class _ScanningTool:
+    """spd_dump that looks for the port until it is stopped."""
+
+    def __init__(self, first_line="Waiting for boot_diag/cali_diag/dl_diag connection (120s)\n"):
+        self._lines, self.returncode = queue.Queue(), None
+        self.say(first_line)
+        self.stdin = io.StringIO()
+        self.stdout = self
+
+    def say(self, line):
+        self._lines.put(line)
+
+    def __iter__(self):
+        return iter(self._lines.get, None)
+
+    def readline(self):
+        return self._lines.get() or ""
+
+    def close(self):
+        return None
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.returncode = 1
+        self._lines.put(None)
+
+    kill = terminate
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+def _online_session(monkeypatch, tmp_path, tool, snapshot, reboot, **kw):
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "win64")
+    monkeypatch.setattr(bb, "_usb_port_snapshot", snapshot)
+    monkeypatch.setattr(bb, "trigger_online_reboot_once", reboot)
+    commands = []
+    monkeypatch.setattr(bb.subprocess, "Popen", lambda cmd, **_k: commands.append(cmd) or tool)
+    return commands, lambda: bb.open_sprd4_session(tmp_path / "fake", tmp_path / "work", **kw)
+
+
+def test_the_tool_scans_before_the_device_is_rebooted_and_outlasts_the_wait(monkeypatch, tmp_path):
+    """Packed v251 takes 1.5-2.4 s to start, longer than boot_diag stays: started after 4D00 appeared, it came too late."""
+    tool, state = _ScanningTool(), {"now": [_ONLINE]}
+
+    def reboot(**_kw):
+        assert commands and tool.poll() is None and tool._lines.empty()
+        state["now"] = [_DL_DIAG]
+        tool.say("save dir is work\n")
+        return {"method": "mock"}
+
+    commands, connect = _online_session(monkeypatch, tmp_path, tool, lambda: state["now"], reboot, wait_sec=40)
+    session, event = connect()
+    try:
+        assert event == {"method": "mock"} and len(commands) == 1
+        assert int(commands[0][commands[0].index("--wait") + 1]) > 40
+        assert any("Waiting for boot_diag" in line for line in session.tail)
+    finally:
+        session.close(reboot=False)
+
+
+@pytest.mark.parametrize("fault", ["exits", "silent"])
+def test_a_tool_that_never_scans_leaves_the_device_running(monkeypatch, tmp_path, fault):
+    tool = _ScanningTool("ver:251\n")
+    if fault == "exits":
+        tool.terminate()
+    monkeypatch.setattr(bb, "SPD_READY_TIMEOUT_SEC", 0.2)
+    _, connect = _online_session(monkeypatch, tmp_path, tool, lambda: [_ONLINE], lambda **_k: pytest.fail("rebooted"))
+    with pytest.raises((RuntimeError, TimeoutError), match="before the device was rebooted|was not rebooted"):
+        connect()
+    assert tool.poll() == 1
+
+
+def test_a_wrong_webui_password_stops_the_waiting_tool(monkeypatch, tmp_path):
+    def refused(**_kw):
+        raise bb.WebUIAuthError("WebUI login failed")
+
+    tool = _ScanningTool()
+    commands, connect = _online_session(monkeypatch, tmp_path, tool, lambda: [_ONLINE], refused)
+    with pytest.raises(bb.WebUIAuthError):
+        connect()
+    assert len(commands) == 1 and tool.poll() == 1
+
+
+def test_only_the_slow_windows_tool_is_started_before_the_port_is_known(monkeypatch):
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: [_ONLINE])
+    gate = bb._DownloadGate(webui_host="auto")
+    for platform, mode, first in (("win64", "auto", True), ("macos", "auto", False), ("linux-x64", "direct", False),
+                                  ("android-arm64", "termux-usb", False)):
+        monkeypatch.setattr(bb, "detect_host_platform", lambda p=platform: p)
+        assert gate.reboots_from_system(mode) is first
+
+
+def test_a_tool_that_dies_during_the_reboot_ends_the_wait(monkeypatch, tmp_path):
+    tool, state = _ScanningTool(), {"now": [_ONLINE]}
+
+    def reboot(**_kw):
+        state["now"] = []
+        tool.terminate()
+        return {"method": "mock"}
+
+    _, connect = _online_session(monkeypatch, tmp_path, tool, lambda: state["now"], reboot)
+    with pytest.raises(RuntimeError, match="exited early"):
+        connect()
+
+
+@pytest.mark.parametrize("stage", ["initial", "before_spawn"])
+def test_replaced_download_instance_never_gets_kicked(tmp_path, monkeypatch, stage):
+    device = ("port", 0x1782, 0x4D03, "one")
+    changed = ("port", 0x1782, 0x4D03, "two")
+    snapshots = iter([[device], [changed if stage == "initial" else device], [changed]])
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        bb.SpdSession(tmp_path / "fake", tmp_path / "w", popen_factory=_no_spawn)
+
+
+@pytest.mark.parametrize("start", [(0x1782, 0x4D00), (0x19D2, 0x0246)])
+def test_observed_unplug_invalidates_identical_usb_instance(monkeypatch, tmp_path, start):
+    original = ("port", *start, "same-id")
+    snapshots = iter([[original], [], [original], [("port", 0x1782, 0x4D00, "other")]])
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        bb.SpdSession(tmp_path / "fake", tmp_path / "w", popen_factory=_no_spawn)
+
+
+def test_same_port_reboot_to_download_still_works_and_binds_final_instance(monkeypatch):
+    stock = ("port", 0x19D2, 0x0246, "os")
+    boot = ("port", 0x1782, 0x4D03, "boot")
+    dl = ("port", 0x1782, 0x4D00, "download")
+    snapshots = iter([[stock], [stock], [], [boot], [boot], [], [dl], [dl], [("port", *dl[1:3], "new")]])
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
+    monkeypatch.setattr(bb, "trigger_online_reboot_once", lambda **kw: {"method": "mock"})
+    gate = bb._DownloadGate(webui_host="auto")
+    gate.wait("direct", 2)
+    gate.check_download(allow_gap=True)
+    gate.check_download(allow_gap=True)
+    gate.check_download()
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        gate.check_download()
+
+
+_ONLINE = ("port", 0x1D6B, 0x0104, "os")
+_BOOT_DIAG = ("port", 0x1782, 0x4D00, "usb:100")
+_DL_DIAG = ("port", 0x1782, 0x4D00, "usb:200")
+
+
+def _switching_gate(monkeypatch, later):
+    """OpenWrt -> 4D00 boot_diag, as recorded on MU3356. ``later`` is what the handshake loop sees next."""
+    snapshots = iter([[_ONLINE], [_ONLINE], [], [_BOOT_DIAG], [_BOOT_DIAG], *later])
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
+    monkeypatch.setattr(bb, "trigger_online_reboot_once", lambda **kw: {"method": "mock"})
+    gate = bb._DownloadGate(webui_host="auto")
+    gate.wait("direct", 2)
+    assert gate.download == _BOOT_DIAG
+    return gate
+
+
+@pytest.mark.parametrize("gap_seen", [True, False])
+def test_mu3356_switch_between_two_4d00_instances_is_accepted_once(monkeypatch, gap_seen):
+    gate = _switching_gate(monkeypatch, [*([[]] if gap_seen else []), [_DL_DIAG], [_DL_DIAG], [("port", 0x1782, 0x4D00, "usb:300")]])
+    if gap_seen:
+        gate.check_download(allow_gap=True)
+    gate.check_download(allow_gap=True)
+    gate.check_download()
+    assert gate.download == _DL_DIAG
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        gate.check_download(allow_gap=True)
+
+
+@pytest.mark.parametrize("bad", ["other_port", "two_devices", "unreadable", "back_to_system", "lost_after_switch"])
+def test_mu3356_switch_still_rejects_anything_else(monkeypatch, bad):
+    other = ("port-b", 0x1782, 0x4D00, "usb:200")
+    gate = _switching_gate(monkeypatch, {
+        "other_port": [[], [other]],
+        "two_devices": [[], [_DL_DIAG, other]],
+        "unreadable": [[], None],
+        "back_to_system": [[], [_ONLINE]],
+        "lost_after_switch": [[_DL_DIAG], []],
+    }[bad])
+    gate.check_download(allow_gap=True)
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        gate.check_download(allow_gap=True)
+
+
+def test_mu3356_switch_gap_is_bounded(monkeypatch):
+    gate = _switching_gate(monkeypatch, [[], [], []])
+    clock = [100.0]
+    monkeypatch.setattr(bb.time, "monotonic", lambda: clock[0])
+    gate.check_download(allow_gap=True)
+    clock[0] += bb.DOWNLOAD_SWITCH_GAP_SEC - 0.1
+    gate.check_download(allow_gap=True)
+    clock[0] += 0.2
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        gate.check_download(allow_gap=True)
+
+
+def test_download_already_running_at_start_may_not_re_enumerate(monkeypatch):
+    # Nothing was rebooted by this run, so a second instance on the port is not the expected switch.
+    snapshots = iter([[_BOOT_DIAG], [_BOOT_DIAG], [_BOOT_DIAG], [], [_DL_DIAG]])
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
+    gate = bb._DownloadGate(webui_host="auto")
+    gate.wait("direct", 2)
+    gate.check_download(allow_gap=True)
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        gate.check_download(allow_gap=True)
+
+
+def test_windows_replug_same_pnp_id_gets_distinct_arrival_stamp(monkeypatch):
+    import ctypes
+    import uuid
+
+    class Cfg:
+        stamp = 101
+        def CM_Locate_DevNodeW(self, node, instance, flags):
+            return 0
+
+        def CM_Get_DevNode_Registry_PropertyW(self, node, prop, typ, buf, size, flags):
+            buf.value = "USBROOT(0)#USB(5)"
+            return 0
+
+        def CM_Get_DevNode_PropertyW(self, node, key, kind, stamp, size, flags):
+            assert bytes(key)[:16] == uuid.UUID("83da6326-97a6-4088-9453-a1923f573b29").bytes_le
+            assert int.from_bytes(bytes(key)[16:], "little") == 102
+            ctypes.cast(kind, ctypes.POINTER(ctypes.c_ulong))[0] = 0x10
+            ctypes.cast(stamp, ctypes.POINTER(ctypes.c_uint64))[0] = self.stamp
+            return 0
+
+    cfg = Cfg()
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name: cfg, raising=False)
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "win64")
+    monkeypatch.setattr(bb, "_present_usb_pnp_ids", lambda: [r"USB\VID_1782&PID_4D00\TEST"])
+    first = _real_snapshot()
+    cfg.stamp += 1
+    next_device = _real_snapshot()
+    assert first and next_device and first[0][:3] == next_device[0][:3]
+    assert first[0][3] != next_device[0][3]
+    cfg.stamp = 0
+    assert _real_snapshot() is None
+
+
+@pytest.mark.parametrize("transition", ["early", "gap", "failed_trigger", "download_swap", "lost_again"])
+def test_unexpected_download_transition_stops_before_launch(monkeypatch, transition):
+    stock = ("port", 0x19D2, 0x0246, "stock")
+    boot = ("port", 0x1782, 0x4D03, "boot")
+    dl = ("port", 0x1782, 0x4D00, "download")
+    snapshots = iter({
+        "early": [[stock], [boot], [boot]],
+        "gap": [[stock], [], [boot], [boot]],
+        "failed_trigger": [[stock], [stock], [], [boot], [boot]],
+        "download_swap": [[boot], [], [dl], [dl]],
+        "lost_again": [[stock], [stock], [boot], [boot], [], [boot], [boot]],
+    }[transition])
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
+    monkeypatch.setattr(bb, "trigger_online_reboot_once", lambda **kw: {"method": "mock"} if transition == "lost_again" else None)
+    monkeypatch.setattr(bb.time, "sleep", lambda *_: None)
+    gate = bb._DownloadGate(webui_host="auto")
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        gate.wait("direct", 2)
+        if transition == "lost_again":
+            gate.wait("direct", 2)
+
+
+def test_explicit_manual_reboot_still_allows_same_port_download(monkeypatch, capsys):
+    stock = ("port", 0x19D2, 0x0246, "stock")
+    boot = ("port", 0x1782, 0x4D03, "boot")
+    snapshots = iter([[stock], [stock], [], [boot], [boot]])
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: next(snapshots))
+    gate = bb._DownloadGate(allow_manual_restart=True)
+    gate.wait("direct", 2, reboot_timeout=0)
+    assert gate.download == boot and "手动重启" in capsys.readouterr().err
+
+
+def test_backup_refuses_download_mode_change_while_opening_log(monkeypatch, tmp_path):
+    boot = ("port", 0x1782, 0x4D03, "boot")
+    dl = ("port", 0x1782, 0x4D00, "other")
+    devices = [boot]
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: list(devices))
+    monkeypatch.setattr(bb, "_require_backup_space", lambda *_: None)
+    monkeypatch.setattr(bb, "build_spd_invocation", lambda *a, **kw: (["fake"], {"mode": "direct"}))
+    monkeypatch.setattr(bb.subprocess, "Popen", _no_spawn)
+    open_log = bb._open_tool_log
+
+    def switched(*args, **kwargs):
+        devices[:] = [dl]
+        return open_log(*args, **kwargs)
+
+    monkeypatch.setattr(bb, "_open_tool_log", switched)
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        bb.run_brom_backup(tmp_path / "backup", authorize_device_reboot=True, wait_sec=2)
+
+
+@pytest.mark.parametrize("backup", [True, False])
+def test_short_direct_download_window_after_openwrt_reboot(monkeypatch, tmp_path, backup):
+    """Windows can expose 4D00 for only 2110 ms. A tool that needs 2.4 s to start must be running before that."""
+    from types import SimpleNamespace
+
+    os_device = ("port", 0x1D6B, 0x0104, "online")
+    download = ("port", 0x1782, 0x4D00, "download")
+    clock = 0.0
+    arrivals = []
+    launches = []
+
+    def advance(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def snapshot():
+        if not arrivals:
+            return [os_device]
+        return [download] if 0 <= clock - arrivals[0] < 2.110 else []
+
+    def reboot(**kwargs):
+        arrivals.append(clock + 0.101)
+        return {"method": "openwrt_ssh_reboot"}
+
+    def spawn(*args, **kwargs):
+        assert snapshot() == [os_device]
+        launches.append(clock)
+        advance(2.400)
+        return SimpleNamespace(stdout=io.StringIO("Waiting for boot_diag\nsave dir is test\n"), stdin=None, poll=lambda: None,
+                               terminate=lambda: None, kill=lambda: None, wait=lambda timeout=None: 0)
+
+    monkeypatch.setattr(bb, "time", SimpleNamespace(monotonic=lambda: clock, sleep=advance))
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "win64")
+    monkeypatch.setattr(bb, "_usb_port_snapshot", snapshot)
+    monkeypatch.setattr(bb, "trigger_online_reboot_once", reboot)
+    monkeypatch.setattr(bb, "build_spd_invocation", lambda *a, **kw: (["fake"], {"mode": "direct"}))
+    monkeypatch.setattr(bb.subprocess, "Popen", spawn)
+    session, event = bb.open_sprd4_session(None if backup else tmp_path / "fake", tmp_path / "work")
+    try:
+        assert event == {"method": "openwrt_ssh_reboot"}
+        assert len(arrivals) == len(launches) == 1
+        assert snapshot() == [download]
+    finally:
+        session.close(reboot=False)
+
+
+def test_backup_log_must_be_writable_before_requesting_reboot(monkeypatch, tmp_path):
+    online = ("port", 0x1D6B, 0x0104, "os")
+    reboots = []
+    monkeypatch.setattr(bb, "_usb_port_snapshot", lambda: [] if reboots else [online])
+    monkeypatch.setattr(bb, "trigger_online_reboot_once", lambda **kw: reboots.append(True))
+    monkeypatch.setattr(bb, "build_spd_invocation", lambda *a, **kw: (["fake"], {"mode": "direct"}))
+    monkeypatch.setattr(bb.subprocess, "Popen", _no_spawn)
+    log = tmp_path / "existing.log"
+    log.write_bytes(b"previous diagnostics")
+    with pytest.raises(FileExistsError):
+        bb.open_sprd4_session(None, tmp_path, log_path=log)
+    assert not reboots
+    assert log.read_bytes() == b"previous diagnostics"

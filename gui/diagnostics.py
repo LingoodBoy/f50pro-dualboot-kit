@@ -66,7 +66,7 @@ def extract_last_json_object(text: str) -> dict[str, Any] | None:
             break
         try:
             obj, end = decoder.raw_decode(text, idx)
-            if isinstance(obj, dict):
+            if isinstance(obj, dict) and obj.get("worker_error") is not True:
                 last_obj = obj
             pos = end
         except json.JSONDecodeError:
@@ -82,7 +82,7 @@ def check_disk_space(target_path: Path, *, min_gb: float = 15.0) -> dict[str, An
     usage = shutil.disk_usage(probe)
     free_gb = round(usage.free / (1024**3), 2)
     return {
-        "ok": free_gb >= min_gb,
+        "ok": usage.free >= min_gb * (1024**3),
         "path": str(probe),
         "free_gb": free_gb,
         "required_gb": min_gb,
@@ -383,6 +383,14 @@ def verify_win64_driver_installer_integrity(
             with zipfile.ZipFile(spool) as zf:
                 exp_exe = hashlib.sha256(zf.read("qmk_driver_installer/qmk_driver_installer.exe")).hexdigest()
                 exp_txt = hashlib.sha256(zf.read("qmk_driver_installer/unisoc_drivers.txt")).hexdigest()
+                # Companion code must be shipped in the same verified archive.
+                for child in qmk_dir.rglob("*"):
+                    if _is_link_or_reparse(child):
+                        return {"ok": False, "error": "驱动目录含链接，拒绝执行。"}
+                    if child != installer and child.suffix.lower() in {".dll", ".exe", ".sys", ".ocx", ".cpl", ".manifest"}:
+                        member = child.relative_to(pack_dir).as_posix()
+                        if _sha256_path(child) != hashlib.sha256(zf.read(member)).hexdigest():
+                            return {"ok": False, "error": "驱动目录中存在未通过校验的附带文件。"}
         except Exception as exc:
             return {"ok": False, "error": f"读取已认证压缩包成员失败：{exc}"}
 
@@ -1138,6 +1146,11 @@ def _wrong_model_issue(model: str) -> dict[str, str]:
     }
 
 
+def _zte_android_usb_id(pnp_id: str) -> bool:
+    # MU3356 with Android's rndis,adb composition uses a different PID from stock.
+    return bool(re.search(r"VID_19D2&PID_(?:024[0-9A-F]|1373)(?=&|\\|$)", pnp_id, re.I))
+
+
 def parse_pnp_usb_devices(
     devices: list[dict[str, Any]],
     *,
@@ -1156,7 +1169,7 @@ def parse_pnp_usb_devices(
         pnp_u = dev["pnp_upper"]
         if "VID_1782&PID_4D00" in pnp_u or "VID_1782&PID_4D03" in pnp_u:
             brom_devs.append(dev)
-        elif "VID_19D2&PID_0246" in pnp_u or "VID_19D2&PID_024" in pnp_u:
+        elif _zte_android_usb_id(pnp_u):
             stock_devs.append(dev)
         elif "VID_1D6B&PID_0104" in pnp_u:
             openwrt_devs.append(dev)
@@ -1233,6 +1246,8 @@ def parse_pnp_usb_devices(
         }
 
     if stock_devs:
+        nics = [d for d in stock_devs if "&MI_00" in d["pnp_upper"] or "rndis" in d["service"]]
+        disabled = any(d["error_code"] == 22 for d in nics)
         rndis_err = [d for d in stock_devs if d["error_code"] != 0]
         if rndis_err:
             codes = ",".join(str(d["error_code"]) for d in rndis_err)
@@ -1240,7 +1255,10 @@ def parse_pnp_usb_devices(
                 {
                     "code": "STOCK_RNDIS_DRIVER_ERROR",
                     "severity": "error",
-                    "message": f"检测到 F50 Pro 原厂设备 (19D2:0246)，但 Windows RNDIS 网卡驱动异常（错误码 {codes}），请换主板后置口或点击「修复 USB 网卡」。",
+                    "message": (
+                        "Windows 已禁用安卓 RNDIS 网卡（代码 22）。请在设备管理器的「网络适配器」中启用对应网卡。"
+                        if disabled else f"安卓 USB 网卡驱动异常（错误码 {codes}），请检查驱动或数据线。"
+                    ),
                 }
             )
         safe_web = _sanitize_webui_identity(webui_info)
@@ -1262,7 +1280,7 @@ def parse_pnp_usb_devices(
                     "code": "WEBUI_NOT_REACHABLE_YET",
                     "severity": "warn",
                     "message": (
-                        "已检测到 USB 设备 19D2:0246，但暂未连上原厂管理后台"
+                        "已检测到安卓 USB 设备，但暂未连上原厂管理后台"
                         "（若刚通电请等待约 20 秒；若你修改过原厂后台 IP 且未自动识别，可在「② 方案与密码设置」手动填入实际 IP；"
                         "同时检查代理软件/VPN 是否拦截局域网地址）。"
                     ),
@@ -1281,6 +1299,7 @@ def parse_pnp_usb_devices(
             "webui_usb_correlated": webui_usb_correlated,
             "stock_adapter_name": stock_adapter_name,
             "stock_adapter_pnp_id": stock_adapter_pnp_id,
+            "android_rndis": "disabled" if disabled else "error" if rndis_err else "present" if len(nics) == 1 else "unknown",
             "stock_pnp_ids": sorted({d["pnp_upper"] for d in stock_devs if d.get("pnp_upper")}),
             "device_count": len(stock_devs),
             "error_codes": sorted({d["error_code"] for d in stock_devs if d["error_code"] != 0}),
@@ -1521,7 +1540,7 @@ def repair_usb_network_via_worker(
                 "correlated_stock_adapters": 0,
                 "notes": notes,
                 "error": (
-                    f"原厂 19D2:0246 网卡驱动异常、未通过 USB 路由关联确认唯一原厂网卡，或 {used_host} 后台（MU3356）身份未确认，已停止修改网卡配置。"
+                    f"安卓 RNDIS 网卡驱动异常、未通过 USB 路由关联确认唯一原厂网卡，或 {used_host} 后台（MU3356）身份未确认，已停止修改网卡配置。"
                     "请更换主板后置 USB 口/数据线，或在「② 方案与密码设置」确认自定义原厂后台 IP，并确保仅连接一台目标 F50 Pro。"
                 ),
             }
@@ -1563,7 +1582,7 @@ def repair_usb_network_via_worker(
         stock_up = [
             a for a in adapters
             if isinstance(a, dict)
-            and "VID_19D2&PID_024" in str(a.get("PnpDeviceID") or a.get("pnp_id") or "").upper()
+            and _zte_android_usb_id(str(a.get("PnpDeviceID") or a.get("pnp_id") or ""))
             and str(a.get("Status") or a.get("status") or "").lower() == "up"
             and (not target_pnp or str(a.get("PnpDeviceID") or a.get("pnp_id") or "").upper() == target_pnp.upper())
             and (not stock_iface_name or str(a.get("Name") or a.get("name") or "") == stock_iface_name)
@@ -1586,7 +1605,7 @@ def repair_usb_network_via_worker(
                 "isolated_count": iso_targets,
                 "correlated_stock_adapters": len(stock_up),
                 "notes": notes,
-                "message": f"原厂 F50 Pro (MU3356 / 19D2:0246) RNDIS 网卡已隔离并关联在线（{stock_ip}/24 无默认网关/DNS/IPv6），{used_host} 后台与路由审计通过。",
+                "message": f"F50 Pro (MU3356) 安卓 RNDIS 网卡已隔离并关联在线（{stock_ip}/24 无默认网关/DNS/IPv6），{used_host} 后台与路由审计通过。",
             }
         return {
             "ok": False,
@@ -1596,7 +1615,7 @@ def repair_usb_network_via_worker(
             "correlated_stock_adapters": len(stock_up),
             "notes": notes,
             "error": (
-                f"原厂 19D2:0246 网卡防断网隔离、{used_host} 后台（MU3356）或路由审计尚未全部通过。"
+                f"安卓 RNDIS 网卡防断网隔离、{used_host} 后台（MU3356）或路由审计尚未全部通过。"
                 "请更换主板后置 USB 口/数据线，或在「② 方案与密码设置」确认自定义原厂后台 IP，或在设备管理器中更新为「Microsoft -> 基于远程 NDIS 的 Internet 共享设备」。"
             ),
         }
@@ -1667,7 +1686,7 @@ def repair_usb_network_via_worker(
         "ok": False,
         "mode": str(state or "disconnected"),
         "notes": notes,
-        "error": "当前未检测到处于原厂安卓 (19D2:0246) 或 OpenWrt (1D6B:0104) 模式的 F50 Pro USB 网卡，请先检查数据线与主板后置 USB 口。",
+        "error": "当前未检测到处于安卓 (19D2:024x / 1373) 或 OpenWrt (1D6B:0104) 模式的 F50 Pro USB 网卡，请先检查数据线与主板后置 USB 口。",
     }
 
 
@@ -1675,6 +1694,204 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
     """Map raw failure output / flash_failure_report.json to a human-readable Chinese diagnosis and one-click fix."""
     text = log_text or ""
     low = text.lower()
+
+    keep_power = [
+        "保持供电，保持 USB 连接，不要重启、换线或换接口。保存原工作目录和备份。",
+        "在「故障修复与急救中心」只读核查中断记录和启动槽，导出脱敏诊断报告。确认安全启动目标后再操作。",
+    ]
+
+    report = failure_report if isinstance(failure_report, dict) else {}
+    if (report.get("failed_stage") == "repartition" or report.get("resize_in_progress") is True
+            or "repartition_state.json" in low or "保持下载模式和 USB 连接" in text):
+        return {
+            "code": "REPARTITION_INTERRUPTED_LOCK",
+            "title": "分区调整尚未完成",
+            "cause": "分区表或镜像可能只写了一部分。请保留原备份及 build/repartition-run 中的续跑记录。",
+            "steps": [
+                keep_power[0],
+                "只读核查中断记录。使用同一台设备、原工作目录和相同的方案 3 容量，重新预览并确认原计划。",
+                "续跑会核对设备身份、容量、实际分区表和已写内容。核对失败时停止，不要删记录或强制切槽。",
+            ],
+            "fix_action": "open_fault_interrupted_lock",
+            "fix_label": "核查中断记录",
+        }
+    if "repartition prefix guard" in low:
+        return {
+            "code": "REPARTITION_PREFIX_MISMATCH",
+            "title": "分区顺序或保护范围不符合要求",
+            "cause": "无法保证 super 前的分区保持原位，已停止调整。",
+            "steps": ["保留原始分区表，核实机型和本机备份，勿手动修改表项。"],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+    if "repartition storage too small" in low:
+        return {
+            "code": "REPARTITION_INSUFFICIENT_STORAGE",
+            "title": "安卓剩余空间不足 8 GiB",
+            "cause": "实测可分配容量无法同时满足所选 OpenWrt 容量和安卓最低空间要求。",
+            "steps": ["选择较小的 OpenWrt 容量或保持当前大小，重新核对分区预览。"],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    # Tier 1: structured failure_report (including real half-written / uncertain / prewrite states).
+    if isinstance(failure_report, dict) and failure_report:
+        incomplete = failure_report.get("boots_half_written") is True
+        uncertain = "slot_switched" in failure_report and failure_report["slot_switched"] is None
+        if not (incomplete or uncertain) and failure_report.get("safe_abort_reboot") is False:
+            return {
+                "code": "FLASH_SAFE_STOP",
+                "title": "未能确认下次启动安全",
+                "cause": "当前记录不允许自动复位。即使本次没有写入，原有启动槽也可能无法使用。",
+                "steps": keep_power,
+                "fix_action": "export_diag",
+                "fix_label": "导出脱敏诊断报告",
+            }
+        if incomplete or uncertain:
+            return {
+                "code": "FLASH_SAFE_STOP",
+                "title": "下次启动的系统没有写完整" if incomplete else "启动标记写入或读回中断，无法确认下次启动槽",
+                "cause": "上次中断的写入尚未补齐。" if incomplete else "当前无法确认启动标记是否已改变。",
+                "steps": [
+                    "保持当前连接，不要强行重启。请先在故障修复中心只读核查中断锁与写入状态。",
+                    "保留原工作目录和备份，解决报错后用原方案补写完整。如无法确认，请导出脱敏诊断报告求助。",
+                ],
+                "fix_action": "open_fault_interrupted_lock",
+                "fix_label": "核查中断写入",
+            }
+        if str(failure_report.get("status")).endswith("_WRITTEN_RESET_UNCONFIRMED"):
+            return {
+                "code": "WRITTEN_RESET_UNCONFIRMED",
+                "title": "重启指令未确认送达",
+                "cause": "请核对完整的读回结果及启动状态，设备可能仍停在刷机模式。",
+                "steps": keep_power,
+                "fix_action": "refresh_radar",
+                "fix_label": "刷新设备状态",
+            }
+        if failure_report.get("device_mutated") is False:
+            if failure_report.get("reset_sent") is True:
+                return {
+                    "code": "FLASH_PREWRITE_ABORT_REBOOTED",
+                    "title": "写前安全拦截（0 写入，设备已自动重启回原系统）",
+                    "cause": "写前安全校验未通过，未对设备闪存写入任何字节；工具已主动发送 FDL2 reset 让设备重启回原系统，通常无需拔插 USB 线。",
+                    "steps": [
+                        "等待约 15 秒待设备重启回到原系统，点击下方按钮刷新设备状态（无需拔插 USB 线）。",
+                        "展开下方失败详情或导出脱敏诊断报告排查写前拦截原因（如需要可点击「重新备份」后再重试）。",
+                    ],
+                    "fix_action": "refresh_radar",
+                    "fix_label": "刷新设备状态",
+                }
+            return {
+                "code": "FLASH_PREWRITE_STUCK_FDL2",
+                "title": "写前安全拦截，未确认重启",
+                "cause": "本次未写入设备，仍需确认下一启动槽和此前的写入状态。",
+                "steps": keep_power,
+                "fix_action": "export_diag",
+                "fix_label": "导出脱敏诊断报告",
+            }
+        return {
+            "code": "FLASH_SAFE_STOP",
+            "title": "刷写或读回校验中途暂停",
+            "cause": "写入或读回校验没有完成，需核实分区与启动状态。",
+            "steps": keep_power,
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+    if failure_report:
+        return {
+            "code": "FLASH_SAFE_STOP",
+            "title": "刷写或读回校验中途暂停",
+            "cause": "写入或读回校验没有完成，需核实分区与启动状态。",
+            "steps": keep_power,
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    # Tier 2: explicit ADDON_* error codes (combined ADDON_COMPONENTS_BLOCKED before single-sided codes).
+    for code, target in (
+        ("ADDON_COMPONENTS_BLOCKED", "扩展管理器和商店"),
+        ("ADDON_MANAGER_BLOCKED", "扩展管理器"),
+        ("ADDON_STORE_BLOCKED", "扩展商店"),
+    ):
+        if code in text:
+            return {
+                "code": code,
+                "title": target + "未通过摘要核对，扩展导入已停止",
+                "cause": "完整运行环境未确认。包内容匹配、历史备份相同或另选新包都不能解除此次拦截。",
+                "steps": [
+                    "查看 optional-addons.json 的 component_review，分别核对管理器和商店。若有 package_errors 或 floor_review，请一并核对。",
+                    "用 check-addon-components 离线比对已有证据。保留原文件和配置，交维护人员核实签名来源，不替换、不重刷。",
+                ],
+                "fix_action": "export_diag",
+                "fix_label": "导出脱敏诊断报告",
+            }
+
+    if "ADDON_VERSION_CONFLICT" in text:
+        return {
+            "code": "ADDON_VERSION_CONFLICT",
+            "title": "已存扩展与候选版本不同，已停止导入",
+            "cause": "刷机工具不会覆盖已有扩展。请查看 optional-addons.json 的 version_conflicts。",
+            "steps": [
+                "保留现状，只读核对 NFS 导出文件或 IPsec 插件链接归属。请勿启用、停用、升级或回退旧包。",
+                "若报告含 package_errors 或 floor_review，请一并核对包级错误、缺失下限和受影响的依赖。勿重装或重刷。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    if "ADDON_PROBE_FAILED" in text:
+        phases = {
+            "preflight": "最近一次预检失败，该次尚未开始导入。",
+            "before_apply": "本包在调用商店前停止。已确认的包仍须按原报告核对。",
+            "apply_unknown": "未取得可靠的商店回执，本包可能已写入。请勿重传。",
+            "readback": "商店调用后的读回失败，本包可能已写入。请勿重传。",
+        }
+        # A worker can return joined output. A truncated final marker must
+        # never inherit an earlier assurance that no write was attempted.
+        latest = text.rpartition("ADDON_PROBE_FAILED")[2]
+        cause = next(
+            (msg for phase, msg in phases.items() if latest.startswith(f" [{phase}]")),
+            "无法确认最后一次停止的阶段，本包可能已写入。请勿重传。",
+        )
+        return {
+            "code": "ADDON_PROBE_FAILED",
+            "title": "扩展导入已停止，需只读核对",
+            "cause": cause + "报告只保留此前已确认的结果，不能据此判断某个包未安装或已消失。",
+            "steps": [
+                "查看 optional-addons.json 的 failure_phase。只读核对挂载、商店目录、事务、启用回执和版本下限。",
+                "请保留原包、配置与事务，暂停重试或分批导入。不要重刷。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    if "ADDON_PACKAGE_ERROR" in text:
+        return {
+            "code": "ADDON_PACKAGE_ERROR",
+            "title": "扩展包核对未通过，已停止导入",
+            "cause": "请查看 optional-addons.json 的 package_errors，按包名核对本次错误。待核列表不能作为重试清单。",
+            "steps": [
+                "只读核对包清单、内容、启用回执和 version.json 中的版本下限。若有 floor_review，一并核对缺记录的包及受阻依赖。",
+                "保留原包和配置。勿另选批次、补写下限、重装、清事务或重刷。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    if "ADDON_FLOOR_MISSING" in text:
+        return {
+            "code": "ADDON_FLOOR_MISSING",
+            "title": "已存扩展缺少版本下限，导入未确认",
+            "cause": "历史安装或导入中断都可能留下完整的包。请查看日志中的包名和 build/optional-addons.json 的 floor_review。",
+            "steps": [
+                "只读核对包清单、启用回执与 version.json 的 addon_floors。保留原包和配置，勿重装、补写或清事务。",
+                "若有 new_batch_candidates，可单独选择这些新包，重新预览并确认摘要。不要为此重刷分区。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    # Tier 3: free-text guesses from worker log output.
 
     if "device model is unverified" in low:
         return {
@@ -1711,13 +1928,18 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "重新检测 USB 设备",
         }
 
-    if "the last android slot write was interrupted" in low:
+    if (
+        "the last android slot write was interrupted" in low
+        or "the last openwrt slot write was interrupted" in low
+        or "refusing: the android slot" in low
+    ):
+        cut, other = ("OpenWrt", "安卓") if "the last openwrt slot write" in low else ("安卓", "OpenWrt")
         return {
-            "code": "ANDROID_STAGE_INTERRUPTED",
-            "title": "安卓槽没有写完，已拒绝切换到安卓，设备没有被改动",
-            "cause": "上次写入安卓槽时中断，安卓槽可能只写了一部分，现在切换过去会无法开机。",
+            "code": "ANDROID_STAGE_INTERRUPTED" if cut == "安卓" else "OPENWRT_SLOT_INTERRUPTED",
+            "title": f"{cut}槽没有写完，已停止操作，设备没有被改动",
+            "cause": f"上次写入{cut}槽时中断，{cut}槽可能只写了一部分，启动它可能再也开不了机。",
             "steps": [
-                "先继续使用 OpenWrt，不要切换到安卓。",
+                f"{other}还能用的话先继续用{other}，不要切换到{cut}。",
                 "打开「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」做只读核查，按核查结果里的建议处理。",
             ],
             "fix_action": "open_fault_interrupted_lock",
@@ -1745,6 +1967,21 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "导出脱敏诊断报告",
         }
 
+    if re.search(r"refusing symlink(?!.*(?:worker|tool pack|signing|public key|openclash|archive))", low):
+        return {
+            "code": "FOLDER_IS_A_LINK",
+            "title": "工作目录在链接或云同步文件夹里",
+            "cause": (
+                "刷机记录和备份只能放在普通的本地文件夹里。OneDrive 等云同步文件夹（有些电脑的「桌面」和「文档」也在里面）、"
+                "符号链接和目录联接都不能用。云同步还会把含有设备身份信息的备份传到网上。"
+            ),
+            "steps": [
+                "在本地磁盘上新建一个普通文件夹，例如 D:\\F50Pro。",
+                "图形版：把整个程序文件夹移过去再打开，或在「② 方案与密码设置」里改选这个工作目录。命令行版：用 --work-dir 指定它。",
+                "已经做好的备份可以整个文件夹一起移过去，再重新生成干跑预览，不用重新备份。",
+            ],
+        }
+
     if "active_write_intent" in low or "未闭环写入锁" in text or "refusing to clear write locks" in low:
         return {
             "code": "INTERRUPTED_WRITE_LOCK",
@@ -1756,7 +1993,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "steps": [
                 "打开「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」，先点「① 只读核查中断锁与写入状态」。",
                 "核查结果为「可安全解锁」时直接点「② 按核查结果安全解锁」；",
-                "若提示「检测到部分写入」，请先按核查结果里的建议修复，再回来解锁。",
+                "若提示「检测到部分写入」，请按核查结果里写的步骤和先后顺序做。解锁不会修好没写完的系统，补写完整之前它不能启动。",
             ],
             "fix_action": "open_fault_interrupted_lock",
             "fix_label": "打开中断核查与安全解锁",
@@ -1804,10 +2041,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "code": "RESCUE_SAFE_STOP",
             "title": "启动槽位急救读回校验未通过（未发送重启）",
             "cause": "向 misc+2048 写入 32 字节后读回内容与预期不一致，工具已原地停止且没有重启设备，写前 misc 已保存在 rescue-run/pre_rescue_misc.bin。",
-            "steps": [
-                "不要拔线，先检查 USB 线与接口，然后彻底断电 5 秒以上重新插回。",
-                "回到「④ 故障修复与急救中心 → 1」重新只读检测后再修复；仍失败请导出脱敏诊断报告。",
-            ],
+            "steps": keep_power,
             "fix_action": "export_diag",
             "fix_label": "导出脱敏诊断报告",
         }
@@ -1848,7 +2082,17 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "导出脱敏诊断报告",
         }
 
-    if "fell back to openwrt" in low or ("android_trial_with_openwrt_fallback" in low and "fail" in low):
+    if "written_reset_unconfirmed" in low or "brom reset was not confirmed sent" in low:
+        return {
+            "code": "WRITTEN_RESET_UNCONFIRMED",
+            "title": "重启指令未确认送达",
+            "cause": "请核对完整的读回结果及启动状态，设备可能仍停在刷机模式。",
+            "steps": keep_power,
+            "fix_action": "refresh_radar",
+            "fix_label": "刷新设备状态",
+        }
+
+    if "fell back to openwrt" in low:
         return {
             "code": "ANDROID_TRIAL_FELL_BACK_TO_OPENWRT",
             "title": "安卓试启动失败，U-Boot 已自动安全回退到 OpenWrt",
@@ -1893,6 +2137,22 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "去核对并验证原厂密码",
         }
 
+    if usb_port_failed and any(token in low for token in (
+        "no reboot command was sent: stock webui model_name=mu3356", "未提供原厂后台密码", "未确认自动重启",
+    )):
+        return {
+            "code": "BROM_HANDSHAKE_FAILED",
+            "title": "未确认设备重启，未等到下载端口",
+            "cause": "检测到后台或输入设备型号后，仍需单独触发重启才能开始备份。",
+            "steps": [
+                "确认机身标签为 MU3356，电脑上只连接这一台设备。通过网络读到的型号不能代替标签。",
+                "检查这台设备的原厂后台地址和登录密码。Mac 上可连设备的 Wi-Fi 访问后台。",
+                "仅在备份程序提示手动重启时，从设备后台重启一次。保持 USB 连接，不要恢复出厂设置。",
+            ],
+            "fix_action": "focus_webui_password",
+            "fix_label": "检查后台地址和密码",
+        }
+
     if (
         "stock webui unreachable" in low
         or "invalid webui host" in low
@@ -1914,22 +2174,18 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
     if re.search(r"(?:\b0x8b\b.*\bwrong mode\b|\bwrong mode\b.*\b0x8b\b|(?:fdl|bsl|spd_dump)[^\n]*\b0x8b\b|\bwrong mode\b)", low):
         return {
             "code": "FDL2_STUCK_0X8B",
-            "title": "设备停留在 FDL2 状态（0x8b wrong mode），需拔线断电重启",
+            "title": "设备可能停留在 FDL2 状态（0x8b wrong mode）",
             "cause": "上一次刷机/备份中途失败或退出时设备常驻在 FDL2 状态，F50 Pro 持续通电无法从头重新握手 SPRD4/BROM。",
-            "steps": [
-                "彻底拔掉 F50 Pro 的 USB 数据线，完全断电等待 5 秒以上。",
-                "重新直插电脑主板后置 USB 口，等待约 20 秒待顶部雷达识别回设备。",
-                "再重新执行原操作（不会覆盖已校验好的备份）。",
-            ],
-            "fix_action": "refresh_radar",
-            "fix_label": "断电重插后刷新设备状态",
+            "steps": keep_power,
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
         }
 
     usb_bounce_hits = sum(
         low.count(tok) for tok in ("connection failed", "libusb_error_no_device", "libusb_open_device failed")
     )
     brom_context = any(k in low for k in ("spd_dump", "sprd4", "boot_diag", "find port failed", "libusb"))
-    if usb_bounce_hits >= 2 and brom_context and not failure_report:
+    if usb_bounce_hits >= 2 and brom_context:
         return {
             "code": "USB_BOUNCE_BROM_RECOVERY",
             "title": "USB 反复断连（疯狂跳 USB）：BROM 自动抢握与恢复引导",
@@ -1940,9 +2196,9 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "steps": [
                 "保持 USB 线插在电脑主板后置口，不要在重试过程中拔线；工具会自动重新抢握下载口。",
                 "如设备处于开机无限重启循环：到「④ 故障修复与急救中心 → 1. 疯狂跳 USB 连接」先只读检测槽位，"
-                "下一次重启经过 BROM 时会被自动抓住；修复只改写 misc+2048 的 32 字节启动控制块并读回核验，无需原厂备份。",
+                "执行修复前必须核验本机完整备份、分区表与设备身份。仅改写 misc+2048 的 32 字节启动控制块并读回核验。",
                 "仍然抓不到时先点下方「一键安装/修复展锐驱动」确认 1782:4D00 / 1782:4D03 为 WinUSB，"
-                "并更换数据线 / USB 口；必要时彻底断电 5 秒以上后再插回重试。",
+                "保持供电，先核实启动状态。",
             ],
             "fix_action": "install_drivers",
             "fix_label": "一键安装/修复展锐驱动",
@@ -1955,7 +2211,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "cause": "常见原因：① 展锐 WinUSB 驱动未装或被旧串口驱动 (SPRD U2S Diag) 抢占；② 数据线/USB 口不稳定；③ 设备没有触发重启。",
             "steps": [
                 "先点下方「一键安装/修复展锐驱动」确保 1782:4D00 与 1782:4D03 已预装 WinUSB。",
-                "在「② 方案与密码设置」确认原厂后台地址（自动识别或手动 IP）与密码验证通过；换主板后置 USB 口重试。",
+                "保持供电和 USB 连接。在「② 方案与密码设置」核对原厂后台地址与密码验证结果，先确认启动状态。",
                 "如曾装过老版展锐串口驱动，设备重启进下载口时需在设备管理器卸载 SPRD U2S Diag 或用 Zadig 替换为 WinUSB。",
             ],
             "fix_action": "install_drivers",
@@ -1974,7 +2230,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "一键新建独立设备工作目录",
         }
 
-    if "missing adb rsa public key" in low or "adbkey.pub" in low:
+    if "missing adb rsa public key" in low:
         return {
             "code": "MISSING_ADB_KEY",
             "title": "缺少本机 ADB 公钥 (adbkey.pub)",
@@ -1984,45 +2240,21 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "一键生成 ADB 密钥",
         }
 
-    if isinstance(failure_report, dict) and failure_report.get("device_mutated") is False:
-        if failure_report.get("reset_sent") is True:
-            return {
-                "code": "FLASH_PREWRITE_ABORT_REBOOTED",
-                "title": "写前安全拦截（0 写入，设备已自动重启回原系统）",
-                "cause": "写前安全校验未通过，未对设备闪存写入任何字节；工具已主动发送 FDL2 reset 让设备重启回原系统，通常无需拔插 USB 线。",
-                "steps": [
-                    "等待约 15 秒待设备重启回到原系统，点击下方按钮刷新设备状态（无需拔插 USB 线）。",
-                    "展开下方失败详情或导出脱敏诊断报告排查写前拦截原因（如需要可点击「重新备份」后再重试）。",
-                ],
-                "fix_action": "refresh_radar",
-                "fix_label": "刷新设备状态",
-            }
-        return {
-            "code": "FLASH_PREWRITE_STUCK_FDL2",
-            "title": "写前安全拦截（0 写入，原系统完整），但设备仍停留在 FDL2",
-            "cause": "写前安全校验未通过，未写入任何字节，原系统完全无损；但 FDL2 重启指令未能确认送达，F50 Pro 持续通电时会停留在 FDL2 状态。",
-            "steps": [
-                "彻底拔掉 F50 Pro USB 数据线，完全断电等待 5 秒以上后重新插回电脑主板后置口。",
-                "等待约 20 秒待顶部雷达识别回设备后，再根据失败原因处理或重试。",
-            ],
-            "fix_action": "refresh_radar",
-            "fix_label": "断电重插后刷新设备状态",
-        }
-
-    if failure_report or "flash_failure_report.json" in low or "rollback_failure_report.json" in low or ("readback" in low and "mismatch" in low):
+    if "flash_failure_report.json" in low or "rollback_failure_report.json" in low or ("readback" in low and "mismatch" in low):
         return {
             "code": "FLASH_SAFE_STOP",
-            "title": "刷写/读回校验中途安全暂停（未切槽、未盲目重启）",
-            "cause": "写入或读回 SHA-256 核验时出现传输中断；工具已原地止损，你的原厂安卓活动槽位通常完好无损！",
-            "steps": [
-                "切勿慌张反复插拔断电！先检查 USB 线是否松动并更换主板后置口。",
-                "排查完线材后可先重新核对干跑预览再重试，或到「④ 故障修复与急救中心」用「1. 启动槽位急救」或「5. 受控切回原厂安卓」恢复。",
-            ],
+            "title": "刷写或读回校验中途暂停",
+            "cause": "写入或读回校验没有完成，需核实分区与启动状态。",
+            "steps": keep_power,
             "fix_action": "export_diag",
             "fix_label": "导出脱敏诊断报告",
         }
 
-    if any(k in low for k in ("sha-256 mismatch", "sha-256 校验不匹配", "urlerror", "http error", "getaddrinfo failed", "ssl", "connection reset", "winerror 10054", "无法直连官方 github")):
+    # A plan, a backup or an SSH session fails with the same words, so those only count next to a download.
+    downloading = any(k in low for k in ("github", "download", "fetch-assets", "archive", "下载", "镜像"))
+    if any(k in low for k in ("sha-256 校验不匹配", "urlerror", "http error", "getaddrinfo failed", "无法直连官方 github")) or (
+        downloading and any(k in low for k in ("sha-256 mismatch", "ssl", "connection reset", "winerror 10054"))
+    ):
         return {
             "code": "GITHUB_NETWORK_ERROR",
             "title": "GitHub 资源下载失败或网络超时",
@@ -2048,17 +2280,245 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
     }
 
 
-def sanitize_diagnostic_text(
-    raw: str,
-    *,
-    secrets: list[str] | None = None,
-    extra_redact_paths: list[str | Path] | None = None,
-) -> str:
-    """Scrub passwords, tokens, SSIDs, JSON-escaped USB serials, MACs, any IMEI/ICCID/IMSI, and local paths."""
-    out = raw or ""
+def secret_spellings(secrets: list[str] | None) -> list[str]:
+    """Each secret as typed and as shell, JSON and repr output spell it, longest first."""
+    out: set[str] = set()
     for sec in secrets or []:
         if sec and len(sec) >= 2:
-            out = out.replace(sec, "<REDACTED>")
+            out |= {sec, sec.replace("'", "'\"'\"'"), json.dumps(sec)[1:-1], json.dumps(sec, ensure_ascii=False)[1:-1], repr(sec)[1:-1]}
+    return sorted(out, key=len, reverse=True)
+
+
+_PRIVATE_JSON_KEYS = frozenset(
+    "password webui_password wifi_password root_password wifi_ssid sta_ssid ssid passwd pwd psk wifi_key "
+    "密码 口令 passphrase secret token api_key authorization cookie imei meid iccid imsi sn serial pnp_id "
+    "pnpdeviceid instanceid key key1 key2 key3 key4 "
+    "private_key private_hex privkey priv_key signing_key ssh_key "
+    "privatekey privatehex signingkey sshkey".split()
+)
+
+_CLI_SECRET_FLAGS = frozenset({"--webui-password", "--wifi-password", "--root-password", "--wifi-ssid"})
+_CLI_SERIAL_FLAGS = frozenset({"-s", "--adb-serial"})
+
+
+def _private_json_key(label: str) -> bool:
+    key = label.strip().casefold().replace("-", "_")
+    if re.fullmatch(r"(?:wireless\.[^\s.=]+\.|option[ \t]+)(?:key[1-4]?|ssid)", key):
+        return True
+    return key in _PRIVATE_JSON_KEYS or key.endswith((
+        "password", "passwd", "pwd", "passphrase", "psk", "token", "secret", "密码", "口令",
+        "wifikey", "apikey", "private_key", "privatekey", "private_hex", "privatehex",
+        "privkey", "priv_key", "signing_key", "signingkey", "ssh_key", "sshkey",
+    ))
+
+
+# PEM armor redaction runs on whole text BEFORE any line splitting or JSON parsing.
+_PEM_BEGIN_SRC = r"-----BEGIN[ \t]+(?:[A-Z0-9-]+[ \t]+)*PRIVATE[ \t]+KEY(?:[ \t]+BLOCK)?-----"
+_PEM_END_SRC = r"-----END[ \t]+(?:[A-Z0-9-]+[ \t]+)*PRIVATE[ \t]+KEY(?:[ \t]+BLOCK)?-----"
+_PEM_HEADER_LINE_SRC = r"(?:Proc-Type|DEK-Info|Comment|Version|Hash|Charset)[ \t]*:[^\r\n\"'\\]*"
+_PEM_B64_CHUNK_SRC = r"(?:(?=[A-Za-z0-9+/=]*[A-Z0-9+/=])[A-Za-z0-9+/]+={0,2}|[a-z]{12,})"
+_PEM_PARTIAL_END_SRC = r"-----END(?:[ \t]+(?:[A-Z0-9-]+[ \t]*)*)?-*"
+_PEM_LINE_CONTENT_SRC = rf"(?:{_PEM_HEADER_LINE_SRC}|{_PEM_PARTIAL_END_SRC}|{_PEM_B64_CHUNK_SRC})"
+_PEM_ESC_NL_SRC = r"(?:\\+r)?\\+n"
+_PEM_OPT_LOG_PREFIX_SRC = r"(?:[ \t]*(?:\[[^\]\r\n]{1,40}\][ \t]*)+)?"
+
+_PEM_COMPLETE_RE = re.compile(
+    rf"{_PEM_BEGIN_SRC}(?:(?!{_PEM_BEGIN_SRC})[^\"])*?{_PEM_END_SRC}",
+    re.IGNORECASE | re.DOTALL,
+)
+_PEM_TRUNCATED_ESCAPED_RE = re.compile(
+    rf"{_PEM_BEGIN_SRC}(?:[ \t]+{_PEM_B64_CHUNK_SRC})?"
+    rf"(?:(?:{_PEM_ESC_NL_SRC}[ \t]*)+{_PEM_LINE_CONTENT_SRC}[ \t]*(?={_PEM_ESC_NL_SRC}|\\+\"|\"|'|\r|\n|$))+",
+    re.IGNORECASE,
+)
+_PEM_TRUNCATED_MULTILINE_RE = re.compile(
+    rf"{_PEM_BEGIN_SRC}(?:[ \t]+{_PEM_B64_CHUNK_SRC})?"
+    rf"(?:(?:\r?\n[ \t]*){{1,3}}{_PEM_OPT_LOG_PREFIX_SRC}[ \t]*{_PEM_LINE_CONTENT_SRC}[ \t]*(?=\r?\n|$))*",
+    re.IGNORECASE,
+)
+
+
+def _redact_pem_keys(text: str) -> str:
+    """Replace multi-line, \\n-escaped, and truncated PEM armored keys with <PRIVATE_KEY_REDACTED>."""
+    if not text:
+        return text
+    upper = text.upper()
+    if "-----BEGIN" not in upper or "PRIVATE" not in upper or "KEY" not in upper:
+        return text
+    out = _PEM_COMPLETE_RE.sub("<PRIVATE_KEY_REDACTED>", text)
+    if "-----BEGIN" in out.upper():
+        out = _PEM_TRUNCATED_ESCAPED_RE.sub("<PRIVATE_KEY_REDACTED>", out)
+        out = _PEM_TRUNCATED_MULTILINE_RE.sub("<PRIVATE_KEY_REDACTED>", out)
+    return out
+
+
+_ADB_LINE_PREFIX_SRC = (
+    r"[ \t]*"
+    r"(?:"
+    r"\[[^\]\r\n]{1,64}\][ \t]*"
+    r"|\d{4}[-/]\d{2}[-/]\d{2}(?:[T ][ \t]*\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?(?:[ \t]*[-|:][ \t]+|[ \t]+)"
+    r"|\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:[ \t]*[-|:][ \t]+|[ \t]+)"
+    r"|(?i:TRACE|DEBUG|INFO|OK|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL|ADB|WORKER)(?:[ \t]*[-|:][ \t]+|[ \t]+)"
+    r"){0,6}"
+)
+_ADB_LIST_LINE_RE = re.compile(
+    rf"(?m)^({_ADB_LINE_PREFIX_SRC})"
+    r"(?!(?:no device|device offline|device unauthorized)[ \t]*\r?$)[A-Za-z0-9._:-]+"
+    r"(?=[ \t]+(?:no permissions\b|(?:device|offline|unauthorized|authorizing|recovery|bootloader|sideload|rescue)"
+    r"(?:[ \t]+(?:usb|product|model|device|transport_id):|[ \t]*\r?$)))"
+)
+_ANDROIDBOOT_SERIAL_RE = re.compile(
+    r"\b((?:androidboot|ro\.boot|ro)\.serialno[^\S\r\n]*[:=][^\S\r\n]*)"
+    r"(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\"|(?!<)[^\s,;\"'&)\]}]+)",
+    re.IGNORECASE,
+)
+_SERIAL_ASSIGN_RE = re.compile(
+    r"(?<![A-Za-z0-9.])((?:adb[_-]?)?serial(?:[_-]?(?:no|number))?[^\S\r\n]*=[^\S\r\n]*)"
+    r"(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\"|(?!<)(?!none\b|null\b|true\b|false\b)[^\s,;\"'&)\]}]+)",
+    re.IGNORECASE,
+)
+_ADB_QUOTED_DEVICE_RE = re.compile(
+    r"\b(device[^\S\r\n]+)(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\")",
+    re.IGNORECASE,
+)
+_ADB_UNQUOTED_DEVICE_RE = re.compile(
+    r"\b((?:adb\s*:\s*)?device[^\S\r\n]+)(?!<)"
+    r"(?!not[ \t]+found\b|offline\b|unauthorized\b|disconnected\b|is\b|was\b|model\b)"
+    r"[A-Za-z0-9._:-]+(?=[^\S\r\n]+(?:not[ \t]+found|offline|unauthorized)\b)",
+    re.IGNORECASE,
+)
+_ADB_S_FLAG_RE = re.compile(r"(?<!\S)(-s[^\S\r\n]+)(?![<-])\S+")
+_ADB_S_LIST_RE = re.compile(r"(['\"]-s['\"],\s*)(['\"])(?!<)[^'\"\r\n]+\2")
+_ADB_SERIAL_FLAG_RE = re.compile(
+    r"(--adb-serial[^\S\r\n]+)(?:'(?!<)[^'\r\n]+'|\"(?!<)[^\"\r\n]+\"|(?!<)\S+)",
+    re.IGNORECASE,
+)
+# Match up to the last '@' inside the same URL authority (never crossing /, whitespace, ?, #, quotes, <, >, or \).
+_URL_CREDS_RE = re.compile(
+    r"((?:https?|socks[45]h?|socks|ftp|ssh)://)(?!<USER>:<REDACTED>@)[^/\s?#\"'<>\\]+@",
+    re.IGNORECASE,
+)
+
+
+def _scrub_adb_serials(text: str) -> str:
+    """Scrub ADB device list rows (bracketed or unbracketed prefixes), kernel/cmdline serials, and adb errors."""
+    text = _ADB_LIST_LINE_RE.sub(r"\1<SERIAL>", text)
+    text = _ANDROIDBOOT_SERIAL_RE.sub(r"\1<SERIAL>", text)
+    text = _SERIAL_ASSIGN_RE.sub(r"\1<SERIAL>", text)
+    text = _ADB_QUOTED_DEVICE_RE.sub(r"\1'<SERIAL>'", text)
+    text = _ADB_UNQUOTED_DEVICE_RE.sub(r"\1<SERIAL>", text)
+    text = _ADB_S_FLAG_RE.sub(r"\1<SERIAL>", text)
+    text = _ADB_S_LIST_RE.sub(r"\1\2<SERIAL>\2", text)
+    return _ADB_SERIAL_FLAG_RE.sub(r"\1<SERIAL>", text)
+
+
+# Unquoted passwords may contain spaces and punctuation. In a JSON report
+# the end of the string, not the end of the line, bounds a free-form error.
+_CREDENTIAL_RE = re.compile(
+    # The quote closes a field label in this validation message. Any trailing value must still be masked.
+    r"(?!(?<=“)(?:密码|口令|SSID)[:：]”也?不能为空[。！!]?(?=[\r\n]|$))"
+    r"((?<![A-Za-z0-9])(?:(?:wifi|webui|root|admin)[_-]?)?"
+    r"(?:password|passwd|pwd|passphrase|psk|wifi[_-]?key|ssid|secret|token|api[_-]?key|"
+    r"private[_-]?key|private[_-]?hex|priv[_-]?key|privkey|signing[_-]?key|ssh[_-]?key|密码|口令)[\"'”]?"
+    r"[^\S\r\n]*[:：=][^\S\r\n]*|--(?:webui|wifi|root)-password[^\S\r\n]+"
+    # Free-form Chinese feedback, excluding questions like "密码是否正确".
+    r"|(?:密码|口令)(?:[^\S\r\n]*(?:是(?!否)|为)[^\S\r\n]*|[^\S\r\n]+)(?=\S)"
+    # OpenWrt's UCI output and /etc/config/wireless use "key" for the Wi-Fi password.
+    r"|\bwireless\.[^\s.=]+\.(?:key[1-4]?|ssid)[^\S\r\n]*=[^\S\r\n]*"
+    r"|\boption[^\S\r\n]+(?:key[1-4]?|ssid)[^\S\r\n]+)"
+    # Logs may contain smart quotes, escaped delimiters or a truncated
+    # closing quote. Do not guess where such a credential ends.
+    r"[^\r\n]+",
+    flags=re.I,
+)
+
+
+def _scrub_credential_line(text: str) -> str:
+    # JSON values were scrubbed individually. A worker message can mix an
+    # already-clean JSON report with other lines that still need masking.
+    if '"' in text:
+        if text.lstrip().startswith(("{", "[")):
+            try:
+                json.loads(text)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                return text
+        if "\n" in text or "\r" in text:
+            return re.sub(r"[^\r\n]+", lambda m: _scrub_credential_line(m[0]), text)
+    if "\\u" in text:
+        # A literal escape may survive even after decoding the enclosing JSON.
+        # Probe a copy so escaped controls are never inserted into a real log.
+        def mask_escaped(match: re.Match[str]) -> str:
+            probe = re.sub(r"\\+u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), match[0])
+            return "<REDACTED>" if _CREDENTIAL_RE.search(probe) else match[0]
+
+        text = re.sub(r"[^\r\n]+", mask_escaped, text)
+    return _CREDENTIAL_RE.sub(r"\1<REDACTED>", text)
+
+
+def _redact_json_fields(text: str, depth: int = 0) -> str:
+    """Fallback masker for malformed/truncated JSON fragments and escaped fields inside error strings."""
+    if '"' not in text:
+        return text
+    if depth >= 4:
+        return "<REDACTED>"
+    decoder = json.JSONDecoder()
+    parts = []
+    pos = 0
+    for match in re.finditer(r'("(?:\\.|[^"\\\r\n])*")(\s*:\s*)?', text):
+        if match.start() < pos:
+            continue
+        try:
+            label = json.loads(match[1])
+        except ValueError:
+            continue
+        if not match[2]:
+            # Escapes can hide the label itself, including in JSON carried
+            # inside a worker error. Re-encode only strings that changed.
+            clean = _redact_pem_keys(label)
+            if '"' in clean:
+                clean = _redact_json_fields(clean, depth + 1)
+            clean = _scrub_adb_serials(_scrub_credential_line(clean))
+            if clean != label:
+                parts.extend((text[pos:match.start()], json.dumps(clean, ensure_ascii=False)))
+                pos = match.end()
+            continue
+        if not _private_json_key(label):
+            continue
+        try:
+            val, end = decoder.raw_decode(text, match.end())
+            if end < len(text) and text[end] not in " \t\r\n,}]":
+                raise ValueError("truncated JSON value")
+        except (ValueError, RecursionError):
+            # A truncated log line cannot establish where the value ended.
+            end = text.find("\n", match.end())
+            if end < 0:
+                end = len(text)
+            replacement = '"<REDACTED>"'
+        else:
+            replacement = '"<PRIVATE_KEY_REDACTED>"' if val == "<PRIVATE_KEY_REDACTED>" else '"<REDACTED>"'
+        parts.extend((text[pos:match.end()], replacement))
+        pos = end
+    return "".join(parts) + text[pos:]
+
+
+def _scrub_plain_core(
+    text: str,
+    *,
+    secret_forms: list[str],
+    extra_redact_paths: list[str | Path] | None = None,
+    pre_plain_hook: Callable[[str], str] | None = None,
+    post_plain_hook: Callable[[str], str] | None = None,
+) -> str:
+    """Core plain-text redaction stage shared by both diagnostic and public report sanitizers."""
+    out = _redact_pem_keys(text)
+    out = _redact_json_fields(out)
+    for sec in secret_forms:
+        out = out.replace(sec, "<REDACTED>")
+    out = _URL_CREDS_RE.sub(r"\1<USER>:<REDACTED>@", out)
+    if pre_plain_hook is not None:
+        out = pre_plain_hook(out)
     for p in extra_redact_paths or []:
         ps = str(p or "").strip()
         if ps and len(ps) >= 3:
@@ -2066,54 +2526,230 @@ def sanitize_diagnostic_text(
             out = out.replace(ps.replace("\\", "\\\\"), "<LOCAL_PATH_REDACTED>")
             out = out.replace(ps.replace("\\", "/"), "<LOCAL_PATH_REDACTED>")
 
+    out = _scrub_credential_line(out)
     # CLI flags & key=value / JSON credential and SSID forms
     out = re.sub(
-        r"(--(?:webui-password|wifi-password|root-password|wifi-ssid)\s+)(?:\"[^\"]*\"|'[^']*'|\S+)",
+        r"(--(?:webui-password|wifi-password|root-password|wifi-ssid)[^\S\r\n]+)(?:\"[^\"]*\"|'[^']*'|[^\s\"]+)",
         r"\1<REDACTED>",
         out,
         flags=re.I,
     )
     out = re.sub(
-        r'("(?:password|webui_password|wifi_password|root_password|wifi_ssid|ssid|passphrase|secret|token|api_key|authorization|cookie|imei|iccid|imsi|sn|serial|pnp_id|pnpdeviceid|instanceid)"\s*:\s*)"(?:\\.|[^"\\])*"',
-        r'\1"<REDACTED>"',
-        out,
-        flags=re.I,
-    )
-    out = re.sub(
-        r"\b((?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|sta_ssid|ssid|imei|meid|iccid|imsi)\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;&'\"]+)",
+        # Not \b: in wifi_password there is none in front of "password".
+        # An already masked JSON string may continue with an escaped newline.
+        r"(?<![A-Za-z0-9])((?:password|passwd|pwd|passphrase|psk|wifi_key|secret|token|api_key|"
+        r"private_key|private_hex|privkey|priv_key|signing_key|ssh_key|sta_ssid|ssid|imei|meid|iccid|imsi)'?"
+        r"[^\S\r\n]*[:：=][^\S\r\n]*(?![”\s]))"
+        r"(?!<REDACTED>\\[rn])(?:\"[^\"]*\"|'[^']*'|[^\s,;&'\"]+)",
         r"\1<REDACTED>",
         out,
         flags=re.I,
     )
     out = re.sub(r"\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)\S+", r"\1<REDACTED>", out, flags=re.I)
     out = re.sub(r"\b(Cookie\s*:\s*)[^\r\n]+", r"\1<REDACTED>", out, flags=re.I)
-    out = re.sub(r"(https?://)([^:@/\s]+):([^@/\s]+)@", r"\1<USER>:<REDACTED>@", out, flags=re.I)
+    out = _URL_CREDS_RE.sub(r"\1<USER>:<REDACTED>@", out)
+    out = re.sub(r"\b(?:ssr?|trojan|vmess|vless|hysteria2?|tuic)://[^\s\"'<>]+", "<REDACTED>", out, flags=re.I)
 
+    out = _scrub_adb_serials(out)
     # USB instance IDs (raw `\` AND JSON-escaped `\\` AND `/`)
     out = re.sub(
-        r"(USB(?:\\{1,2}|/)VID_[0-9A-F]{4}&PID_[0-9A-F]{4}(?:&MI_[0-9A-F]{2})?(?:\\{1,2}|/))[^\s\"',}\]]+",
+        r"(USB(?:\\{1,2}|/)VID_[0-9A-F]{4}&PID_[0-9A-F]{4}(?:&(?:MI|REV)_[0-9A-F]{2,4})*(?:\\{1,2}|/))[^\s\"',}\]]+",
         r"\1<USB_SERIAL_REDACTED>",
         out,
         flags=re.I,
     )
+    out = re.sub(r"(?i)enx[0-9a-f]{12}", "enx***", out)
     # MAC addresses
-    out = re.sub(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b", "<MAC_REDACTED>", out)
+    out = re.sub(r"(?<![A-Za-z0-9_])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![A-Za-z0-9_])", "<MAC_REDACTED>", out)
+
+    def _private_path(match: re.Match[str]) -> str:
+        leaf = re.split(r"[\\/]+", match.group(0))[-1]
+        partition = re.match(r"(?:[a-z][a-z0-9_]{1,30}_[ab]|misc|super|splloader|fulldumpdb)(?=\s|$)", leaf)
+        return "<LOCAL_PATH_REDACTED>" + ("/" + partition.group() if partition else "")
+
+    # A quote within a name (O'Neil) is part of the path, including in an OSError's repr.
+    out = re.sub(
+        r"""(?:\\\\[^\\/"'\r\n]+\\|[a-zA-Z]:[\\/]+Users[\\/]+|/(?:home|Users)/)(?:[^"'\r\n,;<>|:]|'(?=[\w.\\/-]))+""",
+        _private_path,
+        out,
+        flags=re.I,
+    )
     # User paths & arbitrary non-Windows private drive paths (both `\` and `\\` and `/`)
     out = re.sub(r"([A-Za-z]:(?:\\{1,2}|/)+Users(?:\\{1,2}|/)+)[^/\\\s\"']+", r"\1<USER>", out, flags=re.I)
     out = re.sub(r"(/(?:Users|home)/)[^/\s\"']+", r"\1<USER>", out)
     out = re.sub(
-        r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\{1,2}|/)(?!Windows(?:\b|\\|/))[^\s\"'<>|,;}\]]+",
+        r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\{1,2}|/)(?!Windows(?:\b|\\|/))(?:[^\s\"'<>|,;}\]]|'(?=[\w.\\/-]))+",
         "<LOCAL_PATH_REDACTED>",
         out,
         flags=re.I,
     )
     # Any 15-digit numeric IMEI (not restricted to 86-prefix) & 19-20 digit ICCID / 15-digit IMSI
-    out = re.sub(r"(?<![0-9a-fA-F])(?:89\d{17,18}|460\d{12})(?![0-9a-fA-F])", "<SIM_ID_REDACTED>", out)
-    out = re.sub(r"(?<![0-9a-fA-F.])\d{15}(?![0-9a-fA-F.])", "<IMEI_OR_ID_REDACTED>", out)
+    out = re.sub(r"(?<![0-9a-fA-F])(?:89\d{17,18}[Ff]?|460\d{12})(?![0-9a-fA-F])", "<SIM_ID_REDACTED>", out)
+    out = re.sub(r"(?<![\d-])\d{2}[- ]\d{6}[- ]\d{6}[- ]\d(?![\d-])", "<IMEI_OR_ID_REDACTED>", out)
+    out = re.sub(r"(?<![0-9a-fA-F.])\d{15}(?![0-9a-fA-F]|\.\d)", "<IMEI_OR_ID_REDACTED>", out)
     # Cloud / GitHub tokens
     out = re.sub(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{10,}\b", "<TOKEN_REDACTED>", out)
     out = re.sub(r"\b(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{20,})\b", "<TOKEN_REDACTED>", out)
+    if post_plain_hook is not None:
+        out = post_plain_hook(out)
     return out
+
+
+def _redact_text_pipeline(
+    raw: str,
+    *,
+    secrets: list[str] | None = None,
+    extra_redact_paths: list[str | Path] | None = None,
+    pre_plain_hook: Callable[[str], str] | None = None,
+    post_plain_hook: Callable[[str], str] | None = None,
+    extra_json_prefix_block: Callable[[str], bool] | None = None,
+) -> str:
+    """Single shared redaction pipeline for both local diagnostic logs and public issue reports.
+
+    Fixed stage order:
+      1. PEM armored keys BEFORE any line splitting or JSON parsing.
+      2. Recursive JSON key / numeric IMEI / nested JSON / log-prefixed JSON line cleaning.
+      3. Plain-text credential, URL password, serial/ADB, path, SIM/IMEI, and token scrubbing.
+    """
+    secret_forms = secret_spellings(secrets)
+    decoder = json.JSONDecoder()
+
+    def scrub_plain(value: str) -> str:
+        return _scrub_plain_core(
+            value,
+            secret_forms=secret_forms,
+            extra_redact_paths=extra_redact_paths,
+            pre_plain_hook=pre_plain_hook,
+            post_plain_hook=post_plain_hook,
+        )
+
+    def prefix_blocks_json(prefix: str) -> bool:
+        if not prefix:
+            return False
+        probe = prefix + " X"
+        if _CREDENTIAL_RE.search(probe):
+            return True
+        return bool(extra_json_prefix_block is not None and extra_json_prefix_block(probe))
+
+    def clean_json_obj(value: Any, depth: int) -> Any:
+        if depth >= 16:
+            return "<REDACTED>"
+        if isinstance(value, dict):
+            out_dict: dict[str, Any] = {}
+            for k, v in value.items():
+                sk = scrub_plain(str(k))
+                if _private_json_key(str(k)):
+                    out_dict[sk] = "<PRIVATE_KEY_REDACTED>" if v == "<PRIVATE_KEY_REDACTED>" else "<REDACTED>"
+                else:
+                    out_dict[sk] = clean_json_obj(v, depth + 1)
+            return out_dict
+        if isinstance(value, list):
+            out_list: list[Any] = []
+            mask_next: str | None = None
+            for item in value:
+                if mask_next is not None and isinstance(item, str):
+                    out_list.append(mask_next)
+                    mask_next = None
+                    continue
+                mask_next = None
+                out_list.append(clean_json_obj(item, depth + 1))
+                if isinstance(item, str):
+                    low_flag = item.strip().casefold()
+                    if low_flag in _CLI_SERIAL_FLAGS:
+                        mask_next = "<SERIAL>"
+                    elif low_flag in _CLI_SECRET_FLAGS:
+                        mask_next = "<REDACTED>"
+            return out_list
+        if type(value) in (int, float):
+            raw_num = str(value)
+            masked = scrub_plain(raw_num)
+            return value if masked == raw_num else masked
+        if isinstance(value, str):
+            return clean_text(value, depth + 1)
+        return value
+
+    def clean_single_line(line: str, depth: int) -> str:
+        if "{" not in line and "[" not in line:
+            return scrub_plain(line)
+        parts: list[str] = []
+        pos = 0
+        search_pos = 0
+        n = len(line)
+        found_json = False
+        while search_pos < n:
+            next_brace = line.find("{", search_pos)
+            next_bracket = line.find("[", search_pos)
+            if next_brace < 0 and next_bracket < 0:
+                break
+            if next_brace < 0:
+                idx = next_bracket
+            elif next_bracket < 0:
+                idx = next_brace
+            else:
+                idx = min(next_brace, next_bracket)
+            if idx > 0 and not line[idx - 1].isspace():
+                search_pos = idx + 1
+                continue
+            prefix = line[pos:idx]
+            if prefix_blocks_json(prefix):
+                search_pos = idx + 1
+                continue
+            try:
+                obj, end = decoder.raw_decode(line, idx)
+            except (ValueError, RecursionError):
+                search_pos = idx + 1
+                continue
+            if not isinstance(obj, (dict, list)) or (end < n and not line[end].isspace() and line[end] not in ",;."):
+                search_pos = idx + 1
+                continue
+            found_json = True
+            if prefix:
+                parts.append(scrub_plain(prefix))
+            parts.append(json.dumps(clean_json_obj(obj, depth + 1), ensure_ascii=False))
+            pos = end
+            search_pos = end
+        if not found_json:
+            return scrub_plain(line)
+        if pos < n:
+            parts.append(scrub_plain(line[pos:]))
+        return "".join(parts)
+
+    def clean_text(text: str, depth: int = 0) -> str:
+        if depth >= 16:
+            return "<REDACTED>"
+        # Stage 1: PEM keys before any line split or JSON parse.
+        text = _redact_pem_keys(text)
+        # Stage 2a: whole-string valid JSON (including multi-line pretty JSON).
+        if text.lstrip().startswith(("{", "[")):
+            try:
+                parsed = json.loads(text)
+            except RecursionError:
+                return "<REDACTED>"
+            except ValueError:
+                pass
+            else:
+                return json.dumps(clean_json_obj(parsed, depth + 1), ensure_ascii=False)
+        # Stage 2b: split remaining lines (preserving exact line endings) and clean each line.
+        if "\n" in text or "\r" in text:
+            chunks = re.split(r"(\r?\n|\r)", text)
+            return "".join(
+                chunk if idx % 2 == 1 else clean_text(chunk, depth + 1)
+                for idx, chunk in enumerate(chunks)
+            )
+        # Stage 2c + Stage 3: single line (with optional embedded/log-prefixed JSON).
+        return clean_single_line(text, depth)
+
+    return clean_text(str(raw or ""), 0)
+
+
+def sanitize_diagnostic_text(
+    raw: str,
+    *,
+    secrets: list[str] | None = None,
+    extra_redact_paths: list[str | Path] | None = None,
+) -> str:
+    """Scrub PEM keys, passwords, tokens, SSIDs, JSON secrets/IMEIs, serials, MACs, and local paths."""
+    return _redact_text_pipeline(raw or "", secrets=secrets, extra_redact_paths=extra_redact_paths)
 
 
 _TYPED_EVENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -2216,9 +2852,18 @@ def build_sanitized_diagnostic_report(
         "last_failure": failure,
         "typed_events": events,
     }
-    raw = (
+    # A secret can itself be "true", "null" or part of a field name. Keep JSON syntax out of text redaction.
+    def scrub(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: "<REDACTED>" if _private_json_key(k) else scrub(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [scrub(item) for item in value]
+        if isinstance(value, str):
+            return sanitize_diagnostic_text(value, secrets=secrets, extra_redact_paths=redact_paths)
+        return value
+
+    return (
         "=== F50 Pro 一键刷机工具脱敏诊断报告（白名单字段 + 固定事件码 + 清理后的报错） ===\n"
-        + json.dumps(payload, indent=2, ensure_ascii=False)
+        + json.dumps(scrub(payload), indent=2, ensure_ascii=False)
         + "\n"
     )
-    return sanitize_diagnostic_text(raw, secrets=secrets, extra_redact_paths=redact_paths)

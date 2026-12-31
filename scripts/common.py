@@ -16,9 +16,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 def _match_verified_root_rel_lexical(path: Path, root: Path) -> str:
     """Match path strictly inside root lexically (immune to post-auth symlink redirection), preserving suffix case."""
@@ -87,6 +88,11 @@ FORBIDDEN_PARTITIONS = frozenset({
 ANDROID_STAGE_STATE = "android_stage_state.json"
 # Statuses in that record with which the Android slot itself is complete; the second one was cut off at misc+2048.
 ANDROID_SLOT_WRITTEN = ("ANDROID_STAGE_VERIFIED", "ANDROID_BOOT_FLAG_WRITING")
+# The running OpenWrt rewrites its own 32 bytes at misc+2048 while it is being set up.
+OPENWRT_BOOT_FLAG_STATE = "openwrt_boot_flag_state.json"
+# What a cut-off write left half done. Unlocking archives the records about it but repairs nothing, so this list stays
+# until a later write has finished those partitions.
+UNFINISHED_PARTITIONS = "unfinished_partitions.json"
 
 BSP_SYNC_BASE_PARTITIONS: tuple[str, ...] = (
     "uboot",
@@ -508,6 +514,11 @@ def windows_system_exe(rel_exe: str) -> str:
     return str(cand)
 
 
+def usable_identity_data(raw: bytes) -> bool:
+    """A zeroed or erased partition cannot distinguish two devices."""
+    return bool(raw) and any(raw) and raw.count(0xff) != len(raw)
+
+
 def compute_unit_identity_digest(part_records: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Derive a one-way cryptographic unit fingerprint strictly from non-zero read-only partitions."""
     sources = sorted(part_records.keys())
@@ -539,7 +550,7 @@ def plan_identity_matches_backup(identity: dict[str, Any], backup_dir: Path) -> 
         if is_link_or_reparse(path):
             return False
         raw = path.read_bytes() if path.is_file() else b""
-        if not any(raw):
+        if not usable_identity_data(raw):
             if part in specs:
                 return False
             continue
@@ -572,7 +583,7 @@ def build_backup_identity_record(
         if not p.is_file():
             continue
         raw = p.read_bytes()
-        if raw and any(raw):
+        if usable_identity_data(raw):
             digest, vmask = hash_identity_partition_bytes(pname, raw, auto_detect=True)
             rec: dict[str, Any] = {"size_bytes": len(raw), "sha256": digest}
             if vmask is not None:
@@ -682,11 +693,14 @@ def _normalize_pin_sha256(val: object) -> str | None:
     return raw
 
 
+DEFAULT_OPENWRT_HOST = "192.168.77.1"
+
+
 def resolve_auth_context(
     *,
     explicit_password: str | None = None,
     credentials_file: Path | str | None = None,
-    host: str = "192.168.77.1",
+    host: str = DEFAULT_OPENWRT_HOST,
     username: str = "root",
     ssh_host_key_sha256: str | None = None,
 ) -> AuthContext:
@@ -725,7 +739,7 @@ def resolve_auth_context(
     pw = cred_data.get("password")
     if pw:
         return AuthContext(
-            host=cred_data.get("host", host),
+            host=host if host != DEFAULT_OPENWRT_HOST else (cred_data.get("host") or host),  # a typed address wins
             username=cred_data.get("username", username),
             password=pw,
             source="credentials_file",
@@ -907,6 +921,22 @@ def read_verified_asset_bytes(path: Path, *, allow_unauthenticated_external: boo
     return path.read_bytes()
 
 
+def android_rndis_functions(*, read_only: bool = False) -> str:
+    """Use the same verified shell functions for boot images and existing installations."""
+    data = read_verified_asset_bytes(ASSETS_DIR / "android-scripts/99-f50pro-usb-net.sh")
+    script = data.decode("utf-8").replace("\r\n", "\n")
+    start = "# BEGIN RNDIS LAN\n"
+    stop = "\nrndis_attach() {" if read_only else "# END RNDIS LAN\n"
+    if script.count(start) != 1 or script.count(stop) != 1 or script.index(start) >= script.index(stop):
+        raise ValueError("Invalid Android RNDIS helper section")
+    return script.split(start, 1)[1].split(stop, 1)[0]
+
+
+def normalize_sha256(digest: str | None) -> str | None:
+    """As it was pasted: Get-FileHash and certutil print capital letters."""
+    return str(digest or "").strip().lower() or None
+
+
 def read_verified_json(path: Path) -> Any:
     return json.loads(read_verified_asset_bytes(path, allow_unauthenticated_external=False).decode("utf-8"))
 
@@ -915,35 +945,226 @@ def read_json(path: Path) -> Any:
     return json.loads(read_verified_asset_bytes(path, allow_unauthenticated_external=True).decode("utf-8"))
 
 
-def refuse_interrupted_android_stage(out_dir: Path) -> None:
-    """Switching to an Android slot that was only partly written leaves a device that cannot boot."""
-    for base in (out_dir, out_dir / "build"):  # rescue-slot --work-dir takes the session directory as well
-        try:
-            record = read_json(base / "flash-run" / ANDROID_STAGE_STATE)
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
-            record = None
+def _kept_unfinished_partitions(run_dir: Path) -> set[str]:
+    try:
+        return {str(p) for p in read_json(run_dir / UNFINISHED_PARTITIONS)["partitions"]}
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"fulldumpdb", "android"}  # damaged: either slot may be the one
+
+
+def _only_a_lock_is_left(run_dir: Path) -> bool:
+    """v1.4.0 recorded nothing before it wrote: when the power went, the lock of its window was all that remained.
+
+    Newer versions put ``write_recorded_first`` in the lock. With them, no record means that nothing was written.
+    """
+    try:
+        lock = read_json(run_dir / "active_write_intent.json")
+        if lock.get("state") != "in_progress" or lock.get("write_recorded_first") is True:
+            return False
+        started = float(lock.get("started_epoch") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    records = [p for p in (run_dir / "flash_state.json", run_dir / "flash_result.json") if p.exists()]
+    return all(p.stat().st_mtime < started - 2.0 for p in records)
+
+
+def unfinished_partitions(run_dir: Path) -> set[str]:
+    """Partitions that a cut-off write may have left half done and that nothing has finished since.
+
+    ``fulldumpdb`` belongs to the slot that holds OpenWrt. ``android`` stands for the Android slot when a damaged record
+    does not say which of its partitions were being written.
+    """
+    names = _kept_unfinished_partitions(run_dir)
+    earlier = unresolved_write(run_dir / "flash_state.json")
+    if earlier is None and _only_a_lock_is_left(run_dir):
+        earlier = {}
+    if earlier is not None:
+        pending = earlier.get("pending_operations", earlier.get("pending_partitions"))
+        if pending is None:
+            try:
+                pending = read_json(run_dir.parent / "flash_plan.json")["operations"]
+            except (OSError, ValueError, KeyError, TypeError):
+                pending = ["fulldumpdb", "android"]
+        names |= {str(p.get("partition") if isinstance(p, dict) else p) for p in pending}
+    try:
+        record = read_json(run_dir / ANDROID_STAGE_STATE)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        names.add("android")
+    else:
         if not isinstance(record, dict) or record.get("status") not in ANDROID_SLOT_WRITTEN:
+            names |= set((record.get("pending_partitions") if isinstance(record, dict) else None) or ["android"])
+    return {n for n in names if n.split("+")[0] != "misc"}  # the boot flag is not part of either system
+
+
+def unfinished_in_slot(names: Iterable[str], slot: str, os_name: str) -> list[str]:
+    shared = {"openwrt": "fulldumpdb", "android": "android"}.get(os_name)
+    return sorted(n for n in names if n.endswith(f"_{slot}") or n == shared)
+
+
+def recorded_android_slot(out_dir: Path) -> str:
+    """Which slot holds Android, from the plan or else from the check of the backup it is made from."""
+    for name in ("flash_plan.json", "hardware_facts.json"):
+        try:
+            slot = read_json(out_dir / name)["android_slot"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if slot in ("a", "b"):
+            return str(slot)
+    return "a"
+
+
+def settle_unfinished_partitions(run_dir: Path, done: Iterable[str]) -> None:
+    """These partitions were just read back and hold what was planned."""
+    kept = _kept_unfinished_partitions(run_dir)
+    left = kept - set(done)
+    if left != kept:
+        write_json(run_dir / UNFINISHED_PARTITIONS, {"partitions": sorted(left)})
+
+
+def keep_unfinished_partitions(run_dir: Path) -> None:
+    """Call before the records of a cut-off write are archived, or the plan that says what was being written is replaced."""
+    names = unfinished_partitions(run_dir)
+    if names:
+        write_json(run_dir / UNFINISHED_PARTITIONS, {"partitions": sorted(names)})
+
+
+def unfinished_slot_reason(names: Iterable[str], slot: str, os_name: str) -> str | None:
+    parts = unfinished_in_slot(names, slot, os_name)
+    if not parts:
+        return None
+    listed = "、".join(p for p in parts if p != "android")
+    return (
+        f"上次写入 _{slot} 槽的{'安卓' if os_name == 'android' else ' OpenWrt '}时中断，没有写完整"
+        f"{f'（{listed}）' if listed else ''}，启动它可能再也开不了机。用原来的方案重新刷一次，补写完整后会自动解除"
+    )
+
+
+def refuse_unfinished_slot(out_dir: Path, slot: str, os_name: str) -> None:
+    """A slot that was only partly written must not be booted, nor be what U-Boot falls back to."""
+    for base in (out_dir, out_dir / "build"):  # rescue-slot --work-dir takes the session directory as well
+        reason = unfinished_slot_reason(unfinished_partitions(base / "flash-run"), slot, os_name)
+        if reason:
+            name = "Android" if os_name == "android" else "OpenWrt"
             raise ValueError(
-                "拒绝切换到安卓：上次写入安卓槽时中断，安卓槽可能只写了一部分，切换后会无法开机。请先到「4. 刷到一半断电或断线」查看处理方法 / "
-                "Refusing to switch to Android: the last Android slot write was interrupted; run `kit.py reconcile-state` for the next step."
+                f"拒绝切换到{'安卓' if os_name == 'android' else ' OpenWrt'}：{reason}。具体做法请看「4. 刷到一半断电或断线」 / "
+                f"Refusing to switch to {name}: the last {name} slot write was interrupted; run `kit.py reconcile-state` for the next step."
             )
 
 
-def write_left_unresolved(state_path: Path) -> bool:
-    """The session recorded here sent a write and never finished: a later attempt that stops early must keep saying so."""
+def unresolved_write(state_path: Path) -> dict[str, Any] | None:
+    """What the session recorded here was writing when it was cut off, or None when it finished or never wrote.
+
+    A later attempt that stops before it writes anything stores this as ``earlier_interruption``, so the record keeps
+    naming the partitions that are really half written instead of, say, a failed connection.
+    """
     try:
         state = read_json(state_path)
     except FileNotFoundError:
-        return False
+        return None
     except (OSError, ValueError):
-        return True  # a damaged record cannot prove that nothing was written
-    return (
-        isinstance(state, dict)
-        and state.get("device_mutated") is True
+        return {"status": "UNREADABLE_RECORD"}  # a damaged record cannot prove that nothing was written
+    if not isinstance(state, dict):
+        return {"status": "UNREADABLE_RECORD"}
+    if not (
+        state.get("device_mutated") is True
         and str(state.get("status")).endswith(("_STARTED", "_WRITING", "_FAILED"))
-    )
+    ):
+        return None
+    if isinstance(state.get("earlier_interruption"), dict):
+        return state["earlier_interruption"]
+    keep = (
+        "status", "profile", "failed_stage", "error", "target_slot", "plan_sha256", "unit_identity_sha256",
+        "completed_partitions", "verified_partitions", "pending_partitions", "pending_operations",
+    )  # fmt: skip
+    return {k: state[k] for k in keep if k in state}
+
+
+def settle_boot_flag_records(run_dir: Path) -> None:
+    """misc+2048 was just written and read back: that answers any record of an earlier write of it that was cut off."""
+    for name, writing, done in (
+        (ANDROID_STAGE_STATE, "ANDROID_BOOT_FLAG_WRITING", "ANDROID_STAGE_VERIFIED"),
+        (OPENWRT_BOOT_FLAG_STATE, "OPENWRT_BOOT_FLAG_WRITING", "OPENWRT_BOOT_FLAG_VERIFIED"),
+    ):
+        try:
+            rec = read_json(run_dir / name)
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict) and rec.get("status") == writing:
+            settled = {"status": done, "failed_stage": None, "completed_partitions": ["misc+2048"], "pending_partitions": []}
+            write_json(run_dir / name, {**rec, **settled})
+
+
+def write_left_unresolved(state_path: Path) -> bool:
+    return unresolved_write(state_path) is not None
+
+
+def is_interrupted_write(live: bytes, target: bytes, before: bytes) -> bool:
+    """True if every sector holds either the planned or the backed-up bytes: only a cut-off write of ours leaves that.
+
+    Finishing such a write loses nothing. ``before`` may be shorter than the partition (spd_dump trims signed images);
+    every sector beyond ``before`` must hold either the planned bytes or all zeroes.
+    """
+    end = min(len(live), len(before))
+    if not end or len(live) != len(target):
+        return False
+    chunk, sector = 1 << 20, 512
+    for off in range(0, end, chunk):
+        stop = min(off + chunk, end)
+        part = live[off:stop]
+        if part == target[off:stop] or part == before[off:stop]:
+            continue
+        for s in range(off, stop, sector):
+            e = min(s + sector, stop)
+            if live[s:e] != target[s:e] and live[s:e] != before[s:e]:
+                return False
+    tail_start = end
+    if tail_start < len(live) and (tail_start % sector):
+        e = min(tail_start + (sector - (tail_start % sector)), len(live))
+        seg = live[tail_start:e]
+        if seg != target[tail_start:e] and seg.count(0) != len(seg):
+            return False
+        tail_start = e
+    zero_sector = b"\x00" * sector
+    for off in range(tail_start, len(live), chunk):
+        stop = min(off + chunk, len(live))
+        part = live[off:stop]
+        if part == target[off:stop] or part.count(0) == len(part):
+            continue
+        for s in range(off, stop, sector):
+            e = min(s + sector, stop)
+            seg = live[s:e]
+            if seg != target[s:e] and (seg != zero_sector if (e - s) == sector else seg.count(0) != len(seg)):
+                return False
+    return True
+
+
+def replace_retrying(src: Path, dst: Path, *, attempts: int = 60, delay: float = 0.05) -> None:
+    """os.replace, waiting out a virus scanner or indexer that holds the old file for a moment on Windows."""
+    for left in range(attempts, 0, -1):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or left == 1:
+                raise
+            time.sleep(delay)
+
+
+def _persist_rename(path: Path) -> None:
+    """After a power cut the new record has to be there: a partition write starts as soon as this returns."""
+    if _host_is_windows():
+        with path.open("r+b") as fh:  # NTFS writes out what it logged about the file, the rename included
+            os.fsync(fh.fileno())
+    else:
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def write_json(path: Path, obj: Any) -> None:
@@ -970,8 +1191,9 @@ def write_json(path: Path, obj: Any) -> None:
             os.fsync(fh.fileno())
         if is_link_or_reparse(path):
             raise ValueError(f"Refusing symlink/junction/reparse JSON target before replace: {path}")
-        os.replace(tmp_path, path)
+        replace_retrying(tmp_path, path)
         tmp_path = None
+        _persist_rename(path)
     finally:
         if tmp_path is not None:
             try:
@@ -1012,6 +1234,55 @@ def parse_simghdr(data: bytes, trailer_offset: int) -> dict[str, int]:
     }
 
 
+TOOL_PACK_UNPACKING_MARK = ".unpacking"
+
+
+def verify_tool_pack(pack_dir: Path, needed: Iterable[str], *, whole: bool = False) -> None:
+    """Refuse an unpacked release pack that is half there, or whose files changed since fetch_assets recorded them.
+
+    ``needed`` must be on that record; ``whole`` checks every other recorded file too.
+    """
+    if is_link_or_reparse(pack_dir):
+        raise ValueError(f"Refusing symlink/reparse tool pack directory: {pack_dir}")
+    if (pack_dir / TOOL_PACK_UNPACKING_MARK).exists():
+        raise ValueError(
+            f"上次解压离线资源 {pack_dir.name} 时中断了，文件不完整，请重新运行 `kit.py fetch-assets` / "
+            f"Unpacking {pack_dir} was interrupted; run `kit.py fetch-assets` again."
+        )
+    names = list(needed)
+    vman_p = pack_dir / ".verified.manifest.json"
+    if is_link_or_reparse(vman_p):
+        raise ValueError(f"Refusing symlink/reparse verified manifest: {vman_p}")
+    files_map: dict[str, Any] | None = None
+    if vman_p.is_file():
+        vman = json.loads(vman_p.read_text(encoding="utf-8"))
+        files_map = vman.get("files") if isinstance(vman, dict) else None
+        if not isinstance(files_map, dict) or not files_map:
+            raise ValueError(f"Invalid verified pack manifest: {vman_p}")
+        unlisted = [name for name in names if name not in files_map]
+        if unlisted:
+            raise ValueError(
+                f"离线资源 {pack_dir.name} 的校验记录里没有 {', '.join(unlisted)}，请重新运行 `kit.py fetch-assets` / "
+                f"Not in the verified pack manifest: {', '.join(unlisted)}"
+            )
+        if whole:
+            names += [str(name) for name in files_map if name not in names]
+    elif pack_dir.is_dir():
+        print(
+            f"[WARN] 离线资源 {pack_dir.name} 没有校验记录，无法确认文件完整；建议先运行 `kit.py fetch-assets`。",
+            file=sys.stderr,
+            flush=True,
+        )
+    for name in names:
+        fp = pack_dir / name
+        if not fp.is_file() or is_link_or_reparse(fp):
+            raise FileNotFoundError(f"Missing verified pack asset: {fp}. Run `kit.py fetch-assets` first.")
+        if files_map is not None:
+            exp_sha = str((files_map[name] or {}).get("sha256") or "").lower()
+            if not exp_sha or sha256_file(fp) != exp_sha:
+                raise ValueError(f"Verified pack asset SHA-256 mismatch: {fp}")
+
+
 def dhtb_data_size(data: bytes) -> int:
     """Compute exact Unisoc DHTB+SIMGHDR+certificate footprint, stripping partition zero tail."""
     dhtb = parse_dhtb_header(data)
@@ -1027,6 +1298,10 @@ def dhtb_data_size(data: bytes) -> int:
     return max_end
 
 
+class UnsupportedBootControl(ValueError):
+    """A CRC-valid but unknown format must not be treated as a repairable bad CRC."""
+
+
 def parse_boot_control(misc_bytes: bytes) -> dict[str, Any]:
     """Decode Android bootloader_control structure at misc+2048."""
     if len(misc_bytes) < MISC_BC_OFFSET + 32:
@@ -1038,6 +1313,8 @@ def parse_boot_control(misc_bytes: bytes) -> dict[str, Any]:
     crc_calc = zlib.crc32(blk[:28]) & 0xFFFFFFFF
     if crc_stored != crc_calc:
         raise ValueError(f"BCAB CRC32 mismatch: stored=0x{crc_stored:08x} calc=0x{crc_calc:08x}")
+    if blk[8] != 1 or (blk[9] & 7) != 2:
+        raise UnsupportedBootControl("Unsupported BCAB version or slot count")
     suffix = blk[:4].split(b"\x00", 1)[0].decode("ascii", "replace")
     slots = {}
     for idx, name in ((12, "a"), (14, "b")):
@@ -1046,16 +1323,47 @@ def parse_boot_control(misc_bytes: bytes) -> dict[str, Any]:
             "priority": info & 0x0F,
             "tries_remaining": (info >> 4) & 0x07,
             "successful": bool((info >> 7) & 0x01),
+            "verity_corrupted": bool(blk[idx + 1] & 1),
             "raw_byte": info,
         }
     return {
         "suffix": suffix,
         "version": blk[8],
-        "nb_slot": blk[9],
+        "nb_slot": blk[9] & 7,
         "slots": slots,
         "crc32": f"0x{crc_stored:08x}",
         "raw_hex": blk.hex(),
     }
+
+
+def _is_bootable(slot: dict[str, Any]) -> bool:
+    return bool(not slot.get("verity_corrupted") and slot["priority"] and (slot["successful"] or slot["tries_remaining"]))
+
+
+def preferred_slot(misc_info: dict[str, Any]) -> str | None:
+    """The slot whose priority makes U-Boot start it next, None when neither can start. The suffix decides a tie."""
+    slots = misc_info["slots"]
+    last = str(misc_info.get("suffix") or "")[1:]
+    return max((s for s in slots if _is_bootable(slots[s])), key=lambda s: (slots[s]["priority"], s == last), default=None)
+
+
+def require_android_fallback(info: dict[str, Any], slot: str) -> None:
+    """Ordinary flashing must never manufacture a previously exhausted fallback."""
+    if info["slots"][slot]["verity_corrupted"]:
+        raise ValueError("Android fallback is marked verity_corrupted")
+    if not _is_bootable(info["slots"][slot]):
+        raise ValueError(f"missing bootable Android fallback _{slot}")
+
+
+def validate_openwrt_bcab(block: bytes, slot: str) -> None:
+    """Check the actual next boot, not just the suffix recorded by the previous boot."""
+    if slot not in ("a", "b") or len(block) != 32:
+        raise ValueError("Missing or invalid 32-byte OpenWrt BCAB")
+    info = parse_boot_control(bytes(MISC_BC_OFFSET) + block)
+    if info["suffix"] != f"_{slot}" or preferred_slot(info) != slot:
+        raise ValueError(f"OpenWrt BCAB does not select a bootable _{slot} slot")
+    if not info["slots"][slot]["successful"] and not _is_bootable(info["slots"][opposite_slot(slot)]):
+        raise ValueError("OpenWrt trial BCAB lacks a bootable Android fallback")
 
 
 def build_slot_bcab_block(target_slot: str, *, trial: bool = False, tries: int = 2) -> bytes:
@@ -1107,6 +1415,36 @@ def build_android_trial_bcab_with_openwrt_fallback(android_slot: str, openwrt_sl
     return bytes(blk)
 
 
+def android_return_hashes(android_slot: str, *, manual: bool = False, stock: bytes | None = None) -> list[str]:
+    """Exact running Android states accepted by the timer and the long-press switch."""
+    hashes = []
+    offset = 12 if android_slot == "a" else 14
+    trial = build_android_trial_bcab_with_openwrt_fallback(android_slot, opposite_slot(android_slot))
+    # U-Boot can consume the final try. Android may mark itself successful and reset the counter.
+    variants = [(trial, 0, range(4)), (trial, 0x80, range(8))]
+    if manual:
+        # After a verified --stay-android or a switch from OpenWrt, Android
+        # can be permanent. The unattended rollback must never accept this.
+        variants.append((build_slot_bcab_block(android_slot), 0x80, range(8)))
+        if stock is not None:
+            # Preserve all device-specific fields. Allow only a lower counter
+            # or Android marking this very slot successful after the backup.
+            original = derive_expected_rollback_bcab(stock, android_slot)
+            active = original[offset]
+            variants.append((original, active & 0x80, range(((active >> 4) & 7) + 1)))
+            if not active & 0x80:
+                variants.append((original, 0x80, range(8)))
+    for base, successful, attempts in variants:
+        block = bytearray(base)
+        for tries in attempts:
+            if base != trial and not (successful or tries):
+                continue
+            block[offset] = successful | (tries << 4) | (base[offset] & 15)
+            struct.pack_into("<I", block, 28, zlib.crc32(block[:28]))
+            hashes.append(sha256_bytes(block))
+    return list(dict.fromkeys(hashes))
+
+
 def android_trial_fallback_bcab_variants(android_slot: str, openwrt_slot: str, *, max_tries: int = 3) -> frozenset[bytes]:
     """Exact CRC-valid BCAB states U-Boot can leave behind from the Android trial block (tries 0..max_tries).
 
@@ -1131,11 +1469,14 @@ def build_trial_bcab(current_blk: bytes, target_slot: str, tries: int = 3) -> by
     """Build 32-byte BCAB trial block targeting 'a' or 'b' with fallback to opposite slot."""
     if len(current_blk) != 32 or current_blk[4:8] != b"BCAB":
         raise ValueError("Invalid current BCAB block")
+    parse_boot_control(bytes(MISC_BC_OFFSET) + current_blk)
     if target_slot not in ("a", "b") or not (1 <= tries <= 7):
         raise ValueError("Invalid target slot or tries count")
     blk = bytearray(current_blk)
     blk[:4] = f"_{target_slot}".encode("ascii") + b"\x00\x00"
     active_off, fallback_off = (12, 14) if target_slot == "a" else (14, 12)
+    if blk[fallback_off + 1] & 1:
+        raise ValueError("OpenWrt trial cannot rely on an Android fallback marked verity_corrupted")
     blk[active_off] = 15 | (tries << 4)
     blk[active_off + 1] &= ~1
     fb_byte = blk[fallback_off]
@@ -1153,13 +1494,10 @@ def derive_expected_rollback_bcab(stock_bcab: bytes, android_slot: str) -> bytes
     if android_slot not in ("a", "b"):
         raise ValueError(f"Invalid android_slot {android_slot!r}")
     canonical = build_slot_bcab_block(android_slot, trial=False)
-    try:
-        info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + stock_bcab)
-    except ValueError:
-        return canonical
-    slot_meta = info["slots"][android_slot]
-    slot_bootable = bool(slot_meta["successful"] or slot_meta["tries_remaining"])
-    if info.get("suffix") == f"_{android_slot}" and slot_bootable:
+    info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + stock_bcab)
+    if info["slots"][android_slot]["verity_corrupted"]:
+        raise ValueError("Refusing Android rollback to a slot marked verity_corrupted")
+    if info.get("suffix") == f"_{android_slot}" and preferred_slot(info) == android_slot:
         return stock_bcab
     return canonical
 
@@ -1270,6 +1608,8 @@ def parse_newc_cpio(blob: bytes) -> list[dict[str, Any]]:
         data = blob[data_start : data_start + filesize]
         pos = align_up(data_start + filesize, 4)
         if name == "TRAILER!!!":
+            return entries
+        if data_start + filesize > len(blob):
             break
         entries.append(
             {
@@ -1287,7 +1627,7 @@ def parse_newc_cpio(blob: bytes) -> list[dict[str, Any]]:
                 "data": data,
             }
         )
-    return entries
+    raise ValueError("Truncated CPIO archive: it ends before TRAILER!!!")
 
 
 def encode_newc_cpio(entries: list[dict[str, Any]]) -> bytes:
@@ -1365,6 +1705,7 @@ def repack_boot_v4_with_avb(
 
     payload = bytearray(template[:page])
     struct.pack_into("<II", payload, 8, len(new_k), len(new_r))
+    struct.pack_into("<I", payload, 1580, 0)  # signature_size: the signature after the ramdisk is not carried over
     if new_k:
         payload.extend(new_k.ljust(align_up(len(new_k), page), b"\x00"))
     if new_r:

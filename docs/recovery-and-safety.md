@@ -12,14 +12,14 @@
 | **本仓库支持现状** | **`VERIFIED`（上游 8/8 次实机成功连机路径）**；注意 `r all` 不主动备份 `eMMC boot1` (`splloader_bak`) | **`BLOCKED / NOT INCLUDED`（上游 0/18 次成功实证；本仓库不含官方 `.pac` 或 `UMS9632` 签名 `FDL1/FDL2`）** |
 
 ### Windows WinUSB 驱动安装要点
-- 当 `spd_dump` 提示 `Waiting for boot_diag` 或缺少 `1782:4D00` / `1782:4D03` 驱动时，在**管理员 PowerShell** 中直接运行 `.\scripts\install_unisoc_drivers.bat`（或在 `v1.1.2+` 中运行自动补全了 `--all` 的 `qmk_driver_installer\install_unisoc_drivers.bat`）；手动命令**必须带 `--all`** 才能在设备未进入下载模式时离线预装：
+- 当 `spd_dump` 提示 `Waiting for boot_diag` 或缺少 `1782:4D00` / `1782:4D03` 驱动时，在**管理员 PowerShell** 中直接运行 `.\scripts\install_unisoc_drivers.bat`，由它校验压缩包、驱动清单和安装器。请勿直接运行解压目录内的同名脚本；手动命令**必须带 `--all`** 才能在设备未进入下载模式时离线预装：
   ```powershell
   .\build\runtime-tools\host-tools-win64\qmk_driver_installer\qmk_driver_installer.exe --force --all `
     .\build\runtime-tools\host-tools-win64\qmk_driver_installer\unisoc_drivers.txt
   ```
 - **旧版 `v1.0.0` / `v1.1.0` / `v1.1.1` 注意**：若使用的是旧版包内未带 `--all` 的 `.bat`，在设备未处于 `1782:4D00` BROM 模式时会输出 `No matching device found` 且不会安装驱动；请显式补加 `--force --all unisoc_drivers.txt` 或改用 Zadig。
 - **Linux / macOS / Android Termux 主控说明**：详见 [docs/multi-platform-host.md](multi-platform-host.md)（Linux `udev` 规则、macOS `sudo` 权限与 Android Termux `--spd-mode su` vs `--usb-fd` 边界）。
-- **失败后常驻 FDL2（`0x8b wrong mode`）**：若前一次 `spd_dump` 操作异常中断，F50 Pro 在持续供电下可能停留在 FDL2 模式，导致下次握手报 `0x8b wrong mode`。只需**彻底拔掉 USB 线断电等待 5 秒**，重新插回主板后置 USB 口即可恢复正常。
+- **出现 `0x8b wrong mode` 时先保持供电和连接**。先在故障中心只读核查写入状态。启动槽写入不完整或启动标记不明时，不可拔线或重启。只有确认目标启动槽完整并且没有未完成写入时，才可断电等待 5 秒后重新连接。
 - **OTA 后原厂安卓位于 `_b` 槽的对称布局说明**：升级过官方 OTA 的设备原厂安卓可能位于 `_b` 槽（`misc suffix=_b`）。`v1.1.5+` 自动识别并保护当前活动安卓槽位，将 OpenWrt 对称构建到对面 `_a` 槽（并自动重打包 `initramfs` 注入 `/etc/mu300-android-slot=b`、`misc-bc-slot-b.bin` 与 `misc-bc-slot-a-trial.bin`）；`rollback-a` 也会自动读取 `flash_plan.json` 切回对应的原厂安卓槽位（`_a` 或 `_b`）。
 
 ---
@@ -46,16 +46,26 @@
 
 ---
 
+## 调整容量时的保护和中断处理
+
+只有方案 3 的 `scripts/repartition_tools.py` 在用户明确改表并完成独立清空确认和双计划核验后才可写 `super`、`userdata`。原始备份独立保存，`build/repartition-run/pre_partition_table.xml` 另存原表。不要用 `prepared-*` 暂存目录代替设备备份。工具备份不含安卓应用和个人数据，改回 2 GiB 也无法找回它们。
+
+1. 改表前复核身份、原始分区表和实际容量。调整阶段完整比对 `super` 前分区的 SHA-256，表项按顺序、大小逐项复核。每个移动分区都完整读回，与预期的 SHA-256 一致后才能交给普通刷写流程。
+2. 重置安卓会清空 `metadata` 和 `userdata` 文件系统头部。为避免误改 `misc` 和 `persist`，禁止执行 `e userdata`。核验覆盖清零头部和其余完整区域。此操作不能用作安全擦除。全量读回耗时长，需稳定供电并为完整镜像、备份和快照保留足够磁盘空间。
+3. 失败时保持供电和下载模式，不拔线、不重启、不切槽。查看 `build/repartition-run/repartition_state.json` 的 `phase`、`verified` 和 `next_step`。保留原备份、原工作目录和两份批准的计划，按相同容量重新预览并确认。重连后会复核身份、实测容量、实际分区表及已核验内容。只接受与中断阶段相符的原表或目标表。证据不符时停止，勿删记录、尝试强制覆盖或换用其他设备的备份。
+4. `--resume` 仅用于普通刷写已完成并核验通过、仍需继续系统配置的情况。改表中断时按上一步续跑。`stock` 需要针对现状另做完整备份和预览，不能用旧布局的备份直接还原新分区表。
+
 ## 3. 可用恢复路径与明确限制（Rollback Boundaries）
 
 **前提边界**：以下恢复命令**仅在设备仍可进入 `SPRD4:AutoD`（即活动槽位 `splloader` 与 `uboot` 尚能启动，或尚能进入 OpenWrt/Android）时成立**。若因外部误写破坏了 `splloader` 或活动槽 `uboot` 导致 `U-Boot` 无法加载，则无法仅凭本工具包内 `spd_dump --kickto 2` 完成裸机 `SPRD3` 救砖（必须另备外部 `UMS9632` 签名 `FDL1`/`FDL2` 或官方 `.pac`）。
 
 正因如此，本工具包强制执行：
-- `FORBIDDEN_PARTITIONS` 永久封锁 `splloader`、`prodnv`、`calinv`、NV/校准分区、`super`、`userdata`；
+- 普通刷机的 `FORBIDDEN_PARTITIONS` 始终封锁 `splloader`、`prodnv`、`calinv`、NV/校准分区、`super`、`userdata`；
 - 刷写槽位 `_b` 同步 `uboot_b <- uboot_a` 时，强制在切换 `misc+2048` 活动槽位**之前**完成全量 SHA-256 读回核验。
 
 ### 场景 A：卡在 OpenWrt 槽位 `<openwrt_slot>`，想切回原厂安卓槽位 `<android_slot>`
-- 方法 1：OpenWrt 正常运行时长按机身实体键 5 秒，或 SSH 执行 `/opt/mu300/bin/mu300-next-boot android && reboot`。
+- **两种方法都要求安卓启动分区完整。** 若有未完成的写入，保持连接，在原工作目录按原方案完成修复和读回校验后再切槽。状态不明时禁止长按或手动切槽。
+- 方法 1（仅在 OpenWrt 正常运行时使用）：OpenWrt 正常运行时长按机身实体键 5 秒，或 SSH 执行 `/opt/mu300/bin/mu300-next-boot android && reboot`。
 - 方法 2（推荐受控回退）：在同一个 `SPRD4` 会话内自动校验本机备份、GPT、设备身份、写前槽位状态与写后读回 SHA-256，校验通过才发送重启；务必将步骤 1 干跑输出的 `plan_sha256` 和 `rollback_sha256` 传入执行命令：
   ```powershell
   # 1. 先离线干跑核对本机指纹、plan_sha256 与 rollback_sha256：
