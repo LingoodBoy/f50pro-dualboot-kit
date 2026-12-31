@@ -77,7 +77,8 @@ def _spawn_lock_child(repo_root: Path, run_dir: Path, mode: str) -> subprocess.P
     )
 
 
-def _current_windows_user_sid() -> str:
+def _current_windows_user_sid(info_class: int = 1) -> str:
+    """TokenUser (1), or TokenOwner (4): who owns what this process creates, the Administrators group when elevated."""
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -107,9 +108,9 @@ def _current_windows_user_sid() -> str:
     assert advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(tok))
     try:
         needed = wintypes.DWORD(0)
-        advapi32.GetTokenInformation(tok, 1, None, 0, ctypes.byref(needed))
+        advapi32.GetTokenInformation(tok, info_class, None, 0, ctypes.byref(needed))
         buf = ctypes.create_string_buffer(needed.value)
-        assert advapi32.GetTokenInformation(tok, 1, buf, needed.value, ctypes.byref(needed))
+        assert advapi32.GetTokenInformation(tok, info_class, buf, needed.value, ctypes.byref(needed))
         tu = ctypes.cast(buf, ctypes.POINTER(_TOKEN_USER)).contents
         sid_ptr = wintypes.LPWSTR()
         assert advapi32.ConvertSidToStringSidW(tu.User.Sid, ctypes.byref(sid_ptr))
@@ -334,7 +335,7 @@ def test_wp4_windows_acl_root_protected_and_child_inherited_and_unprotected_reje
     user_sddl = f"O:{user_sid}D:P(A;OICI;FA;;;{user_sid})"
 
     for mod in (gb, fa):
-        monkeypatch.setattr(mod, "_SAFE_ADMIN_SIDS", frozenset({user_sid}))
+        monkeypatch.setattr(mod, "_SAFE_ADMIN_SIDS", frozenset({user_sid, _current_windows_user_sid(4)}))
         monkeypatch.setattr(mod, "_ADMIN_ROOT_SDDL", user_sddl)
     monkeypatch.setattr(fa, "is_windows_admin", lambda: True)
 
@@ -381,6 +382,22 @@ def test_wp4_windows_acl_root_protected_and_child_inherited_and_unprotected_reje
     assert not fa._verify_windows_admin_acl(bad_root, require_protected=True)
     assert gb._ensure_verified_admin_programdata_root() is None
     assert not fa._harden_admin_dir_acl(bad_root)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows NTFS ACL semantics")
+def test_wp4_shipped_admin_rules_accept_what_the_kit_creates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real SIDs and SDDL. Git Bash makes the user the owner of new files, which these rules rightly refuse."""
+    if not fa.is_windows_admin() or _current_windows_user_sid(4) != "S-1-5-32-544":
+        pytest.skip("needs an elevated process that was not started from Git Bash")
+    prog = tmp_path / "prog"
+    prog.mkdir()
+    monkeypatch.setattr(gb, "_known_program_data_dir", lambda: prog)
+    root = gb._ensure_verified_admin_programdata_root()
+    assert root == prog / "F50Pro-Flasher"
+    (root / "trusted-kits" / "payload.bin").write_bytes(b"ok")
+    assert gb._ensure_verified_admin_programdata_root() == root
+    assert fa._harden_admin_dir_acl(root)
+    assert fa._harden_admin_dir_acl(prog / "made-by-the-window")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows LocalFree(sd) cleanup")
